@@ -240,6 +240,11 @@ Status RealHost::DoInstall(Job& job, const std::string& system, const std::strin
                  !EngineFilesUpdate(manifest.engine, *engine))) {
                 return result;
             }
+            if (android && engine->engine_app.apk) {
+                if (const auto reason = BlockedFor(views_, origin, engine->engine_app.apk->sha256)) {
+                    return Status::Fail(engine->name + " must not be used: " + *reason);
+                }
+            }
             core = *engine;
             builtin_engine = true;
         } else {

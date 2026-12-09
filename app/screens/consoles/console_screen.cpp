@@ -268,8 +268,13 @@ private:
         if (const JobPtr job = ConsoleJob(system)) {
             rows.push_back(ActionRow("console.cancel", "Cancel", [job] { job->Cancel(); }));
         } else if (console.engine_download && !console.engine_downloaded) {
-            rows.push_back(ActionRow("console.install", "Install", [console] { Start(console, "installed"); },
-                                     "Downloads the engine that plays these games"));
+            if (console.update_available) {
+                rows.push_back(ActionRow("console.update", "Update", [console] { Start(console, "updated"); },
+                                         "Downloads the latest engine app"));
+            } else {
+                rows.push_back(ActionRow("console.install", "Install", [console] { Start(console, "installed"); },
+                                         "Downloads the engine that plays these games"));
+            }
         } else if (console.engine_download) {
             if (console.update_available) {
                 rows.push_back(ActionRow("console.update", "Update", [console] { Start(console, "updated"); }));

@@ -4,6 +4,18 @@ Check records moved out of `docs/status.md` on 2026-11-16, newest first as they 
 Each says what was built and run then; the code may have changed since. What holds today is
 in `docs/status.md`. SteamOS feature by feature: `docs/steamos.md`.
 
+## Switch 2 / DenNX Android integration (2026-12-09)
+
+- **What was built:**
+  - `emuden`: added Android update detection (`update_available` when `app.version_code < spec.min_version_code` and `console_state.cpp`/`console_screen.cpp` `Update` action), `BlockedFor` APK hash enforcement in `RealHost::DoInstall`, and guarded desktop-only `system.engine.<system>` rows in `app/screens/settings/system_rows.cpp` behind `pal::GetCaps().child_processes` (building on upstream PR #5 `a751824`).
+  - `emuden-plugins` (Index 95, `emuden.switch2` `1.2.2`): built and published signed release `dennx-2026.12.09-android-arm64.apk` (`io.github.denarmo.dennx`, `versionCode=305`, `14,763,135` bytes, `engines-switch2-2026-12-09`), added `archive == "none"` validation and Android APK size/hash index accounting (`tools/plugin_tool.py`, `tests/tool_test.py`).
+- **Windows:** `tools\build.ps1 -Preset win -Test` passed `20/20` suites (`28.65` s), including `den_plugins_tests`, `den_bundled_plugins_in_sync`, and `den_app_feature_includes`. (In `emuden-plugins`, `validate --all --trust bundled`, `tests/tool_test.py` `11/11`, `index --sequence 95`, `sign`, and `verify` passed; Lua `plugin_tool.py test` was not run on Windows due to no `lua5.4` interpreter / unattached WSL Debian image.)
+- **Odin 3 Portal (`192.168.68.60:44459`, Adreno 830, `io.github.denarmo.emuden.next`):**
+  - Synced live Index 95 (`emuden.switch2` `1.2.2`), confirmed `Settings > System` omits desktop engine rows and `Consoles > Nintendo Switch 2` shows `Install`, `Black frame insertion`, `Engine app`, and `Remove`.
+  - Triggered `Install`: EmuDEN downloaded and pinned-verified `files/engines/tmp/nx2.apk` (`14,763,135` bytes) and opened Android's install-unknown-apps prompt (`com.android.settings/.spa.SpaActivity`); after installing the same signed `dennx-2026.12.09-android-arm64.apk` with `adb install -r`, both `switch2` and `switch` reported `Ready` (`Engine app: DenNX`).
+  - Added temporary `/storage/emulated/0/ROMS/SWITCH 2`, scanned **Mario Tennis Fever** (`switch2:0400D4201C6EA000`), and launched it from EmuDEN into `io.github.denarmo.dennx/.DenNxActivity`: ECP handshake (`com.denarmo.emuden_switch2 0.0.2 at level 2`), live rendering (`228` frames / `59.99` FPS at pause, `414` frames / `60.74` FPS after resume, paused again at `899` frames `1280x720`), `KEYCODE_BACK` -> EmuDEN pause menu, **Resume** -> `DenNxActivity`, and **Exit to home** -> clean exit (`exit code 0`, `pidof` empty) after `88` s all succeeded. Temporary ROM folder, downloaded APK temp file, and device lock were removed afterwards.
+- **Not tested:** WSL Linux build, desktop Switch 2 runtime regression run, interactive `PackageInstaller` confirm tap after granting unknown-sources permission, and Switch 1 (`.nsp`/`.xci`) launch inside DenNX APK.
+
 ## Quick settings "performance" layout (2026-11-23)
 
 - **What was built:** `companion_layouts_perf.cpp`, the `performance` layout (Quick Layouts

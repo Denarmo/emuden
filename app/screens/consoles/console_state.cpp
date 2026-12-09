@@ -71,8 +71,10 @@ ConsoleState StateOf(const plugins::Console& console) {
             return console.update_available ? ConsoleState::UpdateAvailable : ConsoleState::Ready;
         }
         // An engine EmuDEN downloads is installed like a core; another one the player brings.
-        return console.engine_download && !console.engine_downloaded ? ConsoleState::NotInstalled
-                                                                     : ConsoleState::EngineMissing;
+        if (console.engine_download) {
+            return console.update_available ? ConsoleState::UpdateAvailable : ConsoleState::NotInstalled;
+        }
+        return ConsoleState::EngineMissing;
     }
     if (!console.installed) {
         return console.available ? ConsoleState::NotInstalled : ConsoleState::NotAvailable;

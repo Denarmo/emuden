@@ -7,6 +7,7 @@
 #include "den/app/pages.h"
 #include "den/app/registry.h"
 #include "den/base/files.h"
+#include "den/platform/pal.h"
 #include "den/system/info.h"
 #include "keyboard.h"
 
@@ -23,19 +24,21 @@ std::vector<ui::RowSpec> SystemRows() {
     rows.push_back(std::move(data));
     AddKeyboardRow(rows);
 
-    for (const plugins::Console& console : Svc().plugins->Consoles()) {
-        if (console.runner != plugins::Runner::Engine) {
-            continue;
+    if (pal::GetCaps().child_processes) {
+        for (const plugins::Console& console : Svc().plugins->Consoles()) {
+            if (console.runner != plugins::Runner::Engine) {
+                continue;
+            }
+            ui::RowSpec engine = ValueRow(
+                "system.engine." + console.id, console.name + " engine",
+                [id = console.id] {
+                    const auto install = Svc().engine->Find(id);
+                    return install ? PathToUtf8(install->executable) : std::string("Not found");
+                },
+                [id = console.id] { ChooseEnginePath(id); });
+            engine.description = "Choose the engine's program";
+            rows.push_back(std::move(engine));
         }
-        ui::RowSpec engine = ValueRow(
-            "system.engine." + console.id, console.name + " engine",
-            [id = console.id] {
-                const auto install = Svc().engine->Find(id);
-                return install ? PathToUtf8(install->executable) : std::string("Not found");
-            },
-            [id = console.id] { ChooseEnginePath(id); });
-        engine.description = "Choose the engine's program";
-        rows.push_back(std::move(engine));
     }
 
     rows.push_back(ActionRow("system.quit", "Close EmuDEN", [] {

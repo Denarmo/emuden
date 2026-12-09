@@ -308,8 +308,12 @@ Console RealHost::Describe(const Loaded& loaded, const SystemDef& system) const 
         if (const Component* engine = loaded.manifest.EngineDownloadFor(deps_.platform_key)) {
             console.engine_download = true;
             if (IsAndroidKey(deps_.platform_key)) {
-                // An app: the system's installer updates it.
-                console.engine_downloaded = AppMatches(*engine, QueryApp(engine->engine_app.package, false));
+                const pal::engine_apps::Installed app = QueryApp(engine->engine_app.package, false);
+                console.engine_downloaded = AppMatches(*engine, app);
+                console.update_available = app.present && app.plays &&
+                                           app.cert_sha256 == engine->engine_app.cert_sha256 &&
+                                           app.version_code < engine->engine_app.min_version_code &&
+                                           engine->engine_app.apk.has_value();
             } else {
                 console.engine_downloaded = EngineFilesGood(loaded.manifest.engine, origin);
                 console.update_available =
