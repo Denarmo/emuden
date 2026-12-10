@@ -121,7 +121,8 @@ void Device::BeginFrame(int width, int height, Color clear) {
     gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
     gl::Viewport(0, 0, width, height);
     gl::Disable(gl::SCISSOR_TEST);
-    gl::ClearColor(clear.r / 255.0f, clear.g / 255.0f, clear.b / 255.0f, 1.0f);
+    const float a = clear.a / 255.0f;
+    gl::ClearColor((clear.r / 255.0f) * a, (clear.g / 255.0f) * a, (clear.b / 255.0f) * a, a);
     gl::Clear(gl::COLOR_BUFFER_BIT);
 }
 

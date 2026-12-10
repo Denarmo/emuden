@@ -43,12 +43,14 @@ public:
         channel_->on_front = [this, window](bool engine_in_front) {
             if (!package_.empty()) {
                 if (engine_in_front) {
-                    if (const Status status = pal::engine_apps::Resume(package_, pal::apps::Display::Main); !status) {
-                        log::Warn("engine", "the engine app could not be brought back: {}", status.error);
+                    if (!pal::engine_apps::HideOverlay()) {
+                        if (const Status status = pal::engine_apps::Resume(package_, pal::apps::Display::Main);
+                            !status) {
+                            log::Warn("engine", "the engine app could not be brought back: {}", status.error);
+                        }
                     }
                 } else {
-                    // After the engine's menu intent this app is in front already.
-                    pal::apps::Raise(pal::apps::Display::Main);
+                    pal::engine_apps::ShowOverlay();
                 }
                 return;
             }

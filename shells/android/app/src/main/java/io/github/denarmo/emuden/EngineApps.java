@@ -208,9 +208,10 @@ final class EngineApps {
             return "error:The engine app cannot be started by EmuDEN";
         }
         Uri game = GameProvider.uriFor(activity, new File(path));
-        Intent menu = new Intent(activity, EmuDenActivity.class)
+        Intent menu = new Intent(activity, EngineMenuActivity.class)
                 .setAction(Intent.ACTION_MAIN)
-                .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                        | Intent.FLAG_ACTIVITY_NO_ANIMATION);
         PendingIntent menuIntent = PendingIntent.getActivity(activity, 0, menu,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Intent intent = new Intent(ACTION_PLAY)

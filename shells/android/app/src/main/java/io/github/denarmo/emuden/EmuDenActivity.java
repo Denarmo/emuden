@@ -532,6 +532,18 @@ public class EmuDenActivity extends SDLActivity {
         return activity != null ? EngineApps.configure(activity, pkg, cert, fields) : "error:The app is closing";
     }
 
+    public static void engineOverlayShow() {
+        EngineMenuActivity.show(self);
+    }
+
+    public static boolean engineOverlayHide() {
+        return EngineMenuActivity.hide();
+    }
+
+    public static void engineOverlayClose(boolean returnHome) {
+        EngineMenuActivity.close(self, returnHome);
+    }
+
     /** Called from native code (platform/src/android/text_input_android.cpp). */
     public static void textBegin(int session, String text, String hint, int maxLength, boolean second) {
         TextBridge.begin(session, text, hint, maxLength, second);
@@ -585,6 +597,7 @@ public class EmuDenActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        EngineMenuActivity.hide();
         storage.onResume();
     }
 

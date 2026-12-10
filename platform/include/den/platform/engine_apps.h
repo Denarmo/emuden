@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "den/base/result.h"
 #include "den/platform/apps.h"
@@ -63,5 +64,28 @@ Result<std::string> Share(const std::string& package, const std::filesystem::pat
 /// Sends the engine its setup outside a session: `fields` is the configure request's fields as
 /// a JSON object (ECP section 6.6). Fails when the app has no CONFIGURE receiver. Main thread.
 Status Configure(const std::string& package, const std::string& cert_sha256, const std::string& fields);
+
+struct OverlayPointer {
+    enum class Kind { Down, Move, Up };
+    Kind kind = Kind::Down;
+    float x = 0;
+    float y = 0;
+};
+
+/// Shows a translucent overlay window on top of the running engine app (Android).
+void ShowOverlay();
+/// Dismisses the translucent overlay window. Returns true if it was active.
+bool HideOverlay();
+/// Closes the overlay window when the engine session ends; optionally brings EmuDEN back forward.
+void CloseOverlay(bool return_home);
+/// True when the translucent overlay surface is ready to draw on.
+bool OverlayReady();
+/// True between OverlayBeginFrame() and OverlayEndFrame().
+bool OverlayDrawing();
+void OverlayPixelSize(int& width, int& height);
+/// Makes the overlay surface current on the app's GL context; pair every true with OverlayEndFrame().
+bool OverlayBeginFrame();
+void OverlayEndFrame();
+void TakeOverlayPointer(std::vector<OverlayPointer>& out);
 
 } // namespace den::pal::engine_apps

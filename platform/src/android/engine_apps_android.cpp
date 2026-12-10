@@ -5,6 +5,10 @@
 // the PackageInstaller session and builds the PLAY intent.
 
 #include <cstdlib>
+#include <mutex>
+
+#include <EGL/egl.h>
+#include <android/native_window_jni.h>
 
 #include "den/base/files.h"
 #include "den/platform/engine_apps.h"
@@ -174,10 +178,210 @@ Status Configure(const std::string& package, const std::string& cert_sha256, con
     jstring cert = env->NewStringUTF(cert_sha256.c_str());
     jstring json = env->NewStringUTF(fields.c_str());
     jobject answer = env->CallStaticObjectMethod(call.activity_class, method, name, cert, json);
-    for (jstring text : {name, cert, json}) {
-        env->DeleteLocalRef(text);
-    }
+    call.env->DeleteLocalRef(name);
+    call.env->DeleteLocalRef(cert);
+    call.env->DeleteLocalRef(json);
     return Answer(call, answer);
 }
 
+namespace {
+
+class OverlaySurfaceState {
+public:
+    bool Ready() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return window_ != nullptr && !failed_;
+    }
+
+    bool Drawing() const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        return drawing_;
+    }
+
+    void PixelSize(int& width, int& height) const {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        width = width_;
+        height = height_;
+    }
+
+    bool BeginFrame() {
+        mutex_.lock();
+        if (!window_ || failed_ || !MakeSurface()) {
+            mutex_.unlock();
+            return false;
+        }
+        context_ = eglGetCurrentContext();
+        main_draw_ = eglGetCurrentSurface(EGL_DRAW);
+        main_read_ = eglGetCurrentSurface(EGL_READ);
+        if (!eglMakeCurrent(display_, surface_, surface_, context_)) {
+            failed_ = true;
+            eglMakeCurrent(display_, main_draw_, main_read_, context_);
+            mutex_.unlock();
+            return false;
+        }
+        eglSwapInterval(display_, 1);
+        EGLint w = 0, h = 0;
+        if (eglQuerySurface(display_, surface_, EGL_WIDTH, &w) &&
+            eglQuerySurface(display_, surface_, EGL_HEIGHT, &h) && w > 0 && h > 0) {
+            width_ = w;
+            height_ = h;
+        }
+        drawing_ = true;
+        return true;
+    }
+
+    void EndFrame() {
+        eglSwapBuffers(display_, surface_);
+        eglMakeCurrent(display_, main_draw_, main_read_, context_);
+        drawing_ = false;
+        mutex_.unlock();
+    }
+
+    void TakePointer(std::vector<OverlayPointer>& out) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        out.insert(out.end(), pointer_.begin(), pointer_.end());
+        pointer_.clear();
+    }
+
+    void SetWindow(ANativeWindow* window, int width, int height) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (window != window_) {
+            DropSurface();
+            if (window_) {
+                ANativeWindow_release(window_);
+            }
+            window_ = window;
+            failed_ = false;
+            pointer_.clear();
+        } else if (window) {
+            ANativeWindow_release(window);
+        }
+        width_ = width;
+        height_ = height;
+    }
+
+    void Touch(OverlayPointer::Kind kind, float x, float y) {
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        if (window_ && pointer_.size() < 256) {
+            pointer_.push_back({kind, x, y});
+        }
+    }
+
+private:
+    bool MakeSurface() {
+        if (surface_ != EGL_NO_SURFACE) {
+            return true;
+        }
+        display_ = eglGetCurrentDisplay();
+        const EGLContext context = eglGetCurrentContext();
+        EGLint config_id = 0;
+        EGLConfig config = nullptr;
+        EGLint count = 0;
+        if (display_ == EGL_NO_DISPLAY || context == EGL_NO_CONTEXT ||
+            !eglQueryContext(display_, context, EGL_CONFIG_ID, &config_id)) {
+            return false;
+        }
+        const EGLint wanted[] = {EGL_CONFIG_ID, config_id, EGL_NONE};
+        if (eglChooseConfig(display_, wanted, &config, 1, &count) && count == 1) {
+            surface_ = eglCreateWindowSurface(display_, config, window_, nullptr);
+        }
+        if (surface_ == EGL_NO_SURFACE) {
+            failed_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    void DropSurface() {
+        if (surface_ != EGL_NO_SURFACE) {
+            eglDestroySurface(display_, surface_);
+            surface_ = EGL_NO_SURFACE;
+        }
+    }
+
+    mutable std::recursive_mutex mutex_;
+    bool failed_ = false;
+    bool drawing_ = false;
+    ANativeWindow* window_ = nullptr;
+    int width_ = 0, height_ = 0;
+    EGLDisplay display_ = EGL_NO_DISPLAY;
+    EGLSurface surface_ = EGL_NO_SURFACE;
+    EGLSurface main_draw_ = EGL_NO_SURFACE, main_read_ = EGL_NO_SURFACE;
+    EGLContext context_ = EGL_NO_CONTEXT;
+    std::vector<OverlayPointer> pointer_;
+};
+
+OverlaySurfaceState& Overlay() {
+    static auto* state = new OverlaySurfaceState();
+    return *state;
+}
+
+} // namespace
+
+void ShowOverlay() {
+    const jni::ActivityCall call;
+    if (const jmethodID method = call.Method("engineOverlayShow", "()V")) {
+        call.env->CallStaticVoidMethod(call.activity_class, method);
+        call.Threw();
+    }
+}
+
+bool HideOverlay() {
+    const jni::ActivityCall call;
+    const jmethodID method = call.Method("engineOverlayHide", "()Z");
+    if (!method) {
+        return false;
+    }
+    const jboolean result = call.env->CallStaticBooleanMethod(call.activity_class, method);
+    return !call.Threw() && result != JNI_FALSE;
+}
+
+void CloseOverlay(bool return_home) {
+    const jni::ActivityCall call;
+    if (const jmethodID method = call.Method("engineOverlayClose", "(Z)V")) {
+        call.env->CallStaticVoidMethod(call.activity_class, method, static_cast<jboolean>(return_home));
+        call.Threw();
+    }
+}
+
+bool OverlayReady() {
+    return Overlay().Ready();
+}
+
+bool OverlayDrawing() {
+    return Overlay().Drawing();
+}
+
+void OverlayPixelSize(int& width, int& height) {
+    Overlay().PixelSize(width, height);
+}
+
+bool OverlayBeginFrame() {
+    return Overlay().BeginFrame();
+}
+
+void OverlayEndFrame() {
+    Overlay().EndFrame();
+}
+
+void TakeOverlayPointer(std::vector<OverlayPointer>& out) {
+    Overlay().TakePointer(out);
+}
+
 } // namespace den::pal::engine_apps
+
+extern "C" {
+
+JNIEXPORT void JNICALL Java_io_github_denarmo_emuden_EngineMenuActivity_nativeSurface(
+    JNIEnv* env, jclass, jobject surface, jint width, jint height) {
+    ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+    den::pal::engine_apps::Overlay().SetWindow(window, width, height);
+}
+
+JNIEXPORT void JNICALL Java_io_github_denarmo_emuden_EngineMenuActivity_nativeTouch(
+    JNIEnv*, jclass, jint kind, jfloat x, jfloat y) {
+    using Kind = den::pal::engine_apps::OverlayPointer::Kind;
+    den::pal::engine_apps::Overlay().Touch(kind == 0 ? Kind::Down : kind == 1 ? Kind::Move : Kind::Up, x, y);
+}
+
+} // extern "C"

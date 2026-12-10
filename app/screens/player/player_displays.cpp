@@ -18,6 +18,7 @@
 #include "den/app/frame.h"
 #include "den/app/second_screen.h"
 #include "den/base/log.h"
+#include "den/platform/engine_apps.h"
 #include "den/platform/lifecycle.h"
 #include "player_screen.h"
 
@@ -284,7 +285,10 @@ void PlayerScreen::DrawOverlays(ui::Context& ctx, const gfx::Rect& area, const p
 void PlayerScreen::DrawGameLayer(ui::Context& ctx, const gfx::Rect& area, bool menu_here) {
     Services& svc = Svc();
     gfx::Canvas& canvas = *ctx.canvas;
-    canvas.FillRect(area, gfx::Color::Rgb(0x000000));
+    const bool transparent_overlay = pal::engine_apps::OverlayDrawing();
+    if (!transparent_overlay) {
+        canvas.FillRect(area, gfx::Color::Rgb(0x000000));
+    }
     const player::Snapshot snapshot = svc.player->GetSnapshot();
     // The picture pages leave the game as it is, beside the menu: it is what is being chosen.
     const bool choosing = menu_here && (view_ == View::Picture || view_ == View::PictureAdjust);
@@ -294,22 +298,24 @@ void PlayerScreen::DrawGameLayer(ui::Context& ctx, const gfx::Rect& area, bool m
     // and the second display shows its screen as always.
     const bool black = snapshot.bfi_black && !swapped_;
     svc.black_frame = black;
-    if (portrait_deck && !black) {
-        touch_.DrawShell(ctx);
-    }
-    if (dual_.Active()) {
-        // Each screen at its own size; what the second display shows is drawn by its own frame.
-        const bool integer = size_ == ScreenSize::PixelPerfect ||
-                             svc.settings->GetBool("player.integer_scale", false);
-        dual_.DrawMain(ctx, room, integer, view_ == View::Closed && !touch_.Visible(), black);
-    } else if (!black) {
-        const Placement placement = Place(size_, room, snapshot.frame_width, snapshot.frame_height,
-                                          snapshot.aspect, canvas.Scale());
-        if (placement.aspect != aspect_sent_) {
-            svc.player->SetAspectOverride(placement.aspect);
-            aspect_sent_ = placement.aspect;
+    if (!transparent_overlay) {
+        if (portrait_deck && !black) {
+            touch_.DrawShell(ctx);
         }
-        svc.player->Draw(canvas, placement.area);
+        if (dual_.Active()) {
+            // Each screen at its own size; what the second display shows is drawn by its own frame.
+            const bool integer = size_ == ScreenSize::PixelPerfect ||
+                                 svc.settings->GetBool("player.integer_scale", false);
+            dual_.DrawMain(ctx, room, integer, view_ == View::Closed && !touch_.Visible(), black);
+        } else if (!black) {
+            const Placement placement = Place(size_, room, snapshot.frame_width, snapshot.frame_height,
+                                              snapshot.aspect, canvas.Scale());
+            if (placement.aspect != aspect_sent_) {
+                svc.player->SetAspectOverride(placement.aspect);
+                aspect_sent_ = placement.aspect;
+            }
+            svc.player->Draw(canvas, placement.area);
+        }
     }
     const Services::SafePadding safe = SafeMargins();
     const float room_bottom = portrait_deck ? touch_.GameRoom().Bottom() - area.y : area.h;

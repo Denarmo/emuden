@@ -13,6 +13,7 @@
 #include "den/base/log.h"
 #include "den/gfx/gl.h"
 #include "den/gfx/images.h"
+#include "den/platform/engine_apps.h"
 #include "den/platform/lifecycle.h"
 #include "den/platform/second_display.h"
 #include "den/system/device.h"
@@ -237,6 +238,22 @@ int Run(int argc, char** argv) {
             automation.Pump();
             events.clear();
             input.Poll(events);
+            {
+                std::vector<pal::engine_apps::OverlayPointer> overlay_ptrs;
+                pal::engine_apps::TakeOverlayPointer(overlay_ptrs);
+                for (const pal::engine_apps::OverlayPointer& ptr : overlay_ptrs) {
+                    input::Event ev;
+                    ev.type = ptr.kind == pal::engine_apps::OverlayPointer::Kind::Down
+                                  ? input::Event::Type::PointerDown
+                              : ptr.kind == pal::engine_apps::OverlayPointer::Kind::Move
+                                  ? input::Event::Type::PointerMove
+                                  : input::Event::Type::PointerUp;
+                    ev.x = ptr.x;
+                    ev.y = ptr.y;
+                    ev.down = ptr.kind != pal::engine_apps::OverlayPointer::Kind::Up;
+                    events.push_back(ev);
+                }
+            }
             for (input::Event& event : events) {
                 if (title_bar.HandleEvent(event, *svc.window, svc.quit)) {
                     continue;
@@ -273,17 +290,27 @@ int Run(int argc, char** argv) {
                 hook();
             }
 
+            const bool overlay = hidden && pal::engine_apps::OverlayBeginFrame();
             int width = 0, height = 0;
-            svc.window->PixelSize(width, height);
+            if (overlay) {
+                pal::engine_apps::OverlayPixelSize(width, height);
+            } else {
+                svc.window->PixelSize(width, height);
+            }
             if (width <= 0 || height <= 0) {
-                pal::SleepMs(50);
+                if (overlay) {
+                    pal::engine_apps::OverlayEndFrame();
+                    pal::SleepMs(16);
+                } else {
+                    pal::SleepMs(50);
+                }
                 continue;
             }
             // The screens get the window below the app's own title bar, if it has one: with GL's
             // origin at the bottom left, a shorter canvas leaves the bar's rows free.
             // The bar keeps its size as the window is resized: it follows the display's scale.
             const float bar_scale = svc.window->DisplayScale();
-            const int bar = title_bar.PixelHeight(*svc.window, bar_scale);
+            const int bar = overlay ? 0 : title_bar.PixelHeight(*svc.window, bar_scale);
             svc.title_bar_px = bar;
             const float scale = PixelScale(width, height - bar);
             const pal::SafeInsets insets = svc.window->SafeArea();
@@ -294,7 +321,7 @@ int Run(int argc, char** argv) {
                 static_cast<float>(insets.right) * inv,
                 static_cast<float>(insets.bottom) * inv,
             };
-            device.BeginFrame(width, height, svc.theme->page);
+            device.BeginFrame(width, height, overlay ? gfx::Color{0, 0, 0, 0} : svc.theme->page);
             canvas.Begin(width, height - bar, scale);
             ui::Context ctx;
             ctx.canvas = &canvas;
@@ -306,13 +333,15 @@ int Run(int argc, char** argv) {
             ctx.time = now;
             svc.black_frame = false;
             stage.Frame(ctx);
-            for (const auto& overlay : registry.Overlays()) {
-                overlay(ctx);
+            for (const auto& overlay_draw : registry.Overlays()) {
+                overlay_draw(ctx);
             }
             canvas.End();
-            canvas.Begin(width, height, bar_scale);
-            title_bar.Draw(ctx, *svc.window, width, bar);
-            canvas.End();
+            if (!overlay) {
+                canvas.Begin(width, height, bar_scale);
+                title_bar.Draw(ctx, *svc.window, width, bar);
+                canvas.End();
+            }
             // Until the next frame the canvas measures the page: events, frame hooks and pages
             // built between frames lay out and hit-test by it, not by the bar's scale.
             canvas.SetSize(width, height - bar, scale);
@@ -320,10 +349,12 @@ int Run(int argc, char** argv) {
                 hook(width, height);
             }
             automation.AfterDraw(width, height);
-            if (!hidden) {
+            if (overlay) {
+                pal::engine_apps::OverlayEndFrame();
+            } else if (!hidden) {
                 svc.window->Swap();
             } else if (!pal::GetSecondDisplay().Ready()) {
-                pal::SleepMs(100); // nothing of the app is shown anywhere: it idles
+                pal::SleepMs(svc.engine->Running() ? 16 : 100); // nothing shown: wait, or poll fast during engine run
             }
             // Without vsync (a hidden or occluded window) the loop must not spin.
             if (pal::NowSeconds() - now < 0.002) {

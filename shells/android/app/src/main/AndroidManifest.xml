@@ -86,6 +86,17 @@
             android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
 
+        <!-- Translucent pause menu overlay shown directly on top of a running engine app. -->
+        <activity
+            android:name=".EngineMenuActivity"
+            android:exported="false"
+            android:taskAffinity="io.github.denarmo.emuden.overlay"
+            android:launchMode="singleInstance"
+            android:excludeFromRecents="true"
+            android:resizeableActivity="true"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:theme="@style/OverlayTheme" />
+
         <!-- The game an engine app was started with, for that app only (EngineApps.java). -->
         <provider
             android:name=".GameProvider"

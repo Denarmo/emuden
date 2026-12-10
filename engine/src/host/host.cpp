@@ -246,6 +246,9 @@ private:
         if ((window_hidden_ || ecp_) && !app_engine_ && hooks_.window) {
             hooks_.window->Show();
         }
+        if (app_engine_) {
+            pal::engine_apps::CloseOverlay(true);
+        }
         window_hidden_ = false;
         log::Info("engine", "{} ended after {:.0f} s (exit code {})", request_.game_id, seconds,
                   code.value_or(-1));

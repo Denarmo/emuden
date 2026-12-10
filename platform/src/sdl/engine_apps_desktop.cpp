@@ -43,4 +43,33 @@ Status Configure(const std::string&, const std::string&, const std::string&) {
     return Status::Fail("This device starts no apps.");
 }
 
+void ShowOverlay() {}
+
+bool HideOverlay() {
+    return false;
+}
+
+void CloseOverlay(bool) {}
+
+bool OverlayReady() {
+    return false;
+}
+
+bool OverlayDrawing() {
+    return false;
+}
+
+void OverlayPixelSize(int& width, int& height) {
+    width = 0;
+    height = 0;
+}
+
+bool OverlayBeginFrame() {
+    return false;
+}
+
+void OverlayEndFrame() {}
+
+void TakeOverlayPointer(std::vector<OverlayPointer>&) {}
+
 } // namespace den::pal::engine_apps
