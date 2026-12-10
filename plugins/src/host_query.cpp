@@ -201,6 +201,20 @@ bool RealHost::Usable(const Loaded& loaded) const {
     return origin < views_.size() && views_[origin].revoked.empty() && DependsMet(loaded.manifest);
 }
 
+bool RealHost::IsBundledId(std::string_view id) const {
+    if (!deps_.bundled) {
+        return false;
+    }
+    std::size_t count = 0;
+    const BundledManifest* bundled = BundledManifests(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (id == bundled[i].id) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool RealHost::DependsMet(const Manifest& manifest) const {
     return std::all_of(manifest.depends.begin(), manifest.depends.end(), [&](const Dependency& dependency) {
         return std::any_of(manifests_.begin(), manifests_.end(), [&](const Loaded& other) {
@@ -303,6 +317,18 @@ Console RealHost::Describe(const Loaded& loaded, const SystemDef& system) const 
     }
     if (console.runner == Runner::Engine) {
         console.installed = true;
+        const Component* named_engine = loaded.manifest.EngineDownloadFor(deps_.platform_key);
+        if (named_engine == nullptr) {
+            for (const Component& component : loaded.manifest.components) {
+                if (component.type == TYPE_ENGINE) {
+                    named_engine = &component;
+                    break;
+                }
+            }
+        }
+        if (named_engine != nullptr) {
+            console.engine_name = named_engine->name.empty() ? named_engine->id : named_engine->name;
+        }
         // The built-in engine, when the plugin offers it as a download here; otherwise the
         // player brings it.
         if (const Component* engine = loaded.manifest.EngineDownloadFor(deps_.platform_key)) {

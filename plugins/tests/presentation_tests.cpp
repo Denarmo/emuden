@@ -183,8 +183,10 @@ TEST_CASE("the official manifests say what the app's tables said") {
     const std::set<std::string> digital = {"gb", "gbc", "gba", "nds", "nes", "snes", "genesis", "sms",
                                            "gg", "pico8", "virtualboy", "psx"};
     std::set<std::string> media;
+    std::size_t total_systems = 0;
     for (const Manifest& manifest : all) {
         for (const SystemDef& system : manifest.systems) {
+            ++total_systems;
             const Console& console = system.console;
             INFO(console.id);
             CHECK(console.pad_layout == (nintendo.contains(console.id) ? "nintendo" : "other"));
@@ -207,7 +209,7 @@ TEST_CASE("the official manifests say what the app's tables said") {
             }
         }
     }
-    CHECK(media.size() == all.size());
+    CHECK(media.size() == total_systems);
 
     const Component& gbads = CoreOf(all, "emuden.gba", "gbads");
     REQUIRE(gbads.screens.size() == 1);

@@ -115,6 +115,7 @@ struct Console {
     /// on disk and matches its checksum. One without a download is the player's to bring.
     bool engine_download = false;
     bool engine_downloaded = false;
+    std::string engine_name;
     std::string group;         // "nintendo", "sega", "sony", ...
     int order = 0;             // position on the home screen, ascending
     float cover_aspect = 1.0f; // width over height

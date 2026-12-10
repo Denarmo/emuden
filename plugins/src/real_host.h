@@ -169,6 +169,7 @@ private:
                      bool local = false);
     /// Every other console plugin it depends on is there, in a version of its range.
     bool DependsMet(const Manifest& manifest) const;
+    bool IsBundledId(std::string_view id) const;
     /// The console plugins of the developer folder, when developer mode is on.
     void LoadDeveloperManifests();
     /// The rules of the manifest's source; a note on that source when it breaks one.

@@ -166,9 +166,23 @@ TEST_CASE("every bundled manifest is read") {
             // blueMSX runs on the free C-BIOS, which comes as system files.
             CHECK(console.bios.empty());
             CHECK(manifest->SystemFilesFor("bluemsx", "android-arm64").size() == 2);
+        } else if (manifest->id == "emuden.switch2") {
+            REQUIRE(manifest->systems.size() == 2);
+            CHECK(console.id == "switch2");
+            CHECK(console.runner == Runner::Engine);
+            CHECK(manifest->systems[1].console.id == "switch");
+            CHECK(manifest->systems[1].console.runner == Runner::Engine);
+            const Component* win = manifest->EngineDownloadFor("windows-x86_64");
+            REQUIRE(win != nullptr);
+            CHECK(win->name == "DenNX");
+            CHECK(win->ExecutableFor("windows-x86_64") == "bin/emuden-switch2.exe");
+            CHECK(manifest->EngineDownloadFor("linux-x86_64") != nullptr);
+            const Component* android = manifest->EngineDownloadFor("android-arm64");
+            REQUIRE(android != nullptr);
+            CHECK(android->engine_app.package == "io.github.denarmo.dennx");
+            CHECK(android->engine_app.apk.has_value());
+            continue;
         }
-        // Switch 2 is installed by hand from a file, never built in.
-        CHECK(manifest->id != "emuden.switch2");
         CHECK(console.runner == Runner::Core);
     }
     CHECK((saw_gb && saw_psx));

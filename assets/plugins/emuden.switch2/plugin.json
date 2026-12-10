@@ -1,0 +1,261 @@
+{
+  "manifest_version": 1,
+  "id": "emuden.switch2",
+  "name": "Nintendo Switch 2 and Switch",
+  "version": "1.2.3",
+  "kind": "console",
+  "engine": "switch2",
+  "publisher": "EmuDEN",
+  "license": "GPL-3.0-or-later",
+  "summary": "Switch 2 and Switch games with DenNX, EmuDEN's own engine, downloaded like a core (an app of its own on Android). Decrypted dumps only; no firmware or keys.",
+  "api": 1,
+  "needs": [
+    "engine.switch2",
+    "settings.v1"
+  ],
+  "platforms": [
+    "android-arm64",
+    "linux-x86_64",
+    "windows-x86_64"
+  ],
+  "systems": [
+    {
+      "id": "switch2",
+      "name": "Nintendo Switch 2",
+      "short_name": "Switch 2",
+      "group": "nintendo",
+      "order": 0,
+      "content": {
+        "extensions": [
+          "nup"
+        ],
+        "scanner": "switch2",
+        "folder_aliases": [
+          "switch 2",
+          "ns2",
+          "nx2",
+          "nintendo switch 2",
+          "nintendoswitch2"
+        ],
+        "zip": "no"
+      },
+      "artwork": {
+        "launchbox": "Nintendo Switch 2"
+      },
+      "presentation": {
+        "cover_aspect": 1.0,
+        "handheld": false,
+        "right_stick_holds": false,
+        "layout": "other",
+        "digital_only": false,
+        "media": {
+          "shape": "card",
+          "aspect": 0.68
+        }
+      }
+    },
+    {
+      "id": "switch",
+      "name": "Nintendo Switch",
+      "short_name": "Switch",
+      "group": "nintendo",
+      "order": 1,
+      "content": {
+        "extensions": [
+          "nsp",
+          "xci"
+        ],
+        "scanner": "switch2",
+        "folder_aliases": [
+          "switch",
+          "ns",
+          "nx",
+          "nintendo switch",
+          "nintendoswitch"
+        ],
+        "zip": "no"
+      },
+      "artwork": {
+        "launchbox": "Nintendo Switch"
+      },
+      "presentation": {
+        "cover_aspect": 1.0,
+        "handheld": false,
+        "right_stick_holds": false,
+        "layout": "other",
+        "digital_only": false,
+        "media": {
+          "shape": "cartridge",
+          "style": "switch"
+        }
+      }
+    }
+  ],
+  "components": [
+    {
+      "id": "nx2",
+      "type": "engine",
+      "name": "DenNX",
+      "license": "GPL-3.0-or-later",
+      "homepage": "https://github.com/Denarmo/DenNX",
+      "delivery": {
+        "android-arm64": "download",
+        "linux-x86_64": "download",
+        "windows-x86_64": "download"
+      },
+      "executable": {
+        "linux-x86_64": "bin/emuden-switch2",
+        "windows-x86_64": "bin/emuden-switch2.exe"
+      },
+      "version": "2026.12.10",
+      "downloads": {
+        "linux-x86_64": {
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2026-11-23/emuden-switch2-60e04f7fec67-linux-x86_64.zip",
+          "sha256": "c02b734757c69fa58f6b68b3a9bb03e83307d2469dde5536f431ee492d302c63",
+          "size": 6307866,
+          "archive": "zip"
+        },
+        "windows-x86_64": {
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2026-12-10/emuden-switch2-81a630baf6fc-windows-x86_64.zip",
+          "sha256": "72e4fa4bf25cfcbea7507092a344ce740dddc415cce046b43694eb7db1d81bbb",
+          "size": 51830263,
+          "archive": "zip"
+        }
+      },
+      "ecp": {
+        "id": "io.github.denarmo.dennx",
+        "level": 2,
+        "capabilities": [
+          "pause",
+          "menu",
+          "fast_forward",
+          "settings",
+          "screenshot",
+          "perf",
+          "hud",
+          "notify",
+          "volume"
+        ]
+      },
+      "android": {
+        "package": "io.github.denarmo.dennx",
+        "cert_sha256": "29fab5c39cdeea0bb3d5a26ab761082e009e47c7b7d7c64d89519bc8fda27ca9",
+        "min_version_code": 306,
+        "apk": {
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2026-12-10/dennx-2026.12.10-android-arm64.apk",
+          "sha256": "cc6a90dbff9726b64908f118699ac22dd9c016d0829dbfb28daf0b9ddd80c951",
+          "size": 14892239,
+          "archive": "none"
+        }
+      }
+    }
+  ],
+  "capabilities": {
+    "addons": true
+  },
+  "settings": [
+    {
+      "key": "resolution",
+      "section": "Graphics",
+      "type": "choice",
+      "scope": "game",
+      "apply": {
+        "native_setting": "resolution_setup"
+      }
+    },
+    {
+      "key": "scaling_filter",
+      "section": "Graphics",
+      "type": "choice",
+      "scope": "game",
+      "apply": {
+        "native_setting": "scaling_filter"
+      }
+    },
+    {
+      "key": "anti_aliasing",
+      "section": "Graphics",
+      "type": "choice",
+      "scope": "game",
+      "apply": {
+        "native_setting": "anti_aliasing"
+      }
+    },
+    {
+      "key": "aspect_ratio",
+      "section": "Graphics",
+      "type": "choice",
+      "scope": "game",
+      "apply": {
+        "native_setting": "aspect_ratio"
+      }
+    },
+    {
+      "key": "frame_limit",
+      "section": "Graphics",
+      "type": "range",
+      "scope": "game",
+      "apply": {
+        "native_setting": "nx2_frame_rate_limit"
+      }
+    },
+    {
+      "key": "texture_quality",
+      "section": "Graphics",
+      "type": "choice",
+      "scope": "game",
+      "apply": {
+        "native_setting": "renderer.texture_quality"
+      }
+    },
+    {
+      "key": "fsr_upscaling",
+      "section": "Graphics",
+      "type": "choice",
+      "scope": "game",
+      "apply": {
+        "native_setting": "renderer.fsr_upscaling"
+      }
+    },
+    {
+      "key": "fsr_frame_gen",
+      "section": "Graphics",
+      "type": "toggle",
+      "scope": "game",
+      "apply": {
+        "native_setting": "renderer.fsr_frame_gen"
+      }
+    },
+    {
+      "key": "docked",
+      "section": "System",
+      "type": "toggle",
+      "scope": "game",
+      "apply": {
+        "native_setting": "use_docked_mode"
+      }
+    },
+    {
+      "key": "language",
+      "section": "System",
+      "type": "choice",
+      "scope": "console",
+      "apply": {
+        "native_setting": "language_index"
+      }
+    },
+    {
+      "key": "region",
+      "section": "System",
+      "type": "choice",
+      "scope": "console",
+      "apply": {
+        "native_setting": "region_index"
+      }
+    }
+  ],
+  "sync": {
+    "saves": true,
+    "settings": true
+  }
+}

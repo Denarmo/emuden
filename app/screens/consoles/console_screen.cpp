@@ -265,6 +265,9 @@ private:
 
     static void EngineRows(const plugins::Console& console, std::vector<ui::RowSpec>& rows) {
         const std::string system = console.id;
+        const auto app = Svc().plugins->CoreFor(system);
+        const bool is_android_app =
+            app && app->runner == plugins::Runner::Engine && !app->engine.package.empty();
         if (const JobPtr job = ConsoleJob(system)) {
             rows.push_back(ActionRow("console.cancel", "Cancel", [job] { job->Cancel(); }));
         } else if (console.engine_download && !console.engine_downloaded) {
@@ -279,12 +282,37 @@ private:
             if (console.update_available) {
                 rows.push_back(ActionRow("console.update", "Update", [console] { Start(console, "updated"); }));
             }
+            if (!is_android_app) {
+                rows.push_back(ActionRow("console.repair", "Repair", [console] { Start(console, "repaired"); },
+                                         "Downloads and checks the core again"));
+                rows.push_back(ActionRow("console.remove", "Remove", [console] {
+                    Svc().stage->Confirm(TrF("Remove {}?", console.name),
+                                         "Its core is deleted. Games, saves and states stay.", "Remove", [console] {
+                                             TrackConsoleJob(console.id, console.name, "removed",
+                                                             Svc().plugins->Remove(console.id));
+                                         });
+                }));
+            }
+        }
+        const std::string core_label =
+            !console.engine_name.empty() ? console.engine_name
+                                         : (app && !app->name.empty() ? app->name : std::string("DenNX"));
+        if (!is_android_app && console.engine_download) {
+            rows.push_back(ValueRow("console.core", "Core", [core_label] { return core_label; }));
         }
         // The engine app draws the game on its own.
         rows.push_back(ValueRow("console.bfi", BFI_LABEL, [] { return std::string("Not with an engine"); }));
+        auto append_extensions = [&] {
+            std::string extensions;
+            for (const std::string& extension : console.extensions) {
+                extensions += (extensions.empty() ? "" : ", ") + extension;
+            }
+            if (!extensions.empty()) {
+                rows.push_back(ValueRow("console.files", "Game files", [extensions] { return extensions; }));
+            }
+        };
         // On Android the engine is an app of its own (DenNX), installed and started by EmuDEN.
-        if (const auto app = Svc().plugins->CoreFor(system);
-            app && app->runner == plugins::Runner::Engine && !app->engine.package.empty()) {
+        if (is_android_app) {
             ui::RowSpec row = ValueRow("console.engine", "Engine app", [system] {
                 const auto found = Svc().plugins->CoreFor(system);
                 return found && found->installed ? (found->name.empty() ? found->id : found->name)
@@ -293,9 +321,13 @@ private:
             row.description = "These games run in " + (app->name.empty() ? app->id : app->name) +
                               ", an app of its own that EmuDEN starts";
             rows.push_back(std::move(row));
-            RemoveRow(console, rows);
+            append_extensions();
+            if (!console.source.empty()) {
+                RemoveRow(console, rows);
+            }
             return;
         }
+        append_extensions();
         ui::RowSpec engine = ValueRow(
             "console.engine", "Engine program",
             [system] {
@@ -338,12 +370,14 @@ private:
             return text.empty() ? std::string("Default") : text;
         }));
         rows.back().description = "The list \"" + engine::ArgsKey(system) + "\" in settings.json replaces them";
-        ui::RowSpec note = ValueRow("console.engine_note", "About the engine",
-                                    [] { return std::string("Installed emulator"); });
-        note.description = "Until the engine plugin exists, EmuDEN starts the emulator installed on this device, "
-                           "and saves and settings stay in that emulator";
-        rows.push_back(std::move(note));
-        RemoveRow(console, rows);
+        if (!console.engine_download) {
+            ui::RowSpec note = ValueRow("console.engine_note", "About the engine",
+                                        [] { return std::string("Installed emulator"); });
+            note.description = "Until the engine plugin exists, EmuDEN starts the emulator installed on this device, "
+                               "and saves and settings stay in that emulator";
+            rows.push_back(std::move(note));
+            RemoveRow(console, rows);
+        }
     }
 
     static void RemoveRow(const plugins::Console& console, std::vector<ui::RowSpec>& rows) {

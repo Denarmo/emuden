@@ -11,9 +11,10 @@ console's `cores` beside its libretro cores; it is chosen per console or per gam
 
 ## Switch 2: DenNX, EmuDEN's own engine, downloaded like a core
 
-Switch 2 is not shipped in any release (Windows zip, AppImage, APK). Its plugin,
-`emuden.switch2`, is in the official list like every other console, and its `engine` component
-pins the engine as a download per desktop platform:
+The engine binary/APK itself is not shipped inside EmuDEN releases; its plugin manifest
+(`emuden.switch2`) is bundled in `assets/plugins/` alongside every other console plugin and in
+the official index, so `Nintendo Switch 2` and `Nintendo Switch` appear immediately before
+any network refresh, and their `engine` component pins DenNX as a download per platform:
 
 ```json
 { "id": "nx2", "type": "engine", "name": "DenNX", "version": "0.0.3",

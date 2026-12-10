@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <deque>
 #include <format>
+#include <set>
 
 #include "den/app/console_state.h"
 #include "den/app/strings.h"
@@ -57,6 +58,13 @@ std::vector<fs::path> EarlierProfiles() {
         }
     }
     return found;
+}
+
+bool NeedsCoreInstall(const plugins::Console& console) {
+    if (console.runner == plugins::Runner::Engine) {
+        return console.engine_download && !console.engine_downloaded && !Svc().engine->Available(console.id);
+    }
+    return !console.installed && console.available;
 }
 
 class SetupScreen final : public ui::Page {
@@ -121,7 +129,7 @@ public:
         if (!queue_.empty() && !ConsoleJob(current_)) {
             current_ = queue_.front();
             queue_.pop_front();
-            if (const auto console = Svc().plugins->FindConsole(current_); console && !console->installed) {
+            if (const auto console = Svc().plugins->FindConsole(current_); console && NeedsCoreInstall(*console)) {
                 TrackConsoleJob(console->id, console->name, "installed", Svc().plugins->Install(console->id));
             }
         }
@@ -221,6 +229,7 @@ private:
     void ConsoleRows(std::vector<ui::RowSpec>& rows) {
         Services& svc = Svc();
         std::vector<std::string> missing;
+        std::set<std::string> seen_engine_plugins;
         for (const library::SystemInfo& info : svc.library->Systems()) {
             const auto console = svc.plugins->FindConsole(info.id);
             if (!console) {
@@ -234,8 +243,13 @@ private:
                                        [id = info.id] { Svc().stage->Push("console", {{"system", id}}); });
             row.description = GameCount(info.game_count);
             rows.push_back(std::move(row));
-            if (console->runner == plugins::Runner::Core && !console->installed && console->available) {
-                missing.push_back(info.id);
+            if (NeedsCoreInstall(*console)) {
+                const bool queued =
+                    console->runner != plugins::Runner::Engine ||
+                    seen_engine_plugins.insert(console->plugin_id).second;
+                if (queued) {
+                    missing.push_back(info.id);
+                }
             }
         }
         if (rows.empty()) {

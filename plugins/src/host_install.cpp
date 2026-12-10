@@ -451,8 +451,43 @@ Status RealHost::DoRemove(const std::string& system) {
         return Status::Fail("EmuDEN does not know the console \"" + system + "\".");
     }
     if (found.system->console.runner == Runner::Engine) {
-        // Nothing of it but its plugin is on the device: removing the console removes that.
         const Loaded& loaded = *found.loaded;
+        const std::string& key = loaded.manifest.engine;
+        const Component* engine = loaded.manifest.EngineDownloadFor(deps_.platform_key);
+        LoadEngines();
+        const bool has_downloaded = engines_.contains(key);
+        if (IsBundledId(loaded.manifest.id) || has_downloaded) {
+            if (IsAndroidKey(deps_.platform_key)) {
+                const std::string name =
+                    (engine && !engine->name.empty()) ? engine->name : found.system->console.name;
+                return Status::Fail(name + " is an app of its own: uninstall it in Android's settings.");
+            }
+            if (has_downloaded) {
+                const fs::path dir = EngineDir(key);
+                std::error_code ec;
+                if (fs::is_directory(dir, ec)) {
+                    for (const fs::directory_entry& entry : fs::directory_iterator(dir, ec)) {
+                        if (entry.path().filename() == "user") {
+                            continue;
+                        }
+                        fs::remove_all(entry.path(), ec);
+                        if (ec) {
+                            break;
+                        }
+                    }
+                }
+                if (ec) {
+                    return Status::Fail("The engine could not be removed (it may be running).");
+                }
+                engines_.erase(key);
+                SaveEngines();
+                checked_.erase("engine:" + key);
+                ++revision_;
+                return {};
+            }
+            return Status::Fail(found.system->console.name + " is part of EmuDEN.");
+        }
+        // Non-bundled manual engine plugin: removing the console removes its plugin folder.
         const fs::path dir = (loaded.local ? local_dir_ : plugins_dir_) / PathFromUtf8(loaded.manifest.id);
         std::error_code ec;
         if (loaded.developer || !fs::is_directory(dir, ec)) {

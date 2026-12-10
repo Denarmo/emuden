@@ -4,6 +4,12 @@ Check records moved out of `docs/status.md` on 2026-11-16, newest first as they 
 Each says what was built and run then; the code may have changed since. What holds today is
 in `docs/status.md`. SteamOS feature by feature: `docs/steamos.md`.
 
+## Switch 1/2 bundled like every other console & DenNX 2026.12.10 (2026-12-10)
+
+- **What was built:**
+  - `emuden`: bundled `assets/plugins/emuden.switch2/plugin.json` (`1.2.3`) into the app alongside all other official console manifests; added `Console::engine_name` (`host_query.cpp`), core-style `Remove` on downloaded desktop engine binaries while preserving `<data>/engines/switch2/user/` (`host_install.cpp`), `Consoles` subtitle & `ConsoleScreen` `Core` / `Game files` / `Repair` / `Remove` rows (`consoles_screen.cpp`, `console_screen.cpp`), and first-run Setup "Install all" inclusion/deduplication (`setup_screen.cpp`). Updated `plugins_tests.cpp`, `presentation_tests.cpp`, and `engine_app_tests.cpp`.
+  - `emuden-plugins` (Index 96, `emuden.switch2` `1.2.3`, commit `0bb8859`): packaged clean Windows DenNX `81a630b` (`emuden-switch2-81a630baf6fc-windows-x86_64.zip`, `51,830,263` bytes) and Android `dennx-2026.12.10-android-arm64.apk` (`versionCode=306`, `14,892,239` bytes), uploaded to `engines-switch2-2026-12-10`, signed, and verified; `linux-x86_64` kept at `2026.11.23` (`60e04f7fec67`).
+
 ## Switch 2 / DenNX Android integration (2026-12-09)
 
 - **What was built:**

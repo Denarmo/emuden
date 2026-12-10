@@ -228,6 +228,7 @@ TEST_CASE("the built-in engine is downloaded into the folder the engine host loo
     REQUIRE(job->State() == JobState::Done);
     console = host->FindConsole("switch2");
     REQUIRE(console);
+    CHECK(console->engine_name == "DenNX");
     CHECK(console->engine_downloaded);
     CHECK_FALSE(console->update_available);
     CHECK(fs::is_regular_file(scratch.dir / "engines" / "switch2" / "bin" / "emuden-switch2.exe"));
@@ -237,6 +238,18 @@ TEST_CASE("the built-in engine is downloaded into the folder the engine host loo
     // A changed program is not the one that was downloaded.
     { std::ofstream(scratch.dir / "engines" / "switch2" / "bin" / "emuden-switch2.exe", std::ios::binary) << "other"; }
     CHECK_FALSE(host->FindConsole("switch2")->engine_downloaded);
+
+    // Removing the downloaded engine deletes its binaries, keeps the player's user/ folder and
+    // leaves the console ready to install again.
+    const JobPtr remove_job = host->Remove("switch2");
+    jobs.Wait(remove_job);
+    INFO(remove_job->Error());
+    REQUIRE(remove_job->State() == JobState::Done);
+    console = host->FindConsole("switch2");
+    REQUIRE(console);
+    CHECK_FALSE(console->engine_downloaded);
+    CHECK_FALSE(fs::exists(scratch.dir / "engines" / "switch2" / "bin" / "emuden-switch2.exe"));
+    CHECK(fs::is_regular_file(scratch.dir / "engines" / "switch2" / "user" / "profile.dat"));
 }
 
 TEST_CASE("a console plugin without an engine download leaves the engine to the player", "[plugins][engine-app]") {
