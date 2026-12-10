@@ -48,7 +48,8 @@ std::optional<Package> ReadPackage(const fs::path& dir, FeaturePlugin::Trust tru
     if (!text || !IsFeatureManifest(*text)) {
         return std::nullopt;
     }
-    Result<FeatureManifest> manifest = ParseFeatureManifest(*text);
+    Result<FeatureManifest> manifest =
+        ParseFeatureManifest(*text, trust == FeaturePlugin::Trust::Developer);
     const Status trusted = manifest ? CheckTrust(*manifest, trust, source_owner) : Status();
     if (!manifest || !trusted.ok) {
         log::Warn("plugins", "{}: {}", PathToUtf8(dir.filename()),

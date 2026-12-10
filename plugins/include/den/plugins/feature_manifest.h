@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -82,6 +83,13 @@ struct FeatureAccess {
 /// KIND_FEATURE or KIND_INTERFACE (feature_host.h).
 bool IsPackageKind(std::string_view kind);
 
+struct GpuDriverPackage {
+    std::string id;
+    std::string name;
+    std::string version;
+    std::map<std::string, Download> downloads;
+};
+
 struct FeatureManifest {
     std::string id, name, publisher, summary, license;
     std::string kind = KIND_FEATURE;
@@ -90,6 +98,7 @@ struct FeatureManifest {
     std::string entry; // the script to run, relative to the package; empty for an interface
     std::string icon;
     std::string language, language_name; // a language pack: "es", "Español"
+    std::vector<GpuDriverPackage> drivers;
     Translations translations;           // its own texts in other languages
     std::vector<std::string> needs;
     FeatureAccess access;
@@ -104,7 +113,7 @@ struct FeatureManifest {
 /// Reads plugin.json of kind "feature" or "interface". An interface has no script and may ask
 /// for no permission. Fails with the reason for anything refused: an
 /// unknown permission, a host with a wildcard, a permission without its hosts or systems.
-Result<FeatureManifest> ParseFeatureManifest(std::string_view json);
+Result<FeatureManifest> ParseFeatureManifest(std::string_view json, bool developer = false);
 
 /// Whether the text is a manifest of a package kind at all (console manifests are not ours).
 bool IsFeatureManifest(std::string_view json);

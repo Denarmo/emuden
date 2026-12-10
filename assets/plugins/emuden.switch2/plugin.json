@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "emuden.switch2",
   "name": "Nintendo Switch 2 and Switch",
-  "version": "1.2.6",
+  "version": "1.2.9",
   "kind": "console",
   "engine": "switch2",
   "publisher": "EmuDEN",
@@ -107,7 +107,7 @@
         "linux-x86_64": "bin/emuden-switch2",
         "windows-x86_64": "bin/emuden-switch2.exe"
       },
-      "version": "2026.12.13",
+      "version": "2026.12.16",
       "downloads": {
         "linux-x86_64": {
           "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2026-11-23/emuden-switch2-60e04f7fec67-linux-x86_64.zip",
@@ -140,11 +140,11 @@
       "android": {
         "package": "io.github.denarmo.dennx",
         "cert_sha256": "29fab5c39cdeea0bb3d5a26ab761082e009e47c7b7d7c64d89519bc8fda27ca9",
-        "min_version_code": 309,
+        "min_version_code": 312,
         "apk": {
-          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2026-12-13/dennx-2026.12.13-android-arm64.apk",
-          "sha256": "8910847c38ef1bcd4463764cbff1a7eec251c77b6966cef337709997471f43f5",
-          "size": 14967007,
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2026-12-16/dennx-2026.12.16-android-arm64.apk",
+          "sha256": "3a5cbe749e4aa032719775f1bcac3d52b9e5f0d212749ac7aeb283ac20916192",
+          "size": 5870761,
           "archive": "none"
         }
       }

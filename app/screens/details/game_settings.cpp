@@ -13,6 +13,7 @@
 #include "den/app/black_frames.h"
 #include "den/app/player_view.h"
 #include "den/app/app.h"
+#include "den/app/gpu_driver_ui.h"
 #include "den/app/frame.h"
 #include "den/app/pages.h"
 #include "den/app/registry.h"
@@ -91,6 +92,9 @@ public:
                                       {Tr("engine.screen_app"), Tr("engine.screen_full"), Tr("engine.screen_window")}));
         } else {
             CoreRows(game, scope, rows);
+        }
+        if (auto gpu_row = ScopedGpuDriverRow("game_settings.gpu_driver", scope)) {
+            rows.push_back(std::move(*gpu_row));
         }
         AddRows(list, std::move(rows));
 

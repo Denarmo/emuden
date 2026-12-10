@@ -219,6 +219,8 @@ Result<std::unique_ptr<Link>> OpenEcpLink(const Install& install, const LaunchRe
         play.session = request.game_id;
         play.fullscreen = request.fullscreen;
         play.cover = request.cover;
+        play.gpu_driver = request.gpu_driver;
+        play.gpu_driver_id = request.gpu_driver_id;
         // The game takes this app's display; on a device with two the companion panel stays
         // on the other one.
         play.display = pal::apps::Display::Main;

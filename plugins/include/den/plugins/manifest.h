@@ -58,6 +58,8 @@ inline constexpr const char* TYPE_ENGINE_APP = "engine-app";
 /// Files a core needs in the system folder (PPSSPP's assets): a zip whose folder `entry`
 /// is unpacked there when the core is installed.
 inline constexpr const char* TYPE_SYSTEM_FILES = "system-files";
+/// A custom Vulkan GPU driver zip for Android standalone engines.
+inline constexpr const char* TYPE_GPU_DRIVER = "gpu-driver";
 
 /// The parts of an engine-app component beyond its desktop downloads.
 struct EngineAppSpec {

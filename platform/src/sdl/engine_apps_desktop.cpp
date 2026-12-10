@@ -72,4 +72,16 @@ void OverlayEndFrame() {}
 
 void TakeOverlayPointer(std::vector<OverlayPointer>&) {}
 
+bool CanPickGpuDriverZip() {
+    return false;
+}
+
+bool PickGpuDriverZip() {
+    return false;
+}
+
+std::optional<std::filesystem::path> TakePickedGpuDriverZip() {
+    return std::nullopt;
+}
+
 } // namespace den::pal::engine_apps

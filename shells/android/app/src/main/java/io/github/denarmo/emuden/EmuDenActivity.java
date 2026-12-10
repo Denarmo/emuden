@@ -11,6 +11,7 @@ import android.content.res.AssetManager;
 import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -506,10 +507,79 @@ public class EmuDenActivity extends SDLActivity {
     }
 
     public static String enginePlay(String pkg, String cert, String path, int port, String token, String session,
-                                    boolean fullscreen, int display, String cover) {
+                                    boolean fullscreen, int display, String cover,
+                                    String gpuDriver, String gpuDriverId) {
         EmuDenActivity activity = self;
-        return activity != null ? EngineApps.play(activity, pkg, cert, path, port, token, session, fullscreen, display, cover)
+        return activity != null ? EngineApps.play(activity, pkg, cert, path, port, token, session,
+                                                  fullscreen, display, cover, gpuDriver, gpuDriverId)
                 : "error:The app is closing";
+    }
+
+    private static final int REQUEST_DRIVER_ZIP = 0x4403;
+    private static final Object DRIVER_PICK_LOCK = new Object();
+    private static String pendingPickedDriverZip = "";
+
+    public static boolean enginePickGpuDriverZip() {
+        EmuDenActivity activity = self;
+        if (activity == null) {
+            return false;
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("application/zip");
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
+                        "application/zip", "application/x-zip-compressed", "application/octet-stream"
+                });
+                activity.startActivityForResult(intent, REQUEST_DRIVER_ZIP);
+            } catch (Exception e) {
+                Log.w("emuden", "cannot open GPU driver zip picker", e);
+            }
+        });
+        return true;
+    }
+
+    public static String takePickedGpuDriverZip() {
+        synchronized (DRIVER_PICK_LOCK) {
+            String path = pendingPickedDriverZip;
+            pendingPickedDriverZip = "";
+            return path;
+        }
+    }
+
+    private void onDriverZipPicked(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            return;
+        }
+        final Uri uri = data.getData();
+        new Thread(() -> {
+            File outFile = new File(getCacheDir(), "driver_import_" + System.currentTimeMillis() + ".zip");
+            long total = 0;
+            final long maxBytes = 64L * 1024L * 1024L;
+            byte[] buffer = new byte[65536];
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 OutputStream out = new FileOutputStream(outFile)) {
+                if (in == null) {
+                    throw new IOException("cannot open picked zip");
+                }
+                int n;
+                while ((n = in.read(buffer)) > 0) {
+                    total += n;
+                    if (total > maxBytes) {
+                        throw new IOException("driver zip exceeds 64 MiB limit");
+                    }
+                    out.write(buffer, 0, n);
+                }
+                synchronized (DRIVER_PICK_LOCK) {
+                    pendingPickedDriverZip = outFile.getAbsolutePath();
+                }
+            } catch (Exception e) {
+                Log.w("emuden", "failed to copy picked GPU driver zip", e);
+                //noinspection ResultOfMethodCallIgnored
+                outFile.delete();
+            }
+        }, "driver-zip-import").start();
     }
 
     public static String engineOpen(String pkg, String cert, String path, int display) {
@@ -605,6 +675,10 @@ public class EmuDenActivity extends SDLActivity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == StorageAccess.REQUEST_FOLDER) {
             storage.onFolderPicked(resultCode, data);
+            return;
+        }
+        if (requestCode == REQUEST_DRIVER_ZIP) {
+            onDriverZipPicked(resultCode, data);
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);

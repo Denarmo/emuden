@@ -11,6 +11,7 @@
 #include "den/app/game_prefs.h"
 #include "den/app/launch.h"
 #include "den/app/player_hooks.h"
+#include "den/system/gpu_drivers.h"
 
 namespace den::app {
 
@@ -36,6 +37,11 @@ void StartInEngine(const library::Entry& game) {
     request.title = game.name;
     request.content = PathFromUtf8(game.path);
     request.fullscreen = EngineFullscreenFor(game, svc.window->Fullscreen());
+    if (const auto driver = system::ResolveDriver(
+            svc.data_dir, system::Store(), system::Scope::Game(game.system, game.id))) {
+        request.gpu_driver = driver->zip_path;
+        request.gpu_driver_id = driver->id;
+    }
     BootGame(game, BootRunner::Engine, [request, name = game.name, system = game.system] {
         log::Info("launch", "engine: {} ({})", name, system);
         if (const Status started = Svc().engine->Start(request); !started) {

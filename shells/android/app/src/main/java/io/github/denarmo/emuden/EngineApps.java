@@ -195,7 +195,8 @@ final class EngineApps {
 
     /** Starts a game in the engine: section 3 of the protocol. */
     static String play(Activity activity, String pkg, String cert, String path, int port, String token,
-                       String session, boolean fullscreen, int display, String cover) {
+                       String session, boolean fullscreen, int display, String cover,
+                       String gpuDriver, String gpuDriverId) {
         String installed = query(activity, pkg);
         if (installed.isEmpty()) {
             return "error:The engine app is not installed";
@@ -225,11 +226,27 @@ final class EngineApps {
                 .putExtra(EXTRA + "FULLSCREEN", fullscreen);
         // The boot screen as it was: the engine shows it until its game's first frame, so the
         // change of app is not seen (ECP SPEC, section 3).
+        ClipData clip = null;
         if (cover != null && !cover.isEmpty() && new File(cover).isFile()) {
             Uri picture = GameProvider.uriFor(activity, new File(cover));
-            intent.setClipData(ClipData.newRawUri("cover", picture));
+            clip = ClipData.newRawUri("cover", picture);
             intent.putExtra(EXTRA + "COVER", picture)
                     .putExtra(EXTRA + "COVER_COLOR", COVER_COLOR);
+        }
+        if (gpuDriver != null && !gpuDriver.isEmpty()
+                && gpuDriverId != null && !gpuDriverId.isEmpty()
+                && new File(gpuDriver).isFile()) {
+            Uri driverUri = GameProvider.uriFor(activity, new File(gpuDriver));
+            if (clip == null) {
+                clip = ClipData.newRawUri("gpu_driver", driverUri);
+            } else {
+                clip.addItem(new ClipData.Item(driverUri));
+            }
+            intent.putExtra(EXTRA + "GPU_DRIVER", driverUri)
+                    .putExtra(EXTRA + "GPU_DRIVER_ID", gpuDriverId);
+        }
+        if (clip != null) {
+            intent.setClipData(clip);
         }
         return start(activity, intent, display, true);
     }

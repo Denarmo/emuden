@@ -6,6 +6,7 @@
 #include "den/base/language.h"
 #include "den/plugins/feature_manifest.h"
 #include "json_util.h"
+#include "manifest_parts.h"
 
 namespace den::plugins {
 
@@ -167,7 +168,7 @@ bool IsFeatureManifest(std::string_view text) {
 }
 
 bool IsPackageKind(std::string_view kind) {
-    return kind == KIND_FEATURE || kind == KIND_INTERFACE;
+    return kind == KIND_FEATURE || kind == KIND_INTERFACE || kind == KIND_GPU_DRIVER;
 }
 
 bool OffersHomeInterface(const FeaturePlugin& plugin) {
@@ -194,7 +195,7 @@ bool OffersQuickSettings(const FeaturePlugin& plugin) {
     return plugin.kind == KIND_INTERFACE && Contains(plugin.needs, NEED_QUICK_SETTINGS);
 }
 
-Result<FeatureManifest> ParseFeatureManifest(std::string_view text) {
+Result<FeatureManifest> ParseFeatureManifest(std::string_view text, bool developer) {
     if (text.size() > MAX_MANIFEST_SIZE) {
         return Status::Fail("the manifest is too large");
     }
@@ -232,6 +233,74 @@ Result<FeatureManifest> ParseFeatureManifest(std::string_view text) {
         if (!Contains(capabilities, need)) {
             return Status::Fail("Needs a newer EmuDEN (" + need + ")");
         }
+    }
+    if (manifest.kind == KIND_GPU_DRIVER) {
+        for (const char* forbidden : {"feature", "interface", "interfaces", "quick_settings",
+                                      "themes", "language", "engine", "systems", "settings",
+                                      "sync", "capabilities"}) {
+            if (root->Find(forbidden) != nullptr) {
+                return Status::Fail(std::string("a GPU driver plugin cannot have ") + forbidden);
+            }
+        }
+        manifest.icon = root->String("icon");
+        if (!manifest.icon.empty() &&
+            (!IsSafeRelativePath(manifest.icon) || !manifest.icon.ends_with(".png"))) {
+            return Status::Fail("the icon is not a PNG of the package");
+        }
+        const JsonValue* components = root->Find("components");
+        if (components == nullptr || components->kind != JsonValue::Kind::Array ||
+            components->items.empty()) {
+            return Status::Fail(manifest.id + " has no GPU driver components");
+        }
+        for (const JsonValue& item : components->items) {
+            if (item.kind != JsonValue::Kind::Object) {
+                return Status::Fail(manifest.id + " has an invalid component");
+            }
+            if (item.String("type") != TYPE_GPU_DRIVER) {
+                return Status::Fail(manifest.id + " has a non-gpu-driver component");
+            }
+            GpuDriverPackage driver;
+            driver.id = item.String("id");
+            if (driver.id.empty() || driver.id.size() > 64 ||
+                ("plugin." + manifest.id + "." + driver.id).size() > 128 ||
+                !std::all_of(driver.id.begin(), driver.id.end(), [](unsigned char c) {
+                    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                           c == '_' || c == '+' || c == '-';
+                })) {
+                return Status::Fail(manifest.id + " has an invalid GPU driver component id");
+            }
+            const bool duplicate = std::any_of(
+                manifest.drivers.begin(), manifest.drivers.end(),
+                [&](const GpuDriverPackage& other) { return other.id == driver.id; });
+            if (duplicate) {
+                return Status::Fail(manifest.id + " lists GPU driver " + driver.id + " twice");
+            }
+            driver.name = item.String("name");
+            if (driver.name.empty()) {
+                return Status::Fail(manifest.id + " GPU driver " + driver.id + " has no name");
+            }
+            driver.version = item.String("version");
+            const JsonValue* downloads = item.Find("downloads");
+            if (downloads == nullptr || downloads->kind != JsonValue::Kind::Object ||
+                downloads->members.empty()) {
+                return Status::Fail(manifest.id + " GPU driver " + driver.id + " has no downloads");
+            }
+            for (const auto& [platform, val] : downloads->members) {
+                if (platform.empty()) {
+                    return Status::Fail(manifest.id + " has an empty download platform");
+                }
+                Result<Download> dl = ParseDownload(val, developer, false);
+                if (!dl) {
+                    return dl.status();
+                }
+                if (dl->archive != "none") {
+                    return Status::Fail("GPU driver downloads must set archive to \"none\"");
+                }
+                driver.downloads.emplace(platform, dl.take());
+            }
+            manifest.drivers.push_back(std::move(driver));
+        }
+        return manifest;
     }
     if (manifest.kind == KIND_INTERFACE) {
         // Data only: what the app draws is the app's code, so there is nothing to grant. It

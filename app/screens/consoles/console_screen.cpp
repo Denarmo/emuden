@@ -14,6 +14,7 @@
 #include "den/app/bios_import.h"
 #include "den/app/console_state.h"
 #include "den/app/app.h"
+#include "den/app/gpu_driver_ui.h"
 #include "den/app/frame.h"
 #include "den/app/pages.h"
 #include "den/app/registry.h"
@@ -126,6 +127,10 @@ public:
             EngineRows(*console, rows);
         } else {
             CoreRows(*console, rows);
+        }
+        if (auto gpu_row = ScopedGpuDriverRow(
+                "console.gpu_driver." + console->id, system::Scope::Console(console->id))) {
+            rows.push_back(std::move(*gpu_row));
         }
         AddRows(list, std::move(rows));
 

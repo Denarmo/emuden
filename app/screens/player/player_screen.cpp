@@ -14,6 +14,7 @@
 #include "den/app/game_prefs.h"
 #include "den/app/engine_setup.h"
 #include "den/app/registry.h"
+#include "den/system/gpu_drivers.h"
 #include "den/base/files.h"
 #include "den/base/log.h"
 #include "den/library/content.h"
@@ -172,6 +173,11 @@ void PlayerScreen::Begin(const std::filesystem::path& content, bool resume) {
         request.engine_setup = EngineSetupFor(core_);
         request.fullscreen = EngineFullscreenFor(game_, svc.window->Fullscreen());
         request.cover = BootCover();
+        if (const auto driver = system::ResolveDriver(
+                svc.data_dir, system::Store(), system::Scope::Game(game_.system, game_.id))) {
+            request.gpu_driver = driver->zip_path;
+            request.gpu_driver_id = driver->id;
+        }
     }
     log::Info("player", "open {} with {}", game_.name, core_.id);
     if (const Status opened = svc.player->Open(request); !opened) {

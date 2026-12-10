@@ -63,6 +63,8 @@ public:
         launch.content = request.content;
         launch.fullscreen = request.fullscreen;
         launch.cover = request.cover;
+        launch.gpu_driver = request.gpu_driver;
+        launch.gpu_driver_id = request.gpu_driver_id;
         launch.install = request.engine;
         launch.controlled = true;
         launch.setup = request.engine_setup;

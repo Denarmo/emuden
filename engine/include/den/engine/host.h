@@ -61,6 +61,9 @@ struct LaunchRequest {
     bool fullscreen = true;
     /// Engine apps (Android): a PNG it shows over its screen until its first frame.
     std::filesystem::path cover;
+    /// Android GPU driver archive shared via FileProvider when launching an engine app.
+    std::filesystem::path gpu_driver;
+    std::string gpu_driver_id;
     /// The engine to use; empty: the one Find gives for the system.
     std::optional<Install> install;
     /// Level 2: setting values by key (as text), sent with the launch.

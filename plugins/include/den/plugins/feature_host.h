@@ -36,6 +36,7 @@ class ModServices;
 /// docs/quick-settings.md and docs/themes.md in emuden-plugins).
 inline constexpr const char* KIND_FEATURE = "feature";
 inline constexpr const char* KIND_INTERFACE = "interface";
+inline constexpr const char* KIND_GPU_DRIVER = "gpu-driver";
 /// What an interface plugin offers, by the capabilities it needs.
 inline constexpr const char* NEED_HOME_INTERFACE = "interface.1";
 inline constexpr const char* NEED_QUICK_SETTINGS = "quick_settings.1";

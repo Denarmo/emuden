@@ -11,6 +11,7 @@
 
 #include "den/app/strings.h"
 #include "den/app/app.h"
+#include "den/app/gpu_driver_ui.h"
 #include "den/app/pages.h"
 #include "den/app/registry.h"
 #include "den/system/device.h"
@@ -113,6 +114,10 @@ std::vector<ui::RowSpec> DeviceRows() {
     });
     gpu.description = device.info.gpu_api;
     rows.push_back(std::move(gpu));
+
+    for (ui::RowSpec& row : GlobalGpuDriverRows()) {
+        rows.push_back(std::move(row));
+    }
 
     rows.push_back(ActionRow(
         "device.reset", "Reset to device defaults",

@@ -93,7 +93,8 @@ Status Play(const PlayRequest& request) {
     const jni::ActivityCall call;
     const jmethodID method =
         call.Method("enginePlay", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;"
-                                  "Ljava/lang/String;ZILjava/lang/String;)Ljava/lang/String;");
+                                  "Ljava/lang/String;ZILjava/lang/String;Ljava/lang/String;Ljava/lang/String;"
+                                  ")Ljava/lang/String;");
     if (!method) {
         return Status::Fail("This build cannot start engine apps.");
     }
@@ -104,11 +105,13 @@ Status Play(const PlayRequest& request) {
     jstring token = env->NewStringUTF(request.token.c_str());
     jstring session = env->NewStringUTF(request.session.c_str());
     jstring cover = env->NewStringUTF(PathToUtf8(request.cover).c_str());
+    jstring gpu_driver = env->NewStringUTF(PathToUtf8(request.gpu_driver).c_str());
+    jstring gpu_driver_id = env->NewStringUTF(request.gpu_driver_id.c_str());
     jobject answer = env->CallStaticObjectMethod(call.activity_class, method, package, cert, content,
                                                  static_cast<jint>(request.port), token, session,
                                                  request.fullscreen ? JNI_TRUE : JNI_FALSE, Where(request.display),
-                                                 cover);
-    for (jstring text : {package, cert, content, token, session, cover}) {
+                                                 cover, gpu_driver, gpu_driver_id);
+    for (jstring text : {package, cert, content, token, session, cover, gpu_driver, gpu_driver_id}) {
         env->DeleteLocalRef(text);
     }
     return Answer(call, answer);
@@ -366,6 +369,45 @@ void OverlayEndFrame() {
 
 void TakeOverlayPointer(std::vector<OverlayPointer>& out) {
     Overlay().TakePointer(out);
+}
+
+bool CanPickGpuDriverZip() {
+    return true;
+}
+
+bool PickGpuDriverZip() {
+    const jni::ActivityCall call;
+    const jmethodID method = call.Method("enginePickGpuDriverZip", "()Z");
+    if (!method) {
+        return false;
+    }
+    const jboolean result = call.env->CallStaticBooleanMethod(call.activity_class, method);
+    return !call.Threw() && result != JNI_FALSE;
+}
+
+std::optional<std::filesystem::path> TakePickedGpuDriverZip() {
+    const jni::ActivityCall call;
+    const jmethodID method = call.Method("takePickedGpuDriverZip", "()Ljava/lang/String;");
+    if (!method) {
+        return std::nullopt;
+    }
+    auto value = static_cast<jstring>(call.env->CallStaticObjectMethod(call.activity_class, method));
+    if (call.Threw() || value == nullptr) {
+        if (value != nullptr) {
+            call.env->DeleteLocalRef(value);
+        }
+        return std::nullopt;
+    }
+    const char* utf = call.env->GetStringUTFChars(value, nullptr);
+    std::string text = utf != nullptr ? utf : "";
+    if (utf != nullptr) {
+        call.env->ReleaseStringUTFChars(value, utf);
+    }
+    call.env->DeleteLocalRef(value);
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    return PathFromUtf8(text);
 }
 
 } // namespace den::pal::engine_apps

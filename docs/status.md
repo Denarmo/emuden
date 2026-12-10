@@ -34,6 +34,9 @@ which device, are in `docs/history.md`; add new ones there, newest first.
 - **Library.** Scan by console folder, zip and 7z, downloads filed under clean names, ROM
   hacks patched from BPS, IPS, UPS, xdelta and other formats, covers (`docs/covers.md`), the library
   tidy-up.
+- **Android custom Vulkan drivers & `gpu-driver` plugins (`system/gpu_drivers.{h,cpp}`, `plugins/`, `sync/`, `platform/`, `app/`):**
+  - Layered device-only `gpu.driver` setting (`Scope::Global` -> `Scope::Console` -> `Scope::Game`, excluded from sync under `gpu.`), AdrenoTools `.zip` inspection/import (`InspectDriverZip`/`ImportDriverZip`) and Android `ACTION_OPEN_DOCUMENT` picker, `kind: "gpu-driver"` plugins (`emuden.gpu-turnip` offering Mesa Mainline Turnip v32), Settings > Device / Console / Game UI controls, and combined `ClipData` URI forwarding to DenNX (`EXTRA_GPU_DRIVER` / `EXTRA_GPU_DRIVER_ID`).
+  - Verified with Windows unit tests (`den_system_tests`, `den_sync_tests`, `den_plugins_tests`, `den_bundled_plugins_in_sync`), Android debug APK build, and live Odin 3 Portal EmuDEN -> DenNX (`2026.12.16` v312) launches on System, Turnip v32 (`59.78–60.82 FPS` on Zelda OOT), and corrupted-driver fallback. Interactive system file-picker UI tap flow was not exercised automatically on device.
 - **Platforms.** Windows, Linux (AppImage, SteamOS in Game Mode: `docs/steamos.md`) and
   Android (portrait and landscape orientation with cutout/gesture insets; Retroid Pocket Duo and Xiaomi 24122RKC7G Android 16 phone tested; `shells/android/README.md`).
 

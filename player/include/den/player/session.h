@@ -88,6 +88,8 @@ struct OpenRequest {
     /// An engine app (Android): what it shows until its game's first frame, the boot screen
     /// as it was (a PNG; empty for none).
     std::filesystem::path cover;
+    std::filesystem::path gpu_driver;
+    std::string gpu_driver_id;
     /// RetroAchievements hardcore: no state is loaded (the resume state neither), no rewind
     /// and no cheats.
     bool hardcore = false;
