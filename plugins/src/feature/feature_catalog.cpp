@@ -111,6 +111,9 @@ RealFeatureHost::RealFeatureHost(const FeatureConfig& config, FeatureDeps deps)
         if (deps_.platform.empty()) {
             deps_.platform = pal::GetCaps().os;
         }
+        if (deps_.platform_key.empty()) {
+            deps_.platform_key = pal::GetCaps().platform_key;
+        }
         if (!deps_.services) {
             deps_.services = CreateLibraryServices(config.library, config.data_dir);
         }

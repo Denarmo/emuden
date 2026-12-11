@@ -154,3 +154,75 @@ TEST_CASE("RealFeatureHost installs and removes gpu-driver plugins") {
     CHECK_FALSE(IsRegularFile(installed_zip));
     CHECK_FALSE(IsRegularFile(installed_json));
 }
+
+TEST_CASE("RealFeatureHost installs gpu-driver plugins using platform_key when platform is OS") {
+    ScratchDir scratch;
+    Jobs jobs{2};
+    FakeWeb web;
+    auto services = std::make_shared<FakeServices>();
+    store::Settings settings(scratch.dir / "settings.json");
+
+    std::array<std::uint8_t, 32> seed{};
+    seed[7] = 5;
+    const KeyPair key = KeyPairFromSeed(seed);
+    const std::int64_t now = *ParseUtcTime("2026-11-13T00:00:00Z");
+
+    const std::string driver_zip = StoredZipOf({
+        {"meta.json", R"({"schemaVersion":1,"name":"Mesa Turnip 26","driverVersion":"26.0.1","libraryName":"vulkan.adreno.so","author":"Mesa"})"},
+        {"vulkan.adreno.so", "ELF-DUMMY-TURNIP"},
+    });
+    const std::string driver_sha = HashOf(driver_zip);
+    web.files["https://example.org/turnip.zip"] = driver_zip;
+
+    const std::string id = "emuden.turnip";
+    const std::string version = "1.0.0";
+    const std::string manifest = DriverManifestJson(id, version, driver_sha, driver_zip.size());
+    const std::string package = StoredZipOf({{"plugin.json", manifest}});
+    const std::string pkg_path = "packages/" + id + "-" + version + ".emuplugin";
+    web.files[std::string(BASE) + pkg_path] = package;
+
+    const std::string index_text =
+        R"({"index_version":1,"source":{"name":"EmuDEN"},"sequence":1,
+            "generated":"2026-11-12T00:00:00Z","expires":"2027-01-12T00:00:00Z",
+            "plugins":[{"id":")" + id + R"(","name":"Turnip Driver","version":")" + version +
+        R"(","kind":"gpu-driver","publisher":"EmuDEN","summary":"Vulkan driver.",
+            "api":1,"needs":["kind.gpu-driver"],"platforms":["android-arm64"],"code":"cores",
+            "package":{"url":")" + pkg_path + R"(","sha256":")" + HashOf(package) +
+        R"(","size":)" + std::to_string(package.size()) +
+        R"(}}],"revoked":[],"blocked_sha256":[]})";
+    const std::span<const std::uint8_t> bytes(
+        reinterpret_cast<const std::uint8_t*>(index_text.data()), index_text.size());
+    const std::array<std::string, 1> keys = {key.public_b64};
+    Index verified;
+    REQUIRE(VerifyIndex(index_text, SignEd25519(bytes, key), keys, 0, now, verified).check ==
+            IndexCheck::Ok);
+
+    FeatureConfig config;
+    config.data_dir = scratch.dir / "data";
+    config.jobs = &jobs;
+    config.settings = &settings;
+    config.app_version = "1.2.3";
+    FeatureDeps deps;
+    deps.http = web.Getter();
+    deps.services = services;
+    deps.downloads_dir = scratch.dir / "Downloads";
+    deps.platform = "android";
+    deps.platform_key = "android-arm64";
+    deps.now = [=] { return now; };
+    deps.index = [&] { return std::optional<Index>(verified); };
+    deps.index_url = std::string(BASE) + "index.json";
+    deps.source_trust = FeaturePlugin::Trust::Official;
+    deps.defaults = false;
+
+    auto host = CreateFeatureHostWith(config, std::move(deps));
+    const auto plugins = host->Plugins();
+    REQUIRE(plugins.size() == 1);
+    CHECK(plugins[0].id == id);
+
+    const JobPtr install_job = host->Install(id, true);
+    jobs.Wait(install_job);
+    REQUIRE(install_job->State() == JobState::Done);
+
+    CHECK(IsRegularFile(config.data_dir / "gpu_drivers" / "plugins" / id / "turnip.zip"));
+    CHECK(IsRegularFile(config.data_dir / "gpu_drivers" / "plugins" / id / "turnip.json"));
+}

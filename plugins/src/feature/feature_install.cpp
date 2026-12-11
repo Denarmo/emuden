@@ -206,7 +206,11 @@ Status RealFeatureHost::DoInstall(Job& job, const std::string& id, bool consent)
         fs::create_directories(driver_stage, ec);
         int installed_drivers = 0;
         for (const GpuDriverPackage& driver : package->manifest.drivers) {
-            auto dl_it = driver.downloads.find(deps_.platform);
+            auto dl_it = !deps_.platform_key.empty() ? driver.downloads.find(deps_.platform_key)
+                                                     : driver.downloads.end();
+            if (dl_it == driver.downloads.end()) {
+                dl_it = driver.downloads.find(deps_.platform);
+            }
             if (dl_it == driver.downloads.end()) {
                 dl_it = driver.downloads.find("any");
             }
