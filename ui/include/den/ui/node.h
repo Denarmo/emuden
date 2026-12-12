@@ -139,6 +139,13 @@ public:
         return false;
     }
     virtual void DragTo(float x, float y) {}
+    /// A drag starting on this point orbits/inspects the node (in any direction) without
+    /// scrolling; a tap without dragging still activates it.
+    virtual bool WantsOrbit(float x, float y) const {
+        return false;
+    }
+    virtual void OrbitDrag(float dx, float dy) {}
+    virtual void OrbitEnd() {}
     /// The height the node needs when laid out `width` wide, for content that wraps; negative
     /// keeps what Measure said. A column asks it of the children it stretches across.
     virtual float HeightForWidth(Context& ctx, float width);

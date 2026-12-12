@@ -214,6 +214,10 @@ void Page::ReleaseScrollers(double time) {
         node->scroller.EndDrag(time, node->snap ? node->SnapPoints() : std::vector<float>());
     }
     held_.clear();
+    if (orbit_node_) {
+        orbit_node_->OrbitEnd();
+        orbit_node_ = nullptr;
+    }
     drag_node_ = nullptr;
     value_node_ = nullptr;
 }
@@ -231,15 +235,16 @@ void Page::Prepare() {
     keep_scroll_ = true;
     // A finger on the page keeps its press, its drag or its slider through the rebuild, on
     // the nodes with the same ids; when one of them is gone it lets go.
-    Node* const before[] = {press_node_, drag_node_, value_node_};
-    std::string held_ids[3];
-    for (int i = 0; i < 3; ++i) {
+    Node* const before[] = {press_node_, drag_node_, value_node_, orbit_node_};
+    std::string held_ids[4];
+    for (int i = 0; i < 4; ++i) {
         held_ids[i] = before[i] ? before[i]->id : std::string();
     }
     focus_ = nullptr;
     press_node_ = nullptr;
     drag_node_ = nullptr;
     value_node_ = nullptr;
+    orbit_node_ = nullptr;
     held_.clear();
     root_.Clear();
     ResetRoot(root_);
@@ -252,9 +257,9 @@ void Page::Prepare() {
         }
     }
     if (pressed_) {
-        Node* found[3] = {};
+        Node* found[4] = {};
         bool lost = false;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             found[i] = held_ids[i].empty() ? nullptr : root_.FindById(held_ids[i]);
             lost = lost || (before[i] && !found[i]);
         }
@@ -264,6 +269,7 @@ void Page::Prepare() {
             press_node_ = found[0];
             drag_node_ = found[1];
             value_node_ = found[2]; // the drag takes hold of the new list at the next move
+            orbit_node_ = found[3];
         }
     }
     Node* target = keep.empty() ? nullptr : root_.FindById(keep);
@@ -364,6 +370,12 @@ void Page::Pointer(const input::Event& event, float scale, double time) {
             // along the finger's direction (a shelf inside the page), else the nearest that
             // can move at all.
             dragging_ = true;
+            if (press_node_ && press_node_->WantsOrbit(press_x_, press_y_)) {
+                orbit_node_ = press_node_;
+                SetFocus(press_node_, false);
+                orbit_node_->OrbitDrag(x - press_x_, y - press_y_);
+                break;
+            }
             const bool horizontal = std::fabs(x - press_x_) > std::fabs(y - press_y_);
             if (horizontal && press_node_ && press_node_->WantsDrag(press_x_, press_y_)) {
                 // A slider taken by its track: the value follows the finger, nothing scrolls.
@@ -390,7 +402,9 @@ void Page::Pointer(const input::Event& event, float scale, double time) {
             }
             break; // the content follows the finger from here, without a jump
         }
-        if (dragging_ && value_node_) {
+        if (dragging_ && orbit_node_) {
+            orbit_node_->OrbitDrag(dx, dy);
+        } else if (dragging_ && value_node_) {
             value_node_->DragTo(x, y); // may rebuild the page; the drag goes on with the new row
         } else if (dragging_ && drag_node_) {
             if (!drag_node_->scroller.Dragging()) { // the page was rebuilt under the finger

@@ -10,6 +10,8 @@
 #include "den/base/files.h"
 #include "den/base/log.h"
 #include "den/gfx/device.h"
+#include "face_images.h"
+#include "object_build.h"
 
 namespace den::app {
 
@@ -32,6 +34,25 @@ std::string LabelCover(const library::Entry& game, const LoadedFaces* faces, boo
     return faces != nullptr && !faces->cover.empty() ? faces->cover : game.cover;
 }
 
+// Crops `sub` inside an image of size (tex_w, tex_h) to fit `target_aspect` cleanly.
+gfx::Rect SubCoverUv(int tex_w, int tex_h, gfx::Rect sub, float target_aspect) {
+    if (tex_w <= 0 || tex_h <= 0 || sub.w <= 0 || sub.h <= 0 || target_aspect <= 0) {
+        return sub;
+    }
+    // Trim 3% margin off the detected label rect so border plastic pixels never bleed in.
+    const float ix = sub.w * 0.03f, iy = sub.h * 0.03f;
+    sub.x += ix;
+    sub.y += iy;
+    sub.w = std::max(0.05f, sub.w - 2.0f * ix);
+    sub.h = std::max(0.05f, sub.h - 2.0f * iy);
+    const float sub_w_px = sub.w * static_cast<float>(tex_w);
+    const float sub_h_px = sub.h * static_cast<float>(tex_h);
+    const gfx::Rect crop = gfx::CoverUv(static_cast<int>(std::max(1.0f, sub_w_px)),
+                                        static_cast<int>(std::max(1.0f, sub_h_px)),
+                                        gfx::Rect{0, 0, target_aspect * 100.0f, 100.0f});
+    return gfx::Rect{sub.x + crop.x * sub.w, sub.y + crop.y * sub.h, crop.w * sub.w, crop.h * sub.h};
+}
+
 } // namespace
 
 gfx::Renderer3D* ShelfRenderer() {
@@ -47,22 +68,83 @@ gfx::Renderer3D* ShelfRenderer() {
     return state > 0 ? &renderer : nullptr;
 }
 
-// The front's width over its height of a game's objects together.
 float Footprint(const GameObject& object, const GameObject* box) {
-    return box == nullptr ? object.aspect : box->aspect + 0.23f * CART_SHARE * object.aspect;
+    return box == nullptr ? object.aspect : box->aspect + 0.25f * CART_SHARE * object.aspect;
 }
 
-std::optional<GameObject> OwnObject(const GameObject& look, const LoadedFaces& faces) {
+void ApplyRegionVariant(GameObject& object, const library::Entry& game, bool for_box) {
+    const GameRegion region = DetectRegion(game.original_name);
+    const std::string_view sys = game.system;
+
+    // Console optical disc media finishes (exact physical formats).
+    if (!for_box) {
+        if (sys == "gamecube") {
+            object.mini_disc = true;
+            object.dvd_disc = true;
+        } else if (sys == "psx") {
+            object.dark_disc = true;
+        } else if (sys == "ps2") {
+            // Real PS2 CD-ROM games (<= 700 MiB) had cobalt-blue bottoms; DVDs had silver-violet.
+            object.blue_disc = game.size_bytes > 0 && game.size_bytes <= 734003200ULL;
+            object.dvd_disc = !object.blue_disc;
+        } else if (sys == "wii" || sys == "wiiu") {
+            object.dvd_disc = true;
+        }
+    }
+
+    // Iconic regional shell and case differences driven by ROM region tags.
+    if (!for_box && sys == "snes" && (region == GameRegion::Europe || region == GameRegion::Japan)) {
+        if (const auto sfc_shell = ApplyMould(object, "sfc")) {
+            object.shell = *sfc_shell;
+        }
+    } else if (!for_box && sys == "nes" && region == GameRegion::Japan) {
+        if (const auto fc_shell = ApplyMould(object, "famicom")) {
+            object.shell = *fc_shell;
+        }
+    } else if (!for_box && sys == "psx" && region == GameRegion::Europe && object.shape == "jewel") {
+        // Thick double-height PAL PlayStation jewel case.
+        object.pal_jewel = true;
+        object.depth = 0.125f;
+    } else if (!for_box && sys == "dreamcast" && region == GameRegion::Europe && object.shape == "jewel") {
+        // Iconic translucent blue thick PAL Dreamcast jewel case.
+        object.pal_jewel = true;
+        object.depth = 0.125f;
+        object.shell = gfx::Color{42, 108, 222, 168};
+        object.smoke = true;
+    } else if (!for_box && sys == "ps2" && object.shape == "case") {
+        // Iconic PAL PS2 cobalt-blue case vs NTSC charcoal-black case.
+        object.shell = region == GameRegion::Europe ? gfx::Color{24, 50, 122, 255} : gfx::Color{26, 28, 34, 255};
+    } else if (for_box && sys == "nds" && region == GameRegion::Europe && object.case_box) {
+        // Thick crystal-clear PAL Nintendo DS keep case.
+        object.depth = 0.132f;
+        object.shell = gfx::Color{228, 234, 244, 134};
+        object.smoke = true;
+        object.clear_case = true;
+        object.interior_tray = true;
+    }
+}
+
+std::optional<GameObject> OwnObject(const GameObject& look, const LoadedFaces& faces, const library::Entry* game) {
     const bool cart = look.shape == "cartridge" || look.shape == "card";
     std::optional<GameObject> own;
-    // A photograph far from the mould's proportions shows another side (an end label), and a
-    // bare label scan goes onto the 3D mould's label well rather than replacing the whole shell.
-    const float ratio = faces.cart_aspect / std::max(0.01f, look.aspect);
-    if (cart && !faces.cart_is_label && faces.cart_aspect > 0 && ratio > 0.72f && ratio < 1.38f) {
-        own = look.WithPhoto(faces.plastic, faces.cart_aspect);
+
+    // Cartridges always keep their true 3D mould: only adopt distinct custom shell colours /
+    // metallic gold / jewel translucency (avoiding grey white-balance drift from photos).
+    if (cart && !faces.cart_is_label && faces.cart_aspect > 0) {
+        const std::string_view sys = game ? std::string_view(game->system) : std::string_view{};
+        const ShellChoice choice = ClassifyCartShell(faces.plastic, look.shell, sys);
+        if (choice.custom) {
+            GameObject o = look;
+            o.photo = false;
+            o.shell = choice.color;
+            o.metallic_shell = choice.metallic_gold;
+            o.smoke = choice.translucent;
+            own = std::move(o);
+        }
     } else if ((look.shape == "case" || look.shape == "jewel") && faces.cover_aspect > 0) {
         own = look.WithCover(faces.cover_aspect);
     }
+
     if (faces.hack) {
         own = own.value_or(look);
         own->hack = true;
@@ -75,45 +157,64 @@ ShelfPiece CartPieceOf(float height, const GameObject& object, const GameObject*
         return {0, 0, height};
     }
     const float h = height * CART_SHARE;
-    return {height * box->aspect * 0.5f - h * object.aspect * 0.45f, height * 0.14f, h};
+    return {height * box->aspect * 0.5f - h * object.aspect * 0.42f, height * 0.155f, h};
 }
 
 ShelfPiece BoxPieceOf(float height, const GameObject& object) {
-    return {-height * CART_SHARE * object.aspect * 0.18f, -height * 0.05f, height};
+    return {-height * CART_SHARE * object.aspect * 0.19f, -height * 0.055f, height};
 }
 
 gfx::Material ShelfMaterial(ui::Context& ctx, const library::Entry& game, const GameObject& object,
-                            const LoadedFaces* faces, bool box, bool beside_box) {
+                            const LoadedFaces* faces, bool box, bool beside_box, gfx::Color console_color,
+                            std::string_view console_label) {
     gfx::Material m;
     m.shell = object.shell;
+    m.env_tint = console_color;
+    m.env_strength = 0.28f;
+    m.metallic_shell = object.metallic_shell;
     const bool full = box || object.shape == "case" || object.shape == "jewel";
     const bool hack = IsHack(game, faces);
-    // The box and the case show the game's own cover; a cartridge the original game's (or its
-    // bare LaunchBox label scan when available).
+
+    // 1. Choose front/label artwork:
+    //    - Boxes & cases show the game's own cover.
+    //    - Cartridges extract the real printed cartridge sticker from LaunchBox cart photos
+    //      (via ReadCart's detected cart_label), or use a bare label scan when available,
+    //      falling back cleanly to the game's cover art.
     std::string cover = LabelCover(game, faces, full);
-    if (!box && !object.photo && faces != nullptr && faces->cart_is_label && !faces->faces.cart.empty() && !hack) {
-        cover = faces->faces.cart;
+    bool extracted_cart_label = false;
+    if (!box && !hack && faces != nullptr && !faces->faces.cart.empty()) {
+        if (faces->cart_is_label) {
+            cover = faces->faces.cart;
+        } else if (faces->cart_label.w > 0.14f && faces->cart_label.h > 0.14f) {
+            cover = faces->faces.cart;
+            extracted_cart_label = true;
+        }
     }
     m.cover = cover.empty() ? gfx::Texture{} : ctx.textures->Get(cover, 1024);
     if (m.cover) {
         const float aspect = full ? object.aspect : object.LabelAspect();
-        m.label_uv = gfx::CoverUv(m.cover.width, m.cover.height, gfx::Rect{0, 0, aspect * 100, 100});
-        if (!full && m.cover.height > 0 && aspect > 0) {
-            const float image_aspect = static_cast<float>(m.cover.width) / static_cast<float>(m.cover.height);
-            if (image_aspect < aspect * 0.8f) {
-                m.label_uv.y = (1.0f - m.label_uv.h) * 0.22f;
+        if (extracted_cart_label) {
+            m.label_uv = SubCoverUv(m.cover.width, m.cover.height, faces->cart_label, aspect);
+        } else {
+            m.label_uv = gfx::CoverUv(m.cover.width, m.cover.height, gfx::Rect{0, 0, aspect * 100, 100});
+            if (!full && m.cover.height > 0 && aspect > 0) {
+                const float image_aspect = static_cast<float>(m.cover.width) / static_cast<float>(m.cover.height);
+                if (image_aspect < aspect * 0.8f) {
+                    m.label_uv.y = (1.0f - m.label_uv.h) * 0.22f;
+                }
             }
         }
         m.spine_uv = gfx::Rect{m.label_uv.x, m.label_uv.y, m.label_uv.w * 0.07f, m.label_uv.h};
     }
+
     const auto art = [&](const std::string& path, int size) {
         return path.empty() ? gfx::Texture{} : ctx.textures->Get(path, size);
     };
     if (hack) {
         m.sticker_art = HackSticker(ctx);
     }
+
     if (box) {
-        // The box carries the game's own cover: a hack's on foil, so its art reads as printed.
         m.foil = hack;
         if (faces != nullptr) {
             if (!object.case_box) {
@@ -126,21 +227,24 @@ gfx::Material ShelfMaterial(ui::Context& ctx, const library::Entry& game, const 
             m.back_art = art(faces->faces.back, 1024);
             m.spine_art = art(faces->faces.spine, 512);
         }
+        if (!m.spine_art) {
+            m.spine_art = ProceduralSpine(ctx, game, object, faces, console_color, console_label);
+        }
     } else if (faces != nullptr) {
-        if (object.photo) {
-            m.cart_art = art(faces->faces.cart, 1024);
-            m.back_art = art(faces->faces.cart_back, 512);
-        } else if (!beside_box) {
+        if (!beside_box && (object.shape == "case" || object.shape == "jewel")) {
             m.back_art = art(faces->faces.back, 1024);
             m.spine_art = art(faces->faces.spine, 512);
         }
         m.disc_art = art(faces->faces.disc, 512);
     }
+    if (!box && !beside_box && (object.shape == "case" || object.shape == "jewel") && !m.spine_art) {
+        m.spine_art = ProceduralSpine(ctx, game, object, faces, console_color, console_label);
+    }
     return m;
 }
 
 gfx::Material DiscMaterial(ui::Context& ctx, const library::Entry& game, const GameObject& object,
-                           const LoadedFaces* faces) {
+                           const LoadedFaces* faces, gfx::Color console_color) {
     gfx::Material m;
     const std::string cover = LabelCover(game, faces, false);
     m.cover = cover.empty() ? gfx::Texture{} : ctx.textures->Get(cover, 1024);
@@ -153,6 +257,8 @@ gfx::Material DiscMaterial(ui::Context& ctx, const library::Entry& game, const G
     if (IsHack(game, faces)) {
         m.sticker_art = HackSticker(ctx);
     }
+    m.env_tint = console_color;
+    m.env_strength = 0.30f;
     m.shell = (object.dark_disc && !object.umd) ? gfx::Color{24, 24, 28, 255} : gfx::Color{226, 227, 232, 255};
     return m;
 }

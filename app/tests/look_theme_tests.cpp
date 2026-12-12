@@ -3,6 +3,7 @@
 
 // Several Home looks in one interface plugin, and plugin themes with their contrast.
 
+#include <algorithm>
 #include <filesystem>
 #include <optional>
 
@@ -131,11 +132,17 @@ TEST_CASE("emuden.shelf resolves console moulds and shapes from plugin.json") {
     REQUIRE(spec.ok());
     CHECK(spec->layout == "shelf3d");
     CHECK(spec->LookFor("gbc", "nintendo").object.style == "gbc");
+    const ObjectLook sw1 = spec->LookFor("switch", "nintendo").object;
+    CHECK(sw1.shape == "card");
+    CHECK(sw1.style == "switch");
     const ObjectLook sw2 = spec->LookFor("switch2", "nintendo").object;
     CHECK(sw2.shape == "card");
     CHECK(sw2.style == "switch");
     CHECK(spec->LookFor("nes", "nintendo").object.style == "nes");
     CHECK(spec->LookFor("snes", "nintendo").object.style == "snes");
+    const auto& moulds = MouldNames();
+    CHECK(std::find(moulds.begin(), moulds.end(), "sfc") != moulds.end());
+    CHECK(std::find(moulds.begin(), moulds.end(), "famicom") != moulds.end());
     CHECK(spec->LookFor("n64", "nintendo").object.style == "n64");
     CHECK(spec->LookFor("sms", "sega").object.style == "mastersystem");
     const ObjectLook ps2 = spec->LookFor("ps2", "sony").object;

@@ -74,8 +74,7 @@ GameObject MediaFor(const library::Entry& game) {
     }
     look.box = false;
     GameObject out = Resolve(look);
-    out.mini_disc = game.system == "gamecube";
-    out.dark_disc = game.system == "psx";
+    ApplyRegionVariant(out, game, false);
     return out;
 }
 

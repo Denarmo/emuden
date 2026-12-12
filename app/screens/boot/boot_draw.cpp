@@ -154,7 +154,7 @@ void BootDraw::DrawDrop(ui::Context& ctx) {
         if (faces != nullptr && !shaped_) {
             // Its own photographed cartridge, or a hack's, once the pictures are in.
             shaped_ = true;
-            if (std::optional<GameObject> own = OwnObject(media_, *faces)) {
+            if (std::optional<GameObject> own = OwnObject(media_, *faces, &game)) {
                 media_ = std::move(*own);
             }
         }

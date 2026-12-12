@@ -1,21 +1,23 @@
 // SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Shelf's object of one game outside its row: its cartridge before its box, its case or its
-// disc, lit and slightly turned, as the "shelf3d" layout draws the selected game.
+// Shelf's object of one game outside its row: its cartridge angled before its box, its case
+// or its disc, lit in the studio PBR shader, as the "shelf3d" layout draws the selected game.
 
 #include <algorithm>
 
 #include "den/app/app.h"
-#include "den/gfx/canvas.h"
 #include "den/app/interfaces.h"
 #include "den/app/shelf_parts.h"
+#include "den/gfx/canvas.h"
 
 namespace den::app {
 
 namespace {
 
-constexpr float TURN = -0.38f; // shows the side and some depth
+constexpr float TURN = -0.36f;
+constexpr float CAMERA_PITCH = 0.055f;
+constexpr float CART_SHOWCASE_YAW = 0.21f;
 
 class ShelfPreview final : public ui::Node {
 public:
@@ -23,12 +25,16 @@ public:
         width = w;
         height = h;
         const auto console = Svc().plugins->FindConsole(game_.system);
-        look_ = Resolve(spec.LookFor(game_.system, console ? console->group : std::string()).object);
-        look_.mini_disc = game_.system == "gamecube";
-        look_.dark_disc = game_.system == "psx";
+        const ConsoleLook cl = spec.LookFor(game_.system, console ? console->group : std::string());
+        console_color_ = cl.color;
+        console_label_ = cl.label.empty() ? (console ? console->short_name : game_.system) : cl.label;
+        look_ = Resolve(cl.object);
+        ApplyRegionVariant(look_, game_, false);
         object_ = look_;
         if (look_.box) {
-            box_ = look_.Carton(0);
+            GameObject bx = look_.Carton(0);
+            ApplyRegionVariant(bx, game_, true);
+            box_ = std::move(bx);
         }
     }
 
@@ -41,11 +47,13 @@ protected:
         const LoadedFaces* faces = faces_.Get(game_.id);
         if (faces != nullptr && !shaped_) {
             shaped_ = true;
-            if (std::optional<GameObject> own = OwnObject(look_, *faces)) {
+            if (std::optional<GameObject> own = OwnObject(look_, *faces, &game_)) {
                 object_ = std::move(*own);
             }
             if (look_.box) {
-                box_ = look_.Carton(faces->cover_aspect);
+                GameObject bx = look_.Carton(faces->cover_aspect);
+                ApplyRegionVariant(bx, game_, true);
+                box_ = std::move(bx);
             }
         }
         const GameObject* box = box_ ? &*box_ : nullptr;
@@ -55,20 +63,33 @@ protected:
 
         gfx::Canvas& canvas = *ctx.canvas;
         for (int i = 0; i < 4; ++i) {
-            const float spread = h * footprint * (0.8f + 0.12f * i), tall = 6.0f + 5.0f * i;
+            const float spread = h * footprint * (0.76f + 0.12f * i), tall = 5.0f + 4.5f * i;
             canvas.FillRect(gfx::Rect{x - spread * 0.5f, floor - tall * 0.5f, spread, tall},
-                            gfx::Color{0, 0, 0, 255}.WithAlpha(0.08f), tall * 0.5f);
+                            gfx::Color{0, 0, 0, 255}.WithAlpha(0.10f), tall * 0.5f);
         }
-        const auto model = [&](const ShelfPiece& piece) {
-            return gfx::Renderer3D::Model(x, floor, 0, TURN) * gfx::Mat4::Translate(piece.dx, piece.height * 0.5f, piece.dz) *
+        const auto model = [&](const ShelfPiece& piece, float extra_yaw) {
+            return gfx::Renderer3D::Model(x, floor, 0, TURN) *
+                   gfx::Mat4::Translate(piece.dx, piece.height * 0.5f, piece.dz) * gfx::Mat4::RotateY(extra_yaw) *
                    gfx::Mat4::Scale(piece.height, piece.height, piece.height);
         };
-        const gfx::Mat4 cart = model(CartPieceOf(h, object_, box));
-        const gfx::Material look = ShelfMaterial(ctx, game_, object_, faces, false, box != nullptr);
-        const gfx::Mat4 box_model = box != nullptr ? model(BoxPieceOf(h, object_)) : gfx::Mat4{};
-        const gfx::Material box_look =
-            box != nullptr ? ShelfMaterial(ctx, game_, *box, faces, true, true) : gfx::Material{};
-        renderer->Begin(canvas, gfx::Rect{rect.x - rect.w * 0.1f, rect.y, rect.w * 1.2f, rect.h});
+        const ShelfPiece cart_p = CartPieceOf(h, object_, box);
+        const gfx::Mat4 cart = model(cart_p, box != nullptr ? CART_SHOWCASE_YAW : 0.0f);
+        const gfx::Material look =
+            ShelfMaterial(ctx, game_, object_, faces, false, box != nullptr, console_color_, console_label_);
+        const gfx::Mat4 box_model = box != nullptr ? model(BoxPieceOf(h, object_), 0.0f) : gfx::Mat4{};
+        gfx::Material box_look =
+            box != nullptr ? ShelfMaterial(ctx, game_, *box, faces, true, true, console_color_, console_label_)
+                           : gfx::Material{};
+        if (box != nullptr) {
+            // Soft analytical shadow of the angled cartridge onto the box front behind it.
+            const float cw = (CART_SHARE * object_.aspect) / std::max(0.2f, box->aspect);
+            const float ch = CART_SHARE;
+            const float cx_u = std::clamp(0.5f + (cart_p.dx - BoxPieceOf(h, object_).dx) / (h * box->aspect) + 0.03f,
+                                          0.0f, 1.0f);
+            box_look.cast_shadow = gfx::Rect{cx_u - cw * 0.48f, 1.0f - ch * 0.96f, cw * 0.96f, ch * 0.96f};
+            box_look.cast_shadow_strength = 0.52f;
+        }
+        renderer->Begin(canvas, gfx::Rect{rect.x - rect.w * 0.1f, rect.y, rect.w * 1.2f, rect.h}, CAMERA_PITCH, floor);
         if (box != nullptr) {
             renderer->Draw(box->Mesh(), box_model, box_look);
         }
@@ -86,6 +107,8 @@ protected:
 
 private:
     library::Entry game_;
+    gfx::Color console_color_{120, 150, 210, 255};
+    std::string console_label_;
     GameObject look_, object_;
     std::optional<GameObject> box_;
     bool shaped_ = false;

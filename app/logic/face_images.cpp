@@ -353,7 +353,7 @@ CartReading ReadCart(const gfx::ImageData& im) {
     // The label: the rows, then the columns of those rows, that are mostly not plastic.
     const auto label_pixel = [&](int x, int y) {
         const std::uint8_t* p = At(im, x, y);
-        return p[3] > 200 && Distance(p, plastic) > 64;
+        return p[3] > 200 && Distance(p, plastic) > 50;
     };
     std::vector<bool> rows(static_cast<std::size_t>(im.height));
     for (int y = 0; y < im.height; ++y) {
@@ -387,6 +387,137 @@ CartReading ReadCart(const gfx::ImageData& im) {
         out.label = {0, 0, 0, 0};
     }
     return out;
+}
+
+ShellChoice ClassifyCartShell(gfx::Color sampled, gfx::Color canonical, std::string_view system) {
+    ShellChoice out;
+    out.color = canonical;
+    out.translucent = canonical.a < 250;
+
+    const auto chroma = [](gfx::Color c) -> int {
+        return std::max({c.r, c.g, c.b}) - std::min({c.r, c.g, c.b});
+    };
+    const auto luma = [](gfx::Color c) -> float {
+        return 0.299f * c.r + 0.587f * c.g + 0.114f * c.b;
+    };
+    const int s_chroma = chroma(sampled);
+    const int c_chroma = chroma(canonical);
+    const float s_luma = luma(sampled);
+    const float c_luma = luma(canonical);
+    const int diff = std::max({std::abs(static_cast<int>(sampled.r) - canonical.r),
+                               std::abs(static_cast<int>(sampled.g) - canonical.g),
+                               std::abs(static_cast<int>(sampled.b) - canonical.b)});
+
+    // Translucent consoles (GBC, WSC, PokeMini): keep translucency, tint only on distinct coloured shells.
+    if (canonical.a < 250) {
+        if (s_chroma >= 48 && diff >= 42) {
+            out.custom = true;
+            out.color = gfx::Color{sampled.r, sampled.g, sampled.b, canonical.a};
+        }
+        return out;
+    }
+
+    // Metallic gold shells (Zelda NES/N64, Pokémon Gold): warm golden hue with low blue channel.
+    const bool is_gold = sampled.r >= 150 && sampled.g >= 112 && sampled.b <= 102 &&
+                         static_cast<int>(sampled.r) > static_cast<int>(sampled.g) + 12 &&
+                         static_cast<int>(sampled.g) > static_cast<int>(sampled.b) + 28 && c_chroma < 40;
+    if (is_gold) {
+        out.custom = true;
+        out.metallic_gold = true;
+        out.color = gfx::Color{static_cast<std::uint8_t>(std::min(255, static_cast<int>(sampled.r) + 14)),
+                               static_cast<std::uint8_t>(std::min(255, static_cast<int>(sampled.g) + 8)),
+                               static_cast<std::uint8_t>(std::max(0, static_cast<int>(sampled.b) - 8)), 255};
+        return out;
+    }
+
+    // Saturated custom coloured plastic (Pokémon Red/Blue/Yellow/Ruby/Sapphire/Emerald, DK64 Yellow, etc.).
+    if (s_chroma >= 46 && diff >= 46) {
+        out.custom = true;
+        out.color = gfx::Color{sampled.r, sampled.g, sampled.b, 255};
+        // Iconic translucent jewel-toned GBA carts (Ruby, Sapphire, Emerald).
+        if (system == "gba" && s_chroma >= 85 && s_luma >= 45.0f && s_luma <= 165.0f) {
+            out.translucent = true;
+            out.color.a = 196;
+        }
+        return out;
+    }
+
+    // Distinct jet-black cart on a light/mid-grey console (e.g. Killer Instinct, Turok 2, black GB/N64).
+    if (c_luma >= 110.0f && s_luma <= 58.0f && s_chroma <= 28) {
+        out.custom = true;
+        out.color = gfx::Color{34, 36, 40, 255};
+        return out;
+    }
+
+    // Distinct bright white/light-grey cart on a dark charcoal console.
+    if (c_luma <= 68.0f && s_luma >= 175.0f && s_chroma <= 28) {
+        out.custom = true;
+        out.color = gfx::Color{216, 218, 222, 255};
+        return out;
+    }
+
+    return out;
+}
+
+GameRegion DetectRegion(std::string_view original_name) {
+    // Parse parenthesised region tokens (No-Intro / Redump / GoodTools convention).
+    auto ascii_lower = [](char c) -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
+    };
+    std::string lower;
+    lower.reserve(original_name.size());
+    for (char c : original_name) {
+        lower.push_back(ascii_lower(c));
+    }
+
+    bool seen_eu = false, seen_jp = false, seen_us = false;
+    std::size_t pos = 0;
+    while ((pos = lower.find('(', pos)) != std::string::npos) {
+        const std::size_t end = lower.find(')', pos + 1);
+        if (end == std::string::npos) {
+            break;
+        }
+        const std::string_view group = std::string_view(lower).substr(pos + 1, end - pos - 1);
+        pos = end + 1;
+        // Split comma-separated tokens inside "(USA, Europe)" etc.
+        std::size_t t0 = 0;
+        while (t0 < group.size()) {
+            const std::size_t comma = group.find(',', t0);
+            std::string_view tok = group.substr(t0, comma == std::string_view::npos ? group.size() - t0 : comma - t0);
+            while (!tok.empty() && tok.front() == ' ') {
+                tok.remove_prefix(1);
+            }
+            while (!tok.empty() && tok.back() == ' ') {
+                tok.remove_suffix(1);
+            }
+            if (tok == "usa" || tok == "us" || tok == "u" || tok == "ntsc-u" || tok == "canada") {
+                seen_us = true;
+            } else if (tok == "europe" || tok == "eu" || tok == "e" || tok == "pal" || tok == "uk" ||
+                       tok == "united kingdom" || tok == "spain" || tok == "france" || tok == "germany" ||
+                       tok == "italy" || tok == "netherlands" || tok == "sweden" || tok == "australia") {
+                seen_eu = true;
+            } else if (tok == "japan" || tok == "jp" || tok == "j" || tok == "ntsc-j") {
+                seen_jp = true;
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            t0 = comma + 1;
+        }
+    }
+    if (seen_us && !seen_eu && !seen_jp) {
+        return GameRegion::Usa;
+    }
+    if (seen_eu && !seen_us) {
+        return GameRegion::Europe;
+    }
+    if (seen_jp && !seen_us && !seen_eu) {
+        return GameRegion::Japan;
+    }
+    if (seen_us) {
+        return GameRegion::Usa;
+    }
+    return GameRegion::Default;
 }
 
 } // namespace den::app

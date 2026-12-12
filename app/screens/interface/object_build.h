@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// What the builders of game objects share (game_objects.cpp, game_moulds.cpp).
+// What the builders of game objects share (game_objects.cpp, game_moulds.cpp, game_cases.cpp).
 
 #pragma once
 
@@ -9,8 +9,8 @@
 #include <string>
 #include <vector>
 
-#include "den/gfx/mesh_shapes.h"
 #include "den/app/game_objects.h"
+#include "den/gfx/mesh_shapes.h"
 
 namespace den::app {
 
@@ -28,10 +28,15 @@ gfx::Part ShellPart(const GameObject& o);
 gfx::Vec2 Centre(const GameObject& o, const gfx::Rect& r);
 /// The label on the face at `z`, the cover inside its paper or foil border.
 void AddSticker(std::vector<gfx::MeshVertex>& out, const GameObject& o, float z);
-/// The board inside a see-through shell.
+/// A real 3D recessed label well frame around `o.label` on the face at `z`.
+void AddLabelWell(std::vector<gfx::MeshVertex>& out, const GameObject& o, float z, gfx::Part part);
+/// The detailed board inside a see-through shell: copper PCB, ICs with gull-wing pins, SMDs, battery.
 void AddBoard(std::vector<gfx::MeshVertex>& out, const GameObject& o, bool wide);
-/// Contacts along the back's bottom edge, and a screw.
-void AddBack(std::vector<gfx::MeshVertex>& out, const GameObject& o, bool screw);
+/// Open recessed bottom connector cavity with green PCB card edge and gleaming gold fingers.
+void AddBottomConnector(std::vector<gfx::MeshVertex>& out, const GameObject& o);
+/// Authentic cartridge/card back: recessed screw wells with metal screws, recessed caution
+/// label panel, and (on cards) pin-divider ribs over gold contact pads.
+void AddBack(std::vector<gfx::MeshVertex>& out, const GameObject& o, bool screw, int screw_count = 1);
 /// A ROM hack's "HACK" sticker over the label's top right corner, on the face at `z`.
 void AddHackSticker(std::vector<gfx::MeshVertex>& out, const GameObject& o, float z);
 /// Marks the vertices from `from` on as Part::Paint in `color`.
@@ -44,7 +49,13 @@ std::optional<gfx::Color> ApplyMould(GameObject& o, const std::string& style);
 std::optional<std::vector<gfx::Vec2>> MouldOutline(const GameObject& o);
 /// Builds `o` in its mould; false when it is in none.
 bool BuildMould(Built& b, const GameObject& o);
-/// A UMD: the shell (`clear`: its window) round a disc one unit across.
+/// A UMD: the frosted translucent caddy around a disc one unit across, with rear read shutter.
 void BuildUmdShell(std::vector<gfx::MeshVertex>& solid, std::vector<gfx::MeshVertex>& clear);
+
+/// Boxes and cases (game_cases.cpp): folded tuck-flap cardboard boxes, sculpted two-half keep
+/// cases (including translucent interior trays), and acrylic-edged CD jewel cases.
+void BuildCarton(std::vector<gfx::MeshVertex>& out, const GameObject& o);
+void BuildCase(Built& b, const GameObject& o);
+void BuildJewel(Built& b, const GameObject& o);
 
 } // namespace den::app

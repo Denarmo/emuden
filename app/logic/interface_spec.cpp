@@ -149,10 +149,10 @@ bool KnownLayout(std::string_view layout) {
 
 const std::vector<std::string>& MouldNames() {
     static const std::vector<std::string> names = {
-        "pocket_wide", "gbc",   "nds",     "n3ds",         "switch",       "nes",         "snes",
-        "n64",         "megadrive", "32x", "gamegear",     "mastersystem", "atari",       "atari5200",
-        "jaguar",      "lynx",  "vectrex", "colecovision", "intellivision", "neogeopocket", "wonderswan",
-        "pokemini",    "virtualboy", "hucard", "mycard",
+        "pocket_wide", "gbc",       "nds",     "n3ds",         "switch",       "nes",         "famicom",
+        "snes",        "sfc",       "n64",     "megadrive",    "32x",          "gamegear",    "mastersystem",
+        "atari",       "atari5200", "jaguar",  "lynx",         "vectrex",      "colecovision", "intellivision",
+        "neogeopocket", "wonderswan", "pokemini", "virtualboy", "hucard",       "mycard",
     };
     return names;
 }

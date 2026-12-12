@@ -135,3 +135,51 @@ TEST_CASE("ReadCart separates full cartridge photos from bare full-bleed label s
     const CartReading sticker = ReadCart(label_scan);
     CHECK(sticker.label_only);
 }
+
+TEST_CASE("ClassifyCartShell preserves canonical grey and detects custom colored, gold, and black shells") {
+    const Color grey{140, 142, 148, 255};
+    // Minor warm/cool photo white-balance drift stays canonical grey.
+    CHECK_FALSE(ClassifyCartShell({154, 148, 138, 255}, grey, "snes").custom);
+    CHECK_FALSE(ClassifyCartShell({118, 124, 134, 255}, grey, "n64").custom);
+
+    // Saturated custom cartridge colours (Pokémon Red, DK64 Yellow).
+    const ShellChoice red = ClassifyCartShell({205, 36, 42, 255}, grey, "gb");
+    CHECK(red.custom);
+    CHECK_FALSE(red.metallic_gold);
+    CHECK(red.color.r > 190);
+
+    // Metallic gold shell (Zelda NES/N64).
+    const ShellChoice gold = ClassifyCartShell({198, 162, 64, 255}, grey, "n64");
+    CHECK(gold.custom);
+    CHECK(gold.metallic_gold);
+
+    // Distinct jet-black cart on a grey console (Killer Instinct / Turok 2).
+    const ShellChoice black = ClassifyCartShell({36, 38, 42, 255}, grey, "n64");
+    CHECK(black.custom);
+    CHECK(black.color.r < 45);
+
+    // Translucent GBA jewel shell (Pokémon Emerald).
+    const ShellChoice emerald = ClassifyCartShell({28, 148, 72, 255}, {52, 54, 60, 255}, "gba");
+    CHECK(emerald.custom);
+    CHECK(emerald.translucent);
+    CHECK(emerald.color.a < 240);
+
+    // Translucent GBC shell stays translucent on neutral drift and tints on custom crystal blue.
+    const Color gbc{58, 61, 68, 168};
+    const ShellChoice gbc_std = ClassifyCartShell({70, 72, 78, 255}, gbc, "gbc");
+    CHECK_FALSE(gbc_std.custom);
+    CHECK(gbc_std.translucent);
+    const ShellChoice crystal = ClassifyCartShell({110, 168, 212, 255}, gbc, "gbc");
+    CHECK(crystal.custom);
+    CHECK(crystal.translucent);
+    CHECK(crystal.color.a == gbc.a);
+}
+
+TEST_CASE("DetectRegion parses standard USA, Europe and Japan ROM tags") {
+    CHECK(DetectRegion("Super Mario World (USA)") == GameRegion::Usa);
+    CHECK(DetectRegion("Super Mario World (Europe) (En,Fr,De)") == GameRegion::Europe);
+    CHECK(DetectRegion("Final Fantasy VII (Spain) (Disc 1)") == GameRegion::Europe);
+    CHECK(DetectRegion("Chrono Trigger (Japan)") == GameRegion::Japan);
+    CHECK(DetectRegion("Sonic the Hedgehog (USA, Europe)") == GameRegion::Usa);
+    CHECK(DetectRegion("Homebrew Demo") == GameRegion::Default);
+}
