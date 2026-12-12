@@ -114,9 +114,13 @@ float V_Smith(float NoV, float NoL, float a) {
     float gl = NoV * sqrt(NoL * NoL * (1.0 - a2) + a2);
     return 0.5 / max(gv + gl, 1e-4);
 }
+float pow5(float x) {
+    float c = clamp(x, 0.0, 1.0);
+    float c2 = c * c;
+    return c2 * c2 * c;
+}
 vec3 F_Schlick(float VoH, vec3 f0) {
-    float f = pow(clamp(1.0 - VoH, 0.0, 1.0), 5.0);
-    return f0 + (vec3(1.0) - f0) * f;
+    return f0 + (vec3(1.0) - f0) * pow5(1.0 - VoH);
 }
 
 // Procedural studio photography dome: neutral overhead softbox + console-tinted fill & rim.
@@ -132,8 +136,10 @@ vec3 studio_env(vec3 r, float rough, vec3 env_tint, float env_k) {
     float sb_w = mix(0.06, 0.48, rough * rough);
     float sb = smoothstep(1.0 - sb_w * 2.2, 1.0 - sb_w * 0.35, dot(r, sb_dir));
     // Secondary elongated overhead specular strip so glossy sleeves get a crisp product catchlight.
-    float strip_y = exp(-pow((r.y - 0.52) / mix(0.11, 0.42, rough), 2.0));
-    float strip_x = exp(-pow((r.x + 0.16) / mix(0.28, 0.75, rough), 2.0));
+    float sy = (r.y - 0.52) / mix(0.11, 0.42, rough);
+    float sx = (r.x + 0.16) / mix(0.28, 0.75, rough);
+    float strip_y = exp(-(sy * sy));
+    float strip_x = exp(-(sx * sx));
     float strip = strip_y * strip_x * smoothstep(-0.1, 0.35, r.z);
     col += vec3(1.0, 0.99, 0.97) * (sb * mix(1.45, 0.35, rough) + strip * mix(0.85, 0.20, rough));
     // Cool-tinted right reflector card.
@@ -495,7 +501,7 @@ inline constexpr const char* FRAGMENT_TAIL = R"(
     vec3 C_fill = mix(vec3(0.76, 0.84, 0.98), env_tint * 1.15 + vec3(0.32), env_k) * 0.68;
     vec3 C_rim = mix(vec3(0.84, 0.90, 1.00), env_tint * 1.35 + vec3(0.24), env_k) * 0.95;
 
-    float NoV = max(dot(n, v), 0.001);
+    float NoV = clamp(dot(n, v), 0.001, 1.0);
     vec3 R = reflect(-v, n);
     vec3 color_lin = vec3(0.0);
 
@@ -566,7 +572,7 @@ inline constexpr const char* FRAGMENT_TAIL = R"(
             if (NoL <= 0.0) continue;
             vec3 H = normalize(L + v);
             float NoH = max(dot(n, H), 0.0);
-            float VoH = max(dot(v, H), 0.0);
+            float VoH = clamp(dot(v, H), 0.0, 1.0);
             float D = D_GGX(NoH, a);
             float V = V_Smith(NoV, NoL, a);
             vec3 F = F_Schlick(VoH, f0);
@@ -578,7 +584,7 @@ inline constexpr const char* FRAGMENT_TAIL = R"(
                 float ac = max(0.03, cc_rough * cc_rough);
                 float Dc = D_GGX(NoH, ac);
                 float Vc = V_Smith(NoV, NoL, ac);
-                float Fc = (0.04 + 0.96 * pow(1.0 - VoH, 5.0)) * clearcoat;
+                float Fc = (0.04 + 0.96 * pow5(1.0 - VoH)) * clearcoat;
                 cc_term = vec3(Dc * Vc * Fc);
                 diff *= 1.0 - Fc * 0.45;
             }
@@ -589,16 +595,16 @@ inline constexpr const char* FRAGMENT_TAIL = R"(
         // Procedural studio IBL: diffuse hemisphere + roughness-prefiltered specular + clearcoat env.
         vec3 env_diff = studio_env(n, 0.92, env_tint, env_k);
         vec3 env_spec = studio_env(R, roughness, env_tint, env_k);
-        vec3 F_env = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow(1.0 - NoV, 5.0);
+        vec3 F_env = f0 + (max(vec3(1.0 - roughness), f0) - f0) * pow5(1.0 - NoV);
         vec3 ibl = kD * albedo * env_diff * 0.95 * mix(1.0, shadow_mul, 0.55)
                  + env_spec * F_env * mix(0.85, 0.25, roughness);
         if (clearcoat > 0.0) {
-            float Fc_env = (0.04 + 0.96 * pow(1.0 - NoV, 5.0)) * clearcoat;
+            float Fc_env = (0.04 + 0.96 * pow5(1.0 - NoV)) * clearcoat;
             ibl += studio_env(R, cc_rough, env_tint, env_k) * Fc_env * 0.95;
         }
 
         // Subtle grazing rim lift so dark silhouettes stay legible on dark shelves.
-        float fresnel_edge = pow(1.0 - NoV, 3.2);
+        float fresnel_edge = pow(clamp(1.0 - NoV, 0.0, 1.0), 3.2);
         vec3 rim_lift = mix(vec3(0.20, 0.23, 0.28), env_tint * 0.48 + vec3(0.10), env_k)
                       * fresnel_edge * (0.28 + 0.42 * max(dot(n, L_rim) + 0.35, 0.0));
         color_lin = (direct + ibl) * ao + rim_lift * ao;
