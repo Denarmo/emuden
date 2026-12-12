@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cmath>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -80,4 +81,30 @@ TEST_CASE("shouldered and rounded outlines remain star-convex for slab triangle 
         }
         CHECK(front_tris >= 4);
     }
+}
+
+TEST_CASE("3D detail primitives produce valid normals and baked cavity AO") {
+    std::vector<MeshVertex> verts;
+    AddExtrudedRib(verts, RoundedOutline(0.4f, 0.08f, 0.01f, 0.01f, 0, 3), 0.012f, 0.004f, Part::Shell, 0.05f);
+    AddRecessPocket(verts, RoundedOutline(0.3f, 0.2f, 0.02f, 0.02f, 0, 4), 0.005f, 0.015f, Part::Shell, Part::Dark,
+                    0.05f);
+    AddWindowFrame(verts, RoundedOutline(0.8f, 0.9f, 0.02f, 0.02f, 0, 4),
+                   RoundedOutline(0.6f, 0.7f, 0.015f, 0.015f, 0, 4), 0.01f, 0.003f, Part::Shell, Part::Shell, 0.05f);
+    AddSeamRing(verts, RoundedOutline(0.8f, 1.0f, 0.03f, 0.03f, 0, 4), 0.004f, 0.001f, 0.0f, Part::Dark);
+    AddDomedCap(verts, RoundedOutline(0.5f, 0.14f, 0.06f, 0.06f, 0, 6), 0.02f, Part::Shell, 0.05f);
+    AddBeveledRing(verts, 0.16f, 0.5f, 0.012f, 0.003f, Part::DiscPrint, Part::DiscDataDvd, Part::AcrylicEdge, 0.0f, 36);
+
+    REQUIRE(verts.size() > 100);
+    REQUIRE(verts.size() % 3 == 0);
+    float min_ao = 1.0f, max_ao = 0.0f;
+    for (const MeshVertex& v : verts) {
+        const float len = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+        CHECK(len == Catch::Approx(1.0f).margin(0.02f));
+        CHECK(v.ao >= 0.25f);
+        CHECK(v.ao <= 1.0f);
+        min_ao = std::min(min_ao, v.ao);
+        max_ao = std::max(max_ao, v.ao);
+    }
+    CHECK(min_ao < 0.7f);
+    CHECK(max_ao == Catch::Approx(1.0f));
 }

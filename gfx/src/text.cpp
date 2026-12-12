@@ -239,4 +239,110 @@ std::string Text::Elide(std::string_view text, float size, float max_width, int 
     return out + dots;
 }
 
+TextBitmap Text::RasteriseLine(std::string_view text, int pixel_size, int font, int max_width) {
+    TextBitmap out;
+    if (text.empty() || pixel_size < 4 || impl_->faces.empty()) {
+        return out;
+    }
+    struct RenderedGlyph {
+        int left = 0, top = 0, w = 0, h = 0;
+        float advance = 0;
+        std::vector<std::uint8_t> pixels;
+    };
+    const auto render_cp = [&](std::uint32_t cp, RenderedGlyph& g) -> bool {
+        FT_UInt index = 0;
+        Impl::Face* face = impl_->FaceFor(cp, font, index);
+        if (!face) {
+            return false;
+        }
+        impl_->SetSize(*face, pixel_size);
+        if (FT_Load_Glyph(face->face, index, FT_LOAD_RENDER | FT_LOAD_NO_HINTING)) {
+            return false;
+        }
+        const FT_GlyphSlot slot = face->face->glyph;
+        g.left = slot->bitmap_left;
+        g.top = slot->bitmap_top;
+        g.w = static_cast<int>(slot->bitmap.width);
+        g.h = static_cast<int>(slot->bitmap.rows);
+        g.advance = static_cast<float>(slot->advance.x) / 64.0f;
+        if (g.w > 0 && g.h > 0) {
+            g.pixels.resize(static_cast<std::size_t>(g.w) * g.h);
+            for (int y = 0; y < g.h; ++y) {
+                std::copy_n(slot->bitmap.buffer + y * slot->bitmap.pitch, g.w,
+                            g.pixels.data() + static_cast<std::size_t>(y) * g.w);
+            }
+        }
+        return true;
+    };
+
+    std::vector<RenderedGlyph> glyphs;
+    float total_w = 0;
+    for (std::size_t at = 0; at < text.size();) {
+        RenderedGlyph g;
+        if (render_cp(NextCodePoint(text, at), g)) {
+            total_w += g.advance;
+            glyphs.push_back(std::move(g));
+        }
+    }
+    if (max_width > 0 && total_w > static_cast<float>(max_width) && !glyphs.empty()) {
+        RenderedGlyph dots;
+        const bool has_dots = render_cp(0x2026u, dots);
+        const float limit = static_cast<float>(max_width) - (has_dots ? dots.advance : 0.0f);
+        float w = 0;
+        std::size_t keep = 0;
+        for (std::size_t i = 0; i < glyphs.size(); ++i) {
+            if (w + glyphs[i].advance > limit) {
+                break;
+            }
+            w += glyphs[i].advance;
+            keep = i + 1;
+        }
+        glyphs.resize(keep);
+        if (has_dots) {
+            glyphs.push_back(std::move(dots));
+            total_w = w + glyphs.back().advance;
+        } else {
+            total_w = w;
+        }
+    }
+    if (glyphs.empty()) {
+        return out;
+    }
+
+    int max_above = 1, max_below = 1;
+    for (const RenderedGlyph& g : glyphs) {
+        max_above = std::max(max_above, g.top);
+        max_below = std::max(max_below, g.h - g.top);
+    }
+    const int width = std::max(1, static_cast<int>(std::ceil(total_w)) + 4);
+    const int height = std::max(1, max_above + max_below + 2);
+    out.width = width;
+    out.height = height;
+    out.alpha.assign(static_cast<std::size_t>(width) * height, 0);
+
+    float pen_x = 1.0f;
+    const int baseline = max_above + 1;
+    for (const RenderedGlyph& g : glyphs) {
+        const int x0 = static_cast<int>(std::lround(pen_x)) + g.left;
+        const int y0 = baseline - g.top;
+        for (int y = 0; y < g.h; ++y) {
+            const int dy = y0 + y;
+            if (dy < 0 || dy >= height) {
+                continue;
+            }
+            for (int x = 0; x < g.w; ++x) {
+                const int dx = x0 + x;
+                if (dx < 0 || dx >= width) {
+                    continue;
+                }
+                std::uint8_t& dst = out.alpha[static_cast<std::size_t>(dy) * width + dx];
+                const std::uint8_t src = g.pixels[static_cast<std::size_t>(y) * g.w + x];
+                dst = static_cast<std::uint8_t>(std::min(255, static_cast<int>(dst) + src));
+            }
+        }
+        pen_x += g.advance;
+    }
+    return out;
+}
+
 } // namespace den::gfx

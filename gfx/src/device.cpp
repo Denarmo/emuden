@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstring>
 
 #include "den/base/files.h"
@@ -46,6 +47,18 @@ Status Device::Init(gl::ProcLoader loader, bool gles) {
         return std::string(s ? reinterpret_cast<const char*>(s) : "?");
     };
     log::Info("gfx", "{} | {} | {}", text(gl::VERSION), text(gl::RENDERER), text(gl::VENDOR));
+    max_anisotropy_ = 1.0f;
+    gl::Int num_ext = 0;
+    gl::GetIntegerv(gl::NUM_EXTENSIONS, &num_ext);
+    for (gl::Int i = 0; i < num_ext; ++i) {
+        const unsigned char* ext = gl::GetStringi(gl::EXTENSIONS, static_cast<gl::UInt>(i));
+        if (ext && std::strcmp(reinterpret_cast<const char*>(ext), "GL_EXT_texture_filter_anisotropic") == 0) {
+            float max_a = 1.0f;
+            gl::GetFloatv(gl::MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_a);
+            max_anisotropy_ = std::clamp(max_a, 1.0f, gles_ ? 4.0f : 8.0f);
+            break;
+        }
+    }
     return {};
 }
 
@@ -83,7 +96,7 @@ unsigned int Device::CreateProgram(const std::string& vertex, const std::string&
 }
 
 Texture Device::CreateTexture(int width, int height, PixelFormat format, const void* pixels,
-                              bool linear) {
+                              bool linear, bool mipmap) {
     Texture texture{0, width, height};
     gl::GenTextures(1, &texture.id);
     gl::BindTexture(gl::TEXTURE_2D, texture.id);
@@ -92,9 +105,19 @@ Texture Device::CreateTexture(int width, int height, PixelFormat format, const v
     FormatOf(format, internal, external);
     gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
     gl::TexImage2D(gl::TEXTURE_2D, 0, internal, width, height, 0, external, gl::UNSIGNED_BYTE, pixels);
-    const gl::Int filter = linear ? gl::LINEAR : gl::NEAREST;
-    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, filter);
-    gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, filter);
+    const bool use_mip = mipmap && linear && pixels != nullptr && width > 1 && height > 1;
+    if (use_mip) {
+        gl::GenerateMipmap(gl::TEXTURE_2D);
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, static_cast<gl::Int>(gl::LINEAR_MIPMAP_LINEAR));
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, static_cast<gl::Int>(gl::LINEAR));
+        if (max_anisotropy_ > 1.0f) {
+            gl::TexParameterf(gl::TEXTURE_2D, gl::TEXTURE_MAX_ANISOTROPY_EXT, max_anisotropy_);
+        }
+    } else {
+        const gl::Int filter = linear ? gl::LINEAR : gl::NEAREST;
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, filter);
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, filter);
+    }
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE);
     gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE);
     return texture;

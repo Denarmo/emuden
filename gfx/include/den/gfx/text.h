@@ -28,6 +28,12 @@ struct FontMetrics {
     float ascent = 0, descent = 0, line_height = 0; // logical units
 };
 
+/// A single line of text rasterised off the GPU into an 8-bit alpha mask.
+struct TextBitmap {
+    int width = 0, height = 0;
+    std::vector<std::uint8_t> alpha;
+};
+
 /// Fonts rasterised with FreeType into one alpha atlas. Sizes and results are in logical
 /// units; SetScale says how many pixels one unit is. Main thread only.
 class Text {
@@ -49,6 +55,9 @@ public:
     /// For the canvas: the glyph of a code point at a pixel size, null when no font has it.
     const Glyph* GetGlyph(std::uint32_t code, int pixel_size, int font);
     Texture Atlas() const;
+    /// Renders one UTF-8 line directly to an 8-bit alpha bitmap (at `pixel_size` px), eliding
+    /// with an ellipsis when `max_width > 0` and the line would exceed it.
+    TextBitmap RasteriseLine(std::string_view text, int pixel_size, int font = FONT_BOLD, int max_width = 0);
 
 private:
     struct Impl;

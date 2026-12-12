@@ -44,6 +44,7 @@ using Intptr = std::ptrdiff_t;
     X(void, TexImage2D, (Enum target, Int level, Int internal, Sizei w, Sizei h, Int border, Enum format, Enum type, const void* data)) \
     X(void, TexSubImage2D, (Enum target, Int level, Int x, Int y, Sizei w, Sizei h, Enum format, Enum type, const void* data)) \
     X(void, TexParameteri, (Enum target, Enum name, Int value)) \
+    X(void, TexParameterf, (Enum target, Enum name, Float value)) \
     X(void, GenerateMipmap, (Enum target)) \
     X(void, GenBuffers, (Sizei n, UInt* out)) \
     X(void, DeleteBuffers, (Sizei n, const UInt* ids)) \
@@ -92,6 +93,7 @@ using Intptr = std::ptrdiff_t;
     X(const unsigned char*, GetString, (Enum name)) \
     X(const unsigned char*, GetStringi, (Enum name, UInt index)) \
     X(void, GetIntegerv, (Enum name, Int* out)) \
+    X(void, GetFloatv, (Enum name, Float* out)) \
     X(void, GenFramebuffers, (Sizei n, UInt* out)) \
     X(void, DeleteFramebuffers, (Sizei n, const UInt* ids)) \
     X(void, BindFramebuffer, (Enum target, UInt id)) \
@@ -146,7 +148,8 @@ constexpr Enum FRAMEBUFFER = 0x8D40, READ_FRAMEBUFFER = 0x8CA8, DRAW_FRAMEBUFFER
                DEPTH_COMPONENT16 = 0x81A5, DEPTH_COMPONENT24 = 0x81A6, FRAMEBUFFER_COMPLETE = 0x8CD5,
                FRAMEBUFFER_BINDING = 0x8CA6;
 constexpr Enum VENDOR = 0x1F00, RENDERER = 0x1F01, VERSION = 0x1F02, MAX_TEXTURE_SIZE = 0x0D33;
-constexpr Enum BACK = 0x0405, MAP_READ_BIT = 0x0001;
+constexpr Enum FRONT = 0x0404, BACK = 0x0405, MAP_READ_BIT = 0x0001;
+constexpr Enum TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE, MAX_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FF;
 constexpr Enum ACTIVE_UNIFORMS = 0x8B86, INT = 0x1404, FLOAT_VEC2 = 0x8B50, FLOAT_VEC3 = 0x8B51,
                FLOAT_VEC4 = 0x8B52, FLOAT_MAT4 = 0x8B5C, SAMPLER_2D = 0x8B5E;
 constexpr Enum MIRRORED_REPEAT = 0x8370, CLAMP_TO_BORDER = 0x812D, NEAREST_MIPMAP_NEAREST = 0x2700,

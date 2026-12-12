@@ -10,6 +10,7 @@
 #include "den/gfx/canvas.h"
 #include "den/gfx/device.h"
 #include "den/gfx/gl.h"
+#include "mesh3d_shader.h"
 
 namespace den::gfx {
 
@@ -19,197 +20,30 @@ constexpr gl::Enum CW = 0x0900, CCW = 0x0901, LEQUAL = 0x0203;
 constexpr float FIELD_OF_VIEW = 0.52f; // radians, about 30 degrees: a mild perspective
 constexpr float SUPERSAMPLE = 2.0f;    // offscreen pixels per screen pixel, each way
 constexpr int MAX_TARGET = 4096;
-constexpr int FADE_BANDS = 8;
 
-const char* VERTEX = R"(
-in vec3 a_pos; in vec3 a_normal; in vec2 a_uv; in float a_part;
-uniform mat4 u_view_proj; uniform mat4 u_model; uniform mat4 u_rot;
-out vec3 v_n; out vec2 v_uv; out float v_part;
-void main() {
-    v_n = (u_rot * vec4(a_normal, 0.0)).xyz;
-    v_uv = a_uv;
-    v_part = a_part;
-    gl_Position = u_view_proj * u_model * vec4(a_pos, 1.0);
+Mat4 CameraView(float w, float h, float camera_pitch, float pivot_y, float& distance, float& cam_y, float& cam_z) {
+    distance = h * 0.5f / std::tan(FIELD_OF_VIEW * 0.5f);
+    const float py = pivot_y >= 0.0f ? pivot_y : h * 0.5f;
+    const float dy = py - h * 0.5f;
+    const float cp = std::cos(camera_pitch), sp = std::sin(camera_pitch);
+    cam_y = dy * cp + distance * sp;
+    cam_z = -dy * sp + distance * cp;
+    return Mat4::Translate(0, -dy, -distance) * Mat4::RotateX(camera_pitch) * Mat4::Scale(1, -1, 1) *
+           Mat4::Translate(-w * 0.5f, -py, 0);
 }
-)";
 
-// Plastic, paper and metal under a key light from the upper left, a cool fill from the right
-// and a rim light from behind, over a sky-to-floor ambient.
-const char* FRAGMENT = R"(
-in vec3 v_n; in vec2 v_uv; in float v_part;
-uniform vec4 u_shell; uniform vec4 u_label; uniform vec4 u_spine;
-uniform float u_light; uniform int u_has_tex; uniform int u_clear;
-uniform sampler2D u_tex;
-// The other faces' pictures: back, spine, cart, disc; bit i of u_arts says art i is there.
-uniform sampler2D u_back_art; uniform sampler2D u_spine_art; uniform sampler2D u_cart_art;
-uniform sampler2D u_disc_art; uniform sampler2D u_sticker_art; uniform int u_arts; uniform vec4 u_cart_uv; uniform vec4 u_sticker;
-uniform float u_boot; uniform int u_foil;
-float grain(vec2 p) { return fract(sin(dot(floor(p), vec2(12.9898, 78.233))) * 43758.5453); }
-out vec4 o_color;
-vec4 cover(vec4 r) { return texture(u_tex, r.xy + clamp(v_uv, 0.0, 1.0) * r.zw); }
-bool has_art(int bit) { return (u_arts / bit) % 2 == 1; }
-void main() {
-    vec3 n = normalize(v_n);
-    if (!gl_FrontFacing) n = -n;
-    vec3 v = vec3(0.0, 0.0, 1.0);
-    int part = int(v_part + 0.5);
-    vec3 base = u_shell.rgb;
-    float alpha = 1.0, gloss = 28.0, spec = 0.28, fresnel = 0.0, diffuse_k = 1.0;
-    if (part == 1) {
-        base = u_has_tex == 1 ? cover(u_label).rgb : vec3(0.92);
-        gloss = 6.0; spec = 0.05;
-    } else if (part == 2) {
-        base = has_art(2) ? texture(u_spine_art, clamp(v_uv, 0.0, 1.0)).rgb * 0.92
-             : u_has_tex == 1 ? cover(u_spine).rgb * 0.88 : u_shell.rgb;
-        gloss = 90.0; spec = 0.7; fresnel = 0.35;
-    } else if (part == 3) {
-        float r = length(v_uv - 0.5) * 2.0;
-        if (r > 0.985) {
-            base = vec3(0.78, 0.80, 0.84);
-            gloss = 120.0; spec = 1.0; fresnel = 0.4;
-        } else if (has_art(8)) {
-            vec4 d = texture(u_disc_art, clamp(v_uv, 0.0, 1.0));
-            vec3 mirror = vec3(0.76, 0.78, 0.82);
-            base = mix(mirror, d.rgb, d.a);
-            gloss = mix(130.0, 22.0, d.a); spec = mix(1.2, 0.18, d.a); fresnel = mix(0.45, 0.1, d.a);
-        } else if (r < 0.37) {
-            base = mix(vec3(0.78, 0.80, 0.84), vec3(0.66, 0.69, 0.74), smoothstep(0.35, 0.37, r));
-            gloss = 130.0; spec = 1.2; fresnel = 0.45;
-        } else {
-            base = u_has_tex == 1 ? cover(u_label).rgb : vec3(0.85);
-            gloss = 20.0; spec = 0.16;
-        }
-    } else if (part == 4) {
-        base = u_shell.rgb * 0.42;
-        gloss = 18.0; spec = 0.18;
-    } else if (part == 5) {
-        base = u_has_tex == 1 ? cover(u_label).rgb : vec3(0.9);
-        gloss = 110.0; spec = 0.85; fresnel = 0.55;
-    } else if (part == 6) {
-        base = vec3(0.82, 0.64, 0.28);
-        gloss = 70.0; spec = 1.0; diffuse_k = 0.6;
-    } else if (part == 7) {
-        base = vec3(0.86, 0.9, 0.96);
-        gloss = 140.0; spec = 1.3; fresnel = 0.9; alpha = 0.14;
-    } else if (part == 8) {
-        float r = length(v_uv - 0.5) * 2.0;
-        vec3 rainbow = 0.5 + 0.5 * cos(6.2832 * (r * 2.2 + n.x * 0.6 + vec3(0.0, 0.33, 0.67)));
-        base = mix(vec3(0.72, 0.74, 0.78), rainbow, 0.35);
-        gloss = 90.0; spec = 1.2; fresnel = 0.5;
-    } else if (part == 9) {
-        base = vec3(0.93, 0.93, 0.9);
-        gloss = 6.0; spec = 0.04;
-    } else if (part == 10) {
-        gloss = 80.0; spec = 0.7; fresnel = 0.6; alpha = u_shell.a;
-    } else if (part == 11) {
-        vec2 g = fract(v_uv * vec2(46.0, 9.0));
-        float trace = step(0.82, g.x) * step(0.35, g.y) + step(0.9, g.y) * 0.6;
-        base = mix(vec3(0.13, 0.3, 0.14), vec3(0.62, 0.55, 0.26), clamp(trace, 0.0, 1.0) * 0.45);
-        gloss = 30.0; spec = 0.3;
-    } else if (part == 12) {
-        base = vec3(0.74, 0.75, 0.78);
-        gloss = 55.0; spec = 0.75; diffuse_k = 0.75;
-    } else if (part == 13) {
-        if (has_art(1)) {
-            base = texture(u_back_art, clamp(v_uv, 0.0, 1.0)).rgb;
-            gloss = 80.0; spec = 0.5; fresnel = 0.35;
-        }
-    } else if (part == 15) {
-        base = vec3(0.05, 0.06, 0.05);
-        gloss = 140.0; spec = 1.0; fresnel = 0.5;
-        if (u_boot >= 0.0) {
-            // The backlight comes up, then the cover slides down to the middle and rests.
-            vec3 lit = vec3(0.62, 0.7, 0.6) * clamp(u_boot, 0.0, 1.0);
-            float slide = clamp(u_boot - 1.0, 0.0, 1.0);
-            vec2 logo = vec2(0.5, mix(-0.3, 0.5, slide));
-            vec2 q = (v_uv - logo) / vec2(0.62, 0.62) + 0.5;
-            vec3 c = lit;
-            if (u_has_tex == 1 && slide > 0.0 && all(greaterThanEqual(q, vec2(0.0))) && all(lessThanEqual(q, vec2(1.0)))) {
-                c = mix(lit, texture(u_tex, u_label.xy + q * u_label.zw).rgb, clamp(u_boot, 0.0, 1.0));
-            }
-            o_color = vec4(c * u_light + vec3(0.04), 1.0);
-            return;
-        }
-    } else if (part == 16) {
-        base = u_boot >= 0.0 ? vec3(1.0, 0.18, 0.12) : vec3(0.25, 0.05, 0.04);
-        if (u_boot >= 0.0) {
-            o_color = vec4(base * u_light, 1.0);
-            return;
-        }
-    } else if (part == 17) {
-        base = u_has_tex == 1 ? cover(u_label).rgb : vec3(0.85);
-        float g = grain(v_uv * 900.0) - 0.5;
-        base *= 1.0 + g * 0.05;
-        gloss = 45.0; spec = 0.32; fresnel = 0.25;
-        if (u_foil == 1) {
-            // Holographic foil: a rainbow that moves with the angle, strongest on the light parts.
-            float k = dot(base, vec3(0.333));
-            vec3 rainbow = 0.5 + 0.5 * cos(6.2832 * (v_uv.x * 1.3 + v_uv.y * 0.7 + n.x * 1.6 + n.y + vec3(0.0, 0.33, 0.67)));
-            base = mix(base, base * 0.55 + rainbow * 0.6, 0.35 * k + 0.12);
-            gloss = 70.0; spec = 0.9; fresnel = 0.6;
-        }
-    } else if (part == 18) {
-        vec2 c = floor(v_uv + 0.5);
-        base = vec3(floor(c.x / 256.0), mod(c.x, 256.0), c.y) / 255.0;
-    } else if (part == 19) {
-        vec4 t = has_art(16) ? texture(u_sticker_art, clamp(v_uv, 0.0, 1.0)) : vec4(0.8, 0.8, 0.82, 1.0);
-        if (t.a < 0.5) discard;
-        float k = dot(t.rgb, vec3(0.333));
-        vec3 rainbow = 0.5 + 0.5 * cos(6.2832 * (v_uv.x * 1.1 + v_uv.y * 0.6 + n.x * 1.8 + n.y + vec3(0.0, 0.33, 0.67)));
-        base = mix(t.rgb, t.rgb * 0.5 + rainbow * 0.55, 0.45 * k);
-        gloss = 70.0; spec = 1.0; fresnel = 0.5;
-    } else if (part == 14) {
-        vec4 p = has_art(4) ? texture(u_cart_art, u_cart_uv.xy + clamp(v_uv, 0.0, 1.0) * u_cart_uv.zw) : vec4(0.0);
-        base = mix(u_shell.rgb, p.rgb, p.a);
-        gloss = 36.0; spec = 0.32; fresnel = 0.16;
-        vec2 s = (v_uv - u_sticker.xy) / max(u_sticker.zw, vec2(0.0001));
-        if (u_has_tex == 1 && u_sticker.z > 0.0 && all(greaterThanEqual(s, vec2(0.0))) && all(lessThanEqual(s, vec2(1.0)))) {
-            base = texture(u_tex, u_label.xy + s * u_label.zw).rgb;
-            gloss = 8.0; spec = 0.06; fresnel = 0.0;
-        }
-    } else if (part == 20 || part == 21) {
-        if (part == 20) {
-            base = has_art(2) ? texture(u_spine_art, clamp(v_uv, 0.0, 1.0)).rgb
-                 : u_has_tex == 1 ? cover(u_spine).rgb * 0.94 : u_shell.rgb * 0.94;
-        } else {
-            base = has_art(1) ? texture(u_back_art, clamp(v_uv, 0.0, 1.0)).rgb : u_shell.rgb * 0.94;
-        }
-        float g = grain(v_uv * 900.0) - 0.5;
-        base *= 1.0 + g * 0.05;
-        gloss = 38.0; spec = 0.24; fresnel = 0.15;
-        if (u_foil == 1 && part == 20) {
-            float k = dot(base, vec3(0.333));
-            vec3 rainbow = 0.5 + 0.5 * cos(6.2832 * (v_uv.x * 1.3 + v_uv.y * 0.7 + n.x * 1.6 + n.y + vec3(0.0, 0.33, 0.67)));
-            base = mix(base, base * 0.55 + rainbow * 0.6, 0.35 * k + 0.12);
-            gloss = 70.0; spec = 0.9; fresnel = 0.6;
-        }
-    } else if (part == 22) {
-        float r = length(v_uv - 0.5) * 2.0;
-        float ridge = 0.05 * sin(r * 90.0);
-        base = vec3(0.84, 0.88, 0.94) + vec3(ridge);
-        gloss = 140.0; spec = 1.3; fresnel = 0.85; alpha = 0.22;
-    } else if (part == 23) {
-        float r = length(v_uv - 0.5) * 2.0;
-        vec3 rainbow = 0.5 + 0.5 * cos(6.2832 * (r * 2.2 + n.x * 0.6 + vec3(0.0, 0.33, 0.67)));
-        base = mix(vec3(0.06, 0.06, 0.08), rainbow, 0.18);
-        gloss = 130.0; spec = 1.25; fresnel = 0.65;
-    }
-    vec3 key = normalize(vec3(-0.45, 0.6, 0.66));
-    vec3 fill = normalize(vec3(0.8, 0.05, 0.45));
-    vec3 rim = normalize(vec3(0.25, 0.45, -0.85));
-    float ambient = mix(0.22, 0.42, n.y * 0.5 + 0.5);
-    float lit = ambient + diffuse_k * (max(dot(n, key), 0.0) * 0.78 + max(dot(n, fill), 0.0) * 0.22);
-    float s = pow(max(dot(n, normalize(key + v)), 0.0), gloss) * spec
-            + pow(max(dot(n, normalize(fill + v)), 0.0), gloss) * spec * 0.3;
-    float edge = pow(1.0 - max(dot(n, v), 0.0), 3.0);
-    s += edge * (fresnel * 0.5 + 0.12 * max(dot(n, rim) + 0.4, 0.0));
-    vec3 c = base * lit + vec3(s);
-    if (u_clear == 1) {
-        alpha = clamp(alpha + edge * 0.5 + s * 0.6, 0.0, 0.9);
-    }
-    o_color = vec4(c * u_light, alpha);
+Mat4 Projection(float w, float h, float distance) {
+    const float near_z = distance * 0.2f, far_z = distance * 3.0f;
+    const float f = 1.0f / std::tan(FIELD_OF_VIEW * 0.5f);
+    Mat4 proj;
+    proj.m[0] = f * h / w;
+    proj.m[5] = f;
+    proj.m[10] = (far_z + near_z) / (near_z - far_z);
+    proj.m[11] = -1;
+    proj.m[14] = 2 * far_z * near_z / (near_z - far_z);
+    proj.m[15] = 0;
+    return proj;
 }
-)";
 
 } // namespace
 
@@ -287,9 +121,9 @@ void Mesh3D::Set(const std::vector<MeshVertex>& vertices) {
         gl::GenBuffers(1, &vbo_);
         gl::BindVertexArray(vao_);
         gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
-        const int sizes[] = {3, 3, 2, 1};
+        const int sizes[] = {3, 3, 2, 1, 1};
         std::size_t offset = 0;
-        for (unsigned int i = 0; i < 4; ++i) {
+        for (unsigned int i = 0; i < 5; ++i) {
             gl::EnableVertexAttribArray(i);
             gl::VertexAttribPointer(i, sizes[i], gl::FLOAT, gl::FALSE_, sizeof(MeshVertex),
                                     reinterpret_cast<const void*>(offset));
@@ -307,14 +141,23 @@ void Mesh3D::Set(const std::vector<MeshVertex>& vertices) {
 }
 
 Status Renderer3D::Init(Device& device) {
-    program_ = device.CreateProgram(VERTEX, FRAGMENT, {"a_pos", "a_normal", "a_uv", "a_part"});
+    const std::string frag = std::string(mesh_shaders::FRAGMENT_HEAD) + mesh_shaders::FRAGMENT_TAIL;
+    program_ = device.CreateProgram(mesh_shaders::VERTEX, frag,
+                                    {"a_pos", "a_normal", "a_uv", "a_part", "a_ao"});
     if (!program_) {
         return Status::Fail("the 3D shader did not compile");
+    }
+    composite_program_ = device.CreateProgram(mesh_shaders::COMPOSITE_VERTEX, mesh_shaders::COMPOSITE_FRAGMENT,
+                                              {"a_uv"});
+    if (!composite_program_) {
+        return Status::Fail("the 3D composite shader did not compile");
     }
     const auto at = [&](const char* name) { return gl::GetUniformLocation(program_, name); };
     u_view_proj_ = at("u_view_proj");
     u_model_ = at("u_model");
+    u_world_ = at("u_world");
     u_rot_ = at("u_rot");
+    u_cam_pos_ = at("u_cam_pos");
     u_shell_ = at("u_shell");
     u_label_ = at("u_label");
     u_spine_ = at("u_spine");
@@ -327,13 +170,38 @@ Status Renderer3D::Init(Device& device) {
     u_sticker_ = at("u_sticker");
     u_boot_ = at("u_boot");
     u_foil_ = at("u_foil");
+    u_env_ = at("u_env");
+    u_metallic_ = at("u_metallic");
+    u_cast_shadow_ = at("u_cast_shadow");
+    u_cast_strength_ = at("u_cast_strength");
     const char* arts[] = {"u_back_art", "u_spine_art", "u_cart_art", "u_disc_art", "u_sticker_art"};
     for (int i = 0; i < 5; ++i) {
         u_art_[i] = at(arts[i]);
     }
+    const auto cat = [&](const char* name) { return gl::GetUniformLocation(composite_program_, name); };
+    cu_tex_ = cat("u_tex");
+    cu_rect_ = cat("u_rect");
+    cu_uv_max_ = cat("u_uv_max");
+    cu_fade_ = cat("u_fade");
+    cu_texel_ = cat("u_texel");
+
     gl::GenFramebuffers(1, &fbo_);
     gl::GenTextures(1, &color_);
     gl::GenRenderbuffers(1, &depth_);
+
+    static constexpr float QUAD[] = {0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1};
+    gl::Int prev_vao = 0, prev_vbo = 0;
+    gl::GetIntegerv(gl::VERTEX_ARRAY_BINDING, &prev_vao);
+    gl::GetIntegerv(gl::ARRAY_BUFFER_BINDING, &prev_vbo);
+    gl::GenVertexArrays(1, &quad_vao_);
+    gl::GenBuffers(1, &quad_vbo_);
+    gl::BindVertexArray(quad_vao_);
+    gl::BindBuffer(gl::ARRAY_BUFFER, quad_vbo_);
+    gl::BufferData(gl::ARRAY_BUFFER, sizeof(QUAD), QUAD, gl::STATIC_DRAW);
+    gl::EnableVertexAttribArray(0);
+    gl::VertexAttribPointer(0, 2, gl::FLOAT, gl::FALSE_, 2 * sizeof(float), nullptr);
+    gl::BindVertexArray(static_cast<unsigned int>(prev_vao));
+    gl::BindBuffer(gl::ARRAY_BUFFER, static_cast<unsigned int>(prev_vbo));
     return {};
 }
 
@@ -363,33 +231,42 @@ Mat4 Renderer3D::Model(float x, float y, float z, float yaw, float pitch, float 
            Mat4::RotateZ(roll);
 }
 
-void Renderer3D::Begin(Canvas& canvas, const Rect& clip) {
+ProjectedPoint Renderer3D::Project(float canvas_w, float canvas_h, float x, float y, float z,
+                                   float camera_pitch, float pivot_y) {
+    float distance = 1.0f, cy = 0.0f, cz = 1.0f;
+    const Mat4 view = CameraView(canvas_w, canvas_h, camera_pitch, pivot_y, distance, cy, cz);
+    const Mat4 vp = Projection(canvas_w, canvas_h, distance) * view;
+    const float cx = vp.m[0] * x + vp.m[4] * y + vp.m[8] * z + vp.m[12];
+    const float cy_ndc = vp.m[1] * x + vp.m[5] * y + vp.m[9] * z + vp.m[13];
+    const float cw = vp.m[3] * x + vp.m[7] * y + vp.m[11] * z + vp.m[15];
+    const float inv_w = cw > 1e-3f ? 1.0f / cw : 1.0f;
+    return ProjectedPoint{(cx * inv_w * 0.5f + 0.5f) * canvas_w,
+                          (0.5f - cy_ndc * inv_w * 0.5f) * canvas_h,
+                          distance * inv_w};
+}
+
+void Renderer3D::Begin(Canvas& canvas, const Rect& clip, float camera_pitch, float pivot_y) {
     canvas.Flush();
-    const float w = canvas.Width(), h = canvas.Height();
-    clip_ = clip.Intersect(Rect{0, 0, w, h});
+    canvas_w_ = canvas.Width();
+    canvas_h_ = canvas.Height();
+    clip_ = clip.Intersect(Rect{0, 0, canvas_w_, canvas_h_});
     const float pixels = canvas.Scale() * SUPERSAMPLE;
     draw_w_ = std::clamp(static_cast<int>(clip_.w * pixels), 1, MAX_TARGET);
     draw_h_ = std::clamp(static_cast<int>(clip_.h * pixels), 1, MAX_TARGET);
     Target(draw_w_, draw_h_);
 
-    const float distance = h * 0.5f / std::tan(FIELD_OF_VIEW * 0.5f);
-    const float near_z = distance * 0.2f, far_z = distance * 3.0f;
-    const float f = 1.0f / std::tan(FIELD_OF_VIEW * 0.5f);
-    Mat4 proj;
-    proj.m[0] = f * h / w;
-    proj.m[5] = f;
-    proj.m[10] = (far_z + near_z) / (near_z - far_z);
-    proj.m[11] = -1;
-    proj.m[14] = 2 * far_z * near_z / (near_z - far_z);
-    proj.m[15] = 0;
+    pivot_y_ = pivot_y >= 0.0f ? pivot_y : canvas_h_ * 0.5f;
+    float distance = 1.0f;
+    cam_x_ = 0.0f;
+    const Mat4 view = CameraView(canvas_w_, canvas_h_, camera_pitch, pivot_y_, distance, cam_y_, cam_z_);
+    const Mat4 proj = Projection(canvas_w_, canvas_h_, distance);
     // Only `clip` of the whole view goes into the target: stretch that part to fill it.
-    const float x0 = clip_.x / w * 2 - 1, x1 = clip_.Right() / w * 2 - 1;
-    const float y0 = 1 - clip_.Bottom() / h * 2, y1 = 1 - clip_.y / h * 2;
-    Mat4 crop = Mat4::Scale(2 / (x1 - x0), 2 / (y1 - y0), 1);
-    crop.m[12] = -(x0 + x1) / (x1 - x0);
-    crop.m[13] = -(y0 + y1) / (y1 - y0);
-    view_proj_ = crop * proj * Mat4::Translate(0, 0, -distance) * Mat4::Scale(1, -1, 1) *
-                 Mat4::Translate(-w * 0.5f, -h * 0.5f, 0);
+    const float x0 = clip_.x / canvas_w_ * 2 - 1, x1 = clip_.Right() / canvas_w_ * 2 - 1;
+    const float y0 = 1 - clip_.Bottom() / canvas_h_ * 2, y1 = 1 - clip_.y / canvas_h_ * 2;
+    Mat4 crop = Mat4::Scale(2 / std::max(1e-4f, x1 - x0), 2 / std::max(1e-4f, y1 - y0), 1);
+    crop.m[12] = -(x0 + x1) / std::max(1e-4f, x1 - x0);
+    crop.m[13] = -(y0 + y1) / std::max(1e-4f, y1 - y0);
+    view_proj_ = crop * proj * view;
 
     gl::BindFramebuffer(gl::FRAMEBUFFER, fbo_);
     gl::Viewport(0, 0, draw_w_, draw_h_);
@@ -405,6 +282,7 @@ void Renderer3D::Begin(Canvas& canvas, const Rect& clip) {
     gl::Disable(gl::BLEND);
     gl::UseProgram(program_);
     gl::UniformMatrix4fv(u_view_proj_, 1, gl::FALSE_, view_proj_.m);
+    gl::Uniform3f(u_cam_pos_, cam_x_, cam_y_, cam_z_);
     gl::Uniform1i(u_tex_, 0);
     for (int i = 0; i < 5; ++i) {
         gl::Uniform1i(u_art_[i], i + 1);
@@ -417,10 +295,13 @@ void Renderer3D::Submit(const Mesh3D& mesh, const Mat4& model, const Material& m
         return;
     }
     gl::FrontFace(mirrored ? CW : CCW);
-    // Normals turn with the model, without the canvas's y flip, so the light stays above.
-    Mat4 rot = Mat4::Scale(1, -1, 1) * model;
+    // World coordinates in y-up space centred at the pivot (matches cam_x_, cam_y_, cam_z_).
+    const Mat4 world = Mat4::Scale(1, -1, 1) * Mat4::Translate(-canvas_w_ * 0.5f, -pivot_y_, 0) * model;
+    // Normals stay y-up; a mirrored reflection keeps the real object's lighting orientation.
+    Mat4 rot = mirrored ? model : (Mat4::Scale(1, -1, 1) * model);
     rot.m[12] = rot.m[13] = rot.m[14] = 0;
     gl::UniformMatrix4fv(u_model_, 1, gl::FALSE_, model.m);
+    gl::UniformMatrix4fv(u_world_, 1, gl::FALSE_, world.m);
     gl::UniformMatrix4fv(u_rot_, 1, gl::FALSE_, rot.m);
     const Color c = material.shell;
     gl::Uniform4f(u_shell_, c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f);
@@ -448,6 +329,12 @@ void Renderer3D::Submit(const Mesh3D& mesh, const Mat4& model, const Material& m
     gl::Uniform4f(u_sticker_, st.x, st.y, st.w, st.h);
     gl::Uniform1f(u_boot_, material.boot);
     gl::Uniform1i(u_foil_, material.foil ? 1 : 0);
+    const Color env = material.env_tint;
+    gl::Uniform4f(u_env_, env.r / 255.0f, env.g / 255.0f, env.b / 255.0f, material.env_strength);
+    gl::Uniform1i(u_metallic_, material.metallic_shell ? 1 : 0);
+    const Rect& cs = material.cast_shadow;
+    gl::Uniform4f(u_cast_shadow_, cs.x, cs.y, cs.w, cs.h);
+    gl::Uniform1f(u_cast_strength_, material.cast_shadow_strength);
     gl::BindTexture(gl::TEXTURE_2D, material.cover.id);
     gl::BindVertexArray(mesh.vao_);
     gl::DrawArrays(gl::TRIANGLES, 0, mesh.count_);
@@ -460,35 +347,51 @@ void Renderer3D::Draw(const Mesh3D& mesh, const Mat4& model, const Material& mat
 }
 
 void Renderer3D::DrawClear(const Mesh3D& mesh, const Mat4& model, const Material& material, bool mirrored) {
-    // Both sides of clear plastic show; it does not hide what is behind it.
-    gl::Disable(gl::CULL_FACE);
+    if (mesh.Empty()) {
+        return;
+    }
+    // Two-pass back-then-front transparency so translucent shells and clear lids never self-overlap.
+    gl::Enable(gl::CULL_FACE);
     gl::DepthMask(gl::FALSE_);
     gl::Enable(gl::BLEND);
     gl::BlendFuncSeparate(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA, gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
     gl::Uniform1i(u_clear_, 1);
+    gl::CullFace(gl::FRONT);
+    Submit(mesh, model, material, mirrored);
+    gl::CullFace(gl::BACK);
     Submit(mesh, model, material, mirrored);
     gl::Disable(gl::BLEND);
     gl::DepthMask(gl::TRUE_);
-    gl::Enable(gl::CULL_FACE);
 }
 
-void Renderer3D::End(Canvas& canvas, float top, float bottom) {
+void Renderer3D::End(Canvas& canvas, float top, float bottom, float blur_px) {
     gl::FrontFace(CCW);
+    gl::CullFace(gl::BACK);
     gl::Disable(gl::CULL_FACE);
     gl::Disable(gl::DEPTH_TEST);
     canvas.RestoreState();
-    // The target is upside down to the canvas, and only its corner was drawn.
-    const float uw = static_cast<float>(draw_w_) / fbo_w_, uh = static_cast<float>(draw_h_) / fbo_h_;
-    const Texture texture{color_, fbo_w_, fbo_h_};
-    const int bands = top == bottom ? 1 : FADE_BANDS;
-    for (int i = 0; i < bands; ++i) {
-        const float a = static_cast<float>(i) / bands, b = static_cast<float>(i + 1) / bands;
-        const float alpha = top + (bottom - top) * (a + b) * 0.5f;
-        const Rect part{clip_.x, clip_.y + clip_.h * a, clip_.w, clip_.h * (b - a)};
-        const Rect uv{0, uh * (1 - a), uw, -uh * (b - a)};
-        canvas.DrawImage(part, texture, Color{255, 255, 255, 255}.WithAlpha(alpha), 0, uv);
+    if (clip_.w <= 0.0f || clip_.h <= 0.0f) {
+        return;
     }
-    canvas.Flush(); // before the target is drawn into again
+    const float uw = static_cast<float>(draw_w_) / static_cast<float>(fbo_w_);
+    const float uh = static_cast<float>(draw_h_) / static_cast<float>(fbo_h_);
+    const float x0 = clip_.x / canvas_w_ * 2.0f - 1.0f;
+    const float x1 = clip_.Right() / canvas_w_ * 2.0f - 1.0f;
+    const float y_top = 1.0f - clip_.y / canvas_h_ * 2.0f;
+    const float y_bot = 1.0f - clip_.Bottom() / canvas_h_ * 2.0f;
+
+    gl::UseProgram(composite_program_);
+    gl::ActiveTexture(gl::TEXTURE0);
+    gl::BindTexture(gl::TEXTURE_2D, color_);
+    gl::Uniform1i(cu_tex_, 0);
+    gl::Uniform4f(cu_rect_, x0, y_top, x1, y_bot);
+    gl::Uniform2f(cu_uv_max_, uw, uh);
+    gl::Uniform3f(cu_fade_, top, bottom, blur_px * canvas.Scale() * SUPERSAMPLE);
+    gl::Uniform2f(cu_texel_, 1.0f / static_cast<float>(fbo_w_), 1.0f / static_cast<float>(fbo_h_));
+    gl::BindVertexArray(quad_vao_);
+    gl::DrawArrays(gl::TRIANGLES, 0, 6);
+    gl::BindVertexArray(0);
+    canvas.RestoreState();
 }
 
 } // namespace den::gfx

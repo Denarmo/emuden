@@ -104,7 +104,7 @@ struct TextureCache::Impl {
     void Upload(Entry& entry, const ImageData& image) {
         device->DestroyTexture(entry.texture);
         entry.texture = device->CreateTexture(image.width, image.height, PixelFormat::Rgba8,
-                                              image.rgba.data());
+                                              image.rgba.data(), true, true);
         entry.state = State::Ready;
         entry.used = frame;
     }

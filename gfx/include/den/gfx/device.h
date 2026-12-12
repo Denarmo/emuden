@@ -32,7 +32,7 @@ public:
                                const std::vector<const char*>& attributes);
 
     Texture CreateTexture(int width, int height, PixelFormat format, const void* pixels,
-                          bool linear = true);
+                          bool linear = true, bool mipmap = false);
     void UpdateTexture(const Texture& texture, int x, int y, int width, int height,
                        PixelFormat format, const void* pixels);
     void DestroyTexture(Texture& texture);
@@ -43,6 +43,7 @@ public:
 
 private:
     bool gles_ = false;
+    float max_anisotropy_ = 1.0f;
 };
 
 /// Writes RGBA pixels as a PNG.
