@@ -262,6 +262,59 @@ int Median(std::vector<int>& values) {
     return values[mid];
 }
 
+// Bleeds RGB from opaque edge pixels into adjacent transparent pixels (preserving alpha = 0)
+// so mipmap downsampling never mixes black transparent RGB into cartridge or disc bevel edges.
+void BleedTransparentEdges(gfx::ImageData& im, int passes) {
+    const int w = im.width, h = im.height;
+    if (w < 2 || h < 2) {
+        return;
+    }
+    std::vector<std::uint8_t> valid(static_cast<std::size_t>(w) * h, 0);
+    for (int i = 0; i < w * h; ++i) {
+        valid[static_cast<std::size_t>(i)] = im.rgba[static_cast<std::size_t>(i) * 4 + 3] > 16 ? 1 : 0;
+    }
+    for (int pass = 0; pass < passes; ++pass) {
+        std::vector<std::uint8_t> next_valid = valid;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::size_t idx = static_cast<std::size_t>(y) * w + x;
+                if (valid[idx]) {
+                    continue;
+                }
+                int sr = 0, sg = 0, sb = 0, n = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int ny = y + dy;
+                    if (ny < 0 || ny >= h) {
+                        continue;
+                    }
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = x + dx;
+                        if ((dx == 0 && dy == 0) || nx < 0 || nx >= w) {
+                            continue;
+                        }
+                        const std::size_t ni = static_cast<std::size_t>(ny) * w + nx;
+                        if (valid[ni]) {
+                            const std::uint8_t* q = At(im, nx, ny);
+                            sr += q[0];
+                            sg += q[1];
+                            sb += q[2];
+                            ++n;
+                        }
+                    }
+                }
+                if (n > 0) {
+                    std::uint8_t* p = At(im, x, y);
+                    p[0] = static_cast<std::uint8_t>(sr / n);
+                    p[1] = static_cast<std::uint8_t>(sg / n);
+                    p[2] = static_cast<std::uint8_t>(sb / n);
+                    next_valid[idx] = 1;
+                }
+            }
+        }
+        valid = std::move(next_valid);
+    }
+}
+
 } // namespace
 
 bool CleanFace(gfx::ImageData& im, FaceKind kind) {
@@ -301,6 +354,9 @@ bool CleanFace(gfx::ImageData& im, FaceKind kind) {
     }
     if (disc) {
         Square(im);
+    }
+    if (object) {
+        BleedTransparentEdges(im, 3);
     }
     return true;
 }
@@ -382,7 +438,7 @@ CartReading ReadCart(const gfx::ImageData& im) {
             }
         }
     }
-    if (opaque_share > 0.965f && edge_uniformity < 0.55f) {
+    if (opaque_share > 0.965f && (edge_uniformity < 0.55f || (out.label.w == 0.0f && out.aspect > 1.85f))) {
         out.label_only = true;
         out.label = {0, 0, 0, 0};
     }

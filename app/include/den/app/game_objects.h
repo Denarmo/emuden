@@ -22,9 +22,11 @@ struct GameObject {
     std::string shape;
     std::string style;      // a cartridge's mould: "plain", "pocket", "snes", "sfc", "n64", ...
     std::string label_edge; // "none", "paper" or "foil": the sticker's border round the cover
-    bool smoke = false;     // see-through tinted shell (its colour's alpha), PCB/tray inside
-    bool photo = false;     // legacy front-photo wrap mode
+    bool smoke = false;          // see-through tinted shell (its colour's alpha), PCB/tray inside
+    bool photo = false;          // real cartridge front photograph projected onto the 3D mould
+    bool has_back_photo = false; // real cartridge back photograph present (skip sculpted rear panel)
     bool metallic_shell = false; // metallic gold/anodized plastic shell (Zelda gold carts)
+    bool glossy_shell = false;   // glossy translucent polycarbonate finish on photo-mapped shells
     float aspect = 0.7f, depth = 0.07f;
     gfx::Color shell;
     gfx::Rect label; // the sticker on the front, 0..1

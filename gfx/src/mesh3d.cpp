@@ -172,6 +172,7 @@ Status Renderer3D::Init(Device& device) {
     u_foil_ = at("u_foil");
     u_env_ = at("u_env");
     u_metallic_ = at("u_metallic");
+    u_photo_label_ = at("u_photo_label");
     u_cast_shadow_ = at("u_cast_shadow");
     u_cast_strength_ = at("u_cast_strength");
     const char* arts[] = {"u_back_art", "u_spine_art", "u_cart_art", "u_disc_art", "u_sticker_art"};
@@ -331,7 +332,10 @@ void Renderer3D::Submit(const Mesh3D& mesh, const Mat4& model, const Material& m
     gl::Uniform1i(u_foil_, material.foil ? 1 : 0);
     const Color env = material.env_tint;
     gl::Uniform4f(u_env_, env.r / 255.0f, env.g / 255.0f, env.b / 255.0f, material.env_strength);
-    gl::Uniform1i(u_metallic_, material.metallic_shell ? 1 : 0);
+    const int finish = material.metallic_shell ? 1 : (material.glossy_shell ? 2 : 0);
+    gl::Uniform1i(u_metallic_, finish);
+    const Rect& pl = material.photo_label;
+    gl::Uniform4f(u_photo_label_, pl.x, pl.y, pl.w, pl.h);
     const Rect& cs = material.cast_shadow;
     gl::Uniform4f(u_cast_shadow_, cs.x, cs.y, cs.w, cs.h);
     gl::Uniform1f(u_cast_strength_, material.cast_shadow_strength);

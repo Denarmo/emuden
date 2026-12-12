@@ -28,7 +28,7 @@ gfx::Part ShellPart(const GameObject& o);
 gfx::Vec2 Centre(const GameObject& o, const gfx::Rect& r);
 /// The label on the face at `z`, the cover inside its paper or foil border.
 void AddSticker(std::vector<gfx::MeshVertex>& out, const GameObject& o, float z);
-/// A real 3D recessed label well frame around `o.label` on the face at `z`.
+/// A sleek recessed label well groove around `o.label` on the face at `z` (photo-mapped when `o.photo`).
 void AddLabelWell(std::vector<gfx::MeshVertex>& out, const GameObject& o, float z, gfx::Part part);
 /// The detailed board inside a see-through shell: copper PCB, ICs with gull-wing pins, SMDs, battery.
 void AddBoard(std::vector<gfx::MeshVertex>& out, const GameObject& o, bool wide);

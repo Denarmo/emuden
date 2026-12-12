@@ -66,9 +66,10 @@ void AddGroove(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline, f
 
 /// A real 3D raised rib, bar, grip ridge, button or boss protruding from `z_base` by `height`
 /// (+z when height > 0, -z when height < 0), with bevelled edges and darkened crease AO where
-/// it meets the parent face.
+/// it meets the parent face. When `photo_width > 0`, projects orthographic front photo UVs.
 void AddExtrudedRib(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline, float height, float bevel,
-                    Part part, float z_base, float cx = 0, float cy = 0, float base_ao = 0.66f);
+                    Part part, float z_base, float cx = 0, float cy = 0, float base_ao = 0.66f,
+                    float photo_width = 0.0f);
 
 /// A real 3D recessed pocket frame/bezel on a face at `z_base`: a subtle crisp rim lip and
 /// inward-sloping pocket walls dropping into an AO-darkened recessed floor.
@@ -89,9 +90,11 @@ void AddSeamRing(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline,
                  float z_center, Part part, float cx = 0, float cy = 0, float seam_ao = 0.36f);
 
 /// A smooth convex dome/pillow standing out of `z_base` by `dome_h` (+z or -z), for rounded
-/// headers and contoured shells (GBC top oval, PAL/SFC rounded cartridge top).
+/// headers and contoured shells (GBC top oval, PAL/SFC rounded cartridge top). When
+/// `photo_width > 0`, projects orthographic front photo UVs across the dome.
 void AddDomedCap(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline, float dome_h, Part part,
-                 float z_base, float cx = 0, float cy = 0, float base_ao = 0.78f, int rings = 5);
+                 float z_base, float cx = 0, float cy = 0, float base_ao = 0.78f, int rings = 5,
+                 float photo_width = 0.0f);
 
 /// A box centred on (cx, cy, cz) with sharp edges; every face is `part`, shaded with `ao`.
 void AddBox(std::vector<MeshVertex>& out, float w, float h, float d, Part part, float cx = 0, float cy = 0,

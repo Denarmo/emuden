@@ -113,6 +113,9 @@ struct Material {
     Color env_tint{120, 150, 210, 255}; // console/backdrop accent for subtle studio fill & rim reflection
     float env_strength = 0.28f;  // 0: neutral studio; ~0.25..0.35: subtle console-tinted reflection
     bool metallic_shell = false; // renders Shell as metallic gold/anodized plastic
+    bool glossy_shell = false;   // glossy polycarbonate finish (GBC / jewel GBA / translucent photos)
+    // Optional sticker region in front photo UV (0..1) for dual-material plastic vs laminated label PBR.
+    Rect photo_label{0, 0, 0, 0};
     // Soft analytical cast shadow on a box's front UV (0..1): (x, y, w, h), w <= 0 disables.
     Rect cast_shadow{0, 0, 0, 0};
     float cast_shadow_strength = 0.0f;
@@ -161,7 +164,7 @@ private:
     int u_view_proj_ = -1, u_model_ = -1, u_world_ = -1, u_rot_ = -1, u_cam_pos_ = -1;
     int u_shell_ = -1, u_label_ = -1, u_spine_ = -1, u_light_ = -1, u_has_tex_ = -1, u_tex_ = -1;
     int u_clear_ = -1, u_arts_ = -1, u_cart_uv_ = -1, u_sticker_ = -1, u_boot_ = -1, u_foil_ = -1;
-    int u_env_ = -1, u_metallic_ = -1, u_cast_shadow_ = -1, u_cast_strength_ = -1;
+    int u_env_ = -1, u_metallic_ = -1, u_photo_label_ = -1, u_cast_shadow_ = -1, u_cast_strength_ = -1;
     int u_art_[5] = {-1, -1, -1, -1, -1};
     int cu_tex_ = -1, cu_rect_ = -1, cu_uv_max_ = -1, cu_fade_ = -1, cu_texel_ = -1;
     Rect clip_;

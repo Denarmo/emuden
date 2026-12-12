@@ -21,7 +21,7 @@ namespace {
 
 constexpr std::size_t MAX_QUEUED = 8; // older requests are dropped and asked again when seen
 constexpr int MAX_SIDE = 1024;
-constexpr int CLEAN_VERSION = 2; // bump when CleanFace changes, so pictures are cleaned again
+constexpr int CLEAN_VERSION = 3; // bump when CleanFace changes, so pictures are cleaned again
 
 // The cleaned copy of a picture, made once under the cache (never beside the original, which
 // may sit in a read-only games folder). `image` gets the cleaned pixels when asked for. ""

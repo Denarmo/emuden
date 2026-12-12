@@ -134,6 +134,15 @@ TEST_CASE("ReadCart separates full cartridge photos from bare full-bleed label s
     }
     const CartReading sticker = ReadCart(label_scan);
     CHECK(sticker.label_only);
+
+    // Wide uniform-background bare GBA sticker scan (like Radical Red: 2:1, no plastic border).
+    ImageData gba_sticker = MakeImage(200, 100, {180, 22, 18, 255});
+    for (int y = 30; y < 70; ++y) {
+        for (int x = 60; x < 140; ++x) {
+            SetPixel(gba_sticker, x, y, {245, 220, 40, 255});
+        }
+    }
+    CHECK(ReadCart(gba_sticker).label_only);
 }
 
 TEST_CASE("ClassifyCartShell preserves canonical grey and detects custom colored, gold, and black shells") {

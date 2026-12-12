@@ -34,25 +34,6 @@ std::string LabelCover(const library::Entry& game, const LoadedFaces* faces, boo
     return faces != nullptr && !faces->cover.empty() ? faces->cover : game.cover;
 }
 
-// Crops `sub` inside an image of size (tex_w, tex_h) to fit `target_aspect` cleanly.
-gfx::Rect SubCoverUv(int tex_w, int tex_h, gfx::Rect sub, float target_aspect) {
-    if (tex_w <= 0 || tex_h <= 0 || sub.w <= 0 || sub.h <= 0 || target_aspect <= 0) {
-        return sub;
-    }
-    // Trim 3% margin off the detected label rect so border plastic pixels never bleed in.
-    const float ix = sub.w * 0.03f, iy = sub.h * 0.03f;
-    sub.x += ix;
-    sub.y += iy;
-    sub.w = std::max(0.05f, sub.w - 2.0f * ix);
-    sub.h = std::max(0.05f, sub.h - 2.0f * iy);
-    const float sub_w_px = sub.w * static_cast<float>(tex_w);
-    const float sub_h_px = sub.h * static_cast<float>(tex_h);
-    const gfx::Rect crop = gfx::CoverUv(static_cast<int>(std::max(1.0f, sub_w_px)),
-                                        static_cast<int>(std::max(1.0f, sub_h_px)),
-                                        gfx::Rect{0, 0, target_aspect * 100.0f, 100.0f});
-    return gfx::Rect{sub.x + crop.x * sub.w, sub.y + crop.y * sub.h, crop.w * sub.w, crop.h * sub.h};
-}
-
 } // namespace
 
 gfx::Renderer3D* ShelfRenderer() {
@@ -128,19 +109,18 @@ std::optional<GameObject> OwnObject(const GameObject& look, const LoadedFaces& f
     const bool cart = look.shape == "cartridge" || look.shape == "card";
     std::optional<GameObject> own;
 
-    // Cartridges always keep their true 3D mould: only adopt distinct custom shell colours /
-    // metallic gold / jewel translucency (avoiding grey white-balance drift from photos).
-    if (cart && !faces.cart_is_label && faces.cart_aspect > 0) {
+    // When we have a real front cartridge photograph matching the hardware's proportions,
+    // texture the 3D hardware mould with it (matching plastic sides + PBR shell finish).
+    // Bare sticker scans (`cart_is_label`) stay on the untextured 3D mould and fill its label well.
+    const float ratio = faces.cart_aspect / std::max(0.01f, look.aspect);
+    if (cart && !faces.cart_is_label && faces.cart_aspect > 0 && ratio > 0.72f && ratio < 1.38f) {
+        GameObject o = look.WithPhoto(faces.plastic, faces.cart_aspect);
+        o.has_back_photo = !faces.faces.cart_back.empty();
         const std::string_view sys = game ? std::string_view(game->system) : std::string_view{};
         const ShellChoice choice = ClassifyCartShell(faces.plastic, look.shell, sys);
-        if (choice.custom) {
-            GameObject o = look;
-            o.photo = false;
-            o.shell = choice.color;
-            o.metallic_shell = choice.metallic_gold;
-            o.smoke = choice.translucent;
-            own = std::move(o);
-        }
+        o.metallic_shell = choice.metallic_gold;
+        o.glossy_shell = choice.translucent || look.smoke;
+        own = std::move(o);
     } else if ((look.shape == "case" || look.shape == "jewel") && faces.cover_aspect > 0) {
         own = look.WithCover(faces.cover_aspect);
     }
@@ -172,36 +152,26 @@ gfx::Material ShelfMaterial(ui::Context& ctx, const library::Entry& game, const 
     m.env_tint = console_color;
     m.env_strength = 0.28f;
     m.metallic_shell = object.metallic_shell;
+    m.glossy_shell = object.glossy_shell;
     const bool full = box || object.shape == "case" || object.shape == "jewel";
     const bool hack = IsHack(game, faces);
 
-    // 1. Choose front/label artwork:
-    //    - Boxes & cases show the game's own cover.
-    //    - Cartridges extract the real printed cartridge sticker from LaunchBox cart photos
-    //      (via ReadCart's detected cart_label), or use a bare label scan when available,
-    //      falling back cleanly to the game's cover art.
+    // 1. Front/label artwork: boxes & cases use the game's cover; untextured cartridges use
+    //    their bare label scan when available (including a ROM hack's own custom sticker scan),
+    //    falling back cleanly to the game's cover.
     std::string cover = LabelCover(game, faces, full);
-    bool extracted_cart_label = false;
-    if (!box && !hack && faces != nullptr && !faces->faces.cart.empty()) {
-        if (faces->cart_is_label) {
-            cover = faces->faces.cart;
-        } else if (faces->cart_label.w > 0.14f && faces->cart_label.h > 0.14f) {
-            cover = faces->faces.cart;
-            extracted_cart_label = true;
-        }
+    if (!box && !object.photo && faces != nullptr && faces->cart_is_label && !faces->faces.cart.empty() &&
+        (!hack || !faces->faces.base_game)) {
+        cover = faces->faces.cart;
     }
     m.cover = cover.empty() ? gfx::Texture{} : ctx.textures->Get(cover, 1024);
     if (m.cover) {
         const float aspect = full ? object.aspect : object.LabelAspect();
-        if (extracted_cart_label) {
-            m.label_uv = SubCoverUv(m.cover.width, m.cover.height, faces->cart_label, aspect);
-        } else {
-            m.label_uv = gfx::CoverUv(m.cover.width, m.cover.height, gfx::Rect{0, 0, aspect * 100, 100});
-            if (!full && m.cover.height > 0 && aspect > 0) {
-                const float image_aspect = static_cast<float>(m.cover.width) / static_cast<float>(m.cover.height);
-                if (image_aspect < aspect * 0.8f) {
-                    m.label_uv.y = (1.0f - m.label_uv.h) * 0.22f;
-                }
+        m.label_uv = gfx::CoverUv(m.cover.width, m.cover.height, gfx::Rect{0, 0, aspect * 100, 100});
+        if (!full && m.cover.height > 0 && aspect > 0) {
+            const float image_aspect = static_cast<float>(m.cover.width) / static_cast<float>(m.cover.height);
+            if (image_aspect < aspect * 0.8f) {
+                m.label_uv.y = (1.0f - m.label_uv.h) * 0.22f;
             }
         }
         m.spine_uv = gfx::Rect{m.label_uv.x, m.label_uv.y, m.label_uv.w * 0.07f, m.label_uv.h};
@@ -231,7 +201,12 @@ gfx::Material ShelfMaterial(ui::Context& ctx, const library::Entry& game, const 
             m.spine_art = ProceduralSpine(ctx, game, object, faces, console_color, console_label);
         }
     } else if (faces != nullptr) {
-        if (!beside_box && (object.shape == "case" || object.shape == "jewel")) {
+        if (object.photo) {
+            m.cart_art = art(faces->faces.cart, 1024);
+            m.back_art = art(faces->faces.cart_back, 512);
+            m.photo_label = (faces->cart_label.w > 0.14f && faces->cart_label.h > 0.14f) ? faces->cart_label
+                                                                                         : object.label;
+        } else if (!beside_box && (object.shape == "case" || object.shape == "jewel")) {
             m.back_art = art(faces->faces.back, 1024);
             m.spine_art = art(faces->faces.spine, 512);
         }

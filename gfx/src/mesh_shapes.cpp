@@ -394,7 +394,7 @@ void AddGroove(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline, f
 }
 
 void AddExtrudedRib(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline, float height, float bevel,
-                    Part part, float z_base, float cx, float cy, float base_ao) {
+                    Part part, float z_base, float cx, float cy, float base_ao, float photo_width) {
     const std::size_t n = outline.size();
     if (n < 3 || std::fabs(height) < 1e-5f) {
         return;
@@ -407,6 +407,17 @@ void AddExtrudedRib(std::vector<MeshVertex>& out, const std::vector<Vec2>& outli
     const std::vector<Vec2> top_ring = InsetOutline(outline, edge, normal, bevel);
     const float z_mid = z_base + dir * (abs_h - bevel);
     const float z_top = z_base + dir * abs_h;
+
+    const auto uv_of = [&](float x, float y, float def_u = 0.0f, float def_v = 0.0f) {
+        if (photo_width > 0.0f) {
+            return std::pair{x / photo_width + 0.5f, 0.5f - y};
+        }
+        return std::pair{def_u, def_v};
+    };
+    const auto mk = [&](float x, float y, float z, Vec3 nrm, float ao, float def_u = 0.0f, float def_v = 0.0f) {
+        const auto [u, v] = uv_of(x, y, def_u, def_v);
+        return V({x, y, z}, nrm, u, v, part, ao);
+    };
 
     const auto emit_quad = [&](MeshVertex a, MeshVertex b, MeshVertex c, MeshVertex d) {
         if (dir > 0) {
@@ -422,23 +433,23 @@ void AddExtrudedRib(std::vector<MeshVertex>& out, const std::vector<Vec2>& outli
         const Vec3 bn0 = Normalized({normal[i].x * 0.72f, normal[i].y * 0.72f, dir * 0.69f});
         const Vec3 bn1 = Normalized({normal[j].x * 0.72f, normal[j].y * 0.72f, dir * 0.69f});
         if (abs_h > bevel + 1e-5f) {
-            emit_quad(V({cx + outline[i].x, cy + outline[i].y, z_mid}, wn, 0, 0, part, 0.94f),
-                      V({cx + outline[i].x, cy + outline[i].y, z_base}, wn, 0, 0, part, base_ao),
-                      V({cx + outline[j].x, cy + outline[j].y, z_base}, wn, 0, 0, part, base_ao),
-                      V({cx + outline[j].x, cy + outline[j].y, z_mid}, wn, 0, 0, part, 0.94f));
+            emit_quad(mk(cx + outline[i].x, cy + outline[i].y, z_mid, wn, 0.94f),
+                      mk(cx + outline[i].x, cy + outline[i].y, z_base, wn, base_ao),
+                      mk(cx + outline[j].x, cy + outline[j].y, z_base, wn, base_ao),
+                      mk(cx + outline[j].x, cy + outline[j].y, z_mid, wn, 0.94f));
         }
         const float b_ao = abs_h > bevel + 1e-5f ? 0.95f : base_ao;
-        emit_quad(V({cx + top_ring[i].x, cy + top_ring[i].y, z_top}, bn0, 0, 0, part, 1.0f),
-                  V({cx + outline[i].x, cy + outline[i].y, z_mid}, bn0, 0, 0, part, b_ao),
-                  V({cx + outline[j].x, cy + outline[j].y, z_mid}, bn1, 0, 0, part, b_ao),
-                  V({cx + top_ring[j].x, cy + top_ring[j].y, z_top}, bn1, 0, 0, part, 1.0f));
+        emit_quad(mk(cx + top_ring[i].x, cy + top_ring[i].y, z_top, bn0, 1.0f),
+                  mk(cx + outline[i].x, cy + outline[i].y, z_mid, bn0, b_ao),
+                  mk(cx + outline[j].x, cy + outline[j].y, z_mid, bn1, b_ao),
+                  mk(cx + top_ring[j].x, cy + top_ring[j].y, z_top, bn1, 1.0f));
     }
     const Vec2 mid = Centroid(top_ring);
     for (std::size_t i = 0; i < n; ++i) {
         const Vec2 p0 = top_ring[i], p1 = top_ring[(i + 1) % n];
-        const MeshVertex vm = V({cx + mid.x, cy + mid.y, z_top}, {0, 0, dir}, 0.5f, 0.5f, part, 1.0f);
-        const MeshVertex v0 = V({cx + p0.x, cy + p0.y, z_top}, {0, 0, dir}, 0, 0, part, 1.0f);
-        const MeshVertex v1 = V({cx + p1.x, cy + p1.y, z_top}, {0, 0, dir}, 0, 0, part, 1.0f);
+        const MeshVertex vm = mk(cx + mid.x, cy + mid.y, z_top, {0, 0, dir}, 1.0f, 0.5f, 0.5f);
+        const MeshVertex v0 = mk(cx + p0.x, cy + p0.y, z_top, {0, 0, dir}, 1.0f);
+        const MeshVertex v1 = mk(cx + p1.x, cy + p1.y, z_top, {0, 0, dir}, 1.0f);
         if (dir > 0) {
             out.insert(out.end(), {vm, v0, v1});
         } else {
@@ -581,7 +592,7 @@ void AddSeamRing(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline,
 }
 
 void AddDomedCap(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline, float dome_h, Part part,
-                 float z_base, float cx, float cy, float base_ao, int rings) {
+                 float z_base, float cx, float cy, float base_ao, int rings, float photo_width) {
     const std::size_t n = outline.size();
     if (n < 3 || std::fabs(dome_h) < 1e-5f) {
         return;
@@ -593,6 +604,12 @@ void AddDomedCap(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline,
     std::vector<Vec2> edge, normal;
     ComputeEdgeAndVertexNormals(outline, edge, normal);
 
+    const auto mk = [&](Vec3 p, Vec3 nrm, float ao, float def_u = 0.0f, float def_v = 0.0f) {
+        const float u = photo_width > 0.0f ? p.x / photo_width + 0.5f : def_u;
+        const float v = photo_width > 0.0f ? 0.5f - p.y : def_v;
+        return V(p, nrm, u, v, part, ao);
+    };
+
     const auto ring_pt = [&](std::size_t i, int r) -> std::pair<Vec3, Vec3> {
         const float t = static_cast<float>(r) / static_cast<float>(rings); // 0 at outer edge, 1 at center
         const float phi = t * PI * 0.5f;
@@ -601,13 +618,13 @@ void AddDomedCap(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline,
         const float px = mid.x + (outline[i].x - mid.x) * radial;
         const float py = mid.y + (outline[i].y - mid.y) * radial;
         const float pz = z_base + dir * abs_h * lift;
-        const float slope = std::cos(phi) * 0.65f;
-        const Vec3 nrm = Normalized({normal[i].x * slope, normal[i].y * slope, dir * (0.35f + 0.65f * lift)});
+        const float slope = std::cos(phi) * 0.58f;
+        const Vec3 nrm = Normalized({normal[i].x * slope, normal[i].y * slope, dir * (0.42f + 0.58f * lift)});
         return {{cx + px, cy + py, pz}, nrm};
     };
 
     for (int r = 0; r < rings - 1; ++r) {
-        const float ao0 = r == 0 ? base_ao : 0.95f;
+        const float ao0 = r == 0 ? base_ao : 0.96f;
         const float ao1 = 1.0f;
         for (std::size_t i = 0; i < n; ++i) {
             const std::size_t j = (i + 1) % n;
@@ -615,10 +632,10 @@ void AddDomedCap(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline,
             const auto [p10, n10] = ring_pt(j, r);
             const auto [p11, n11] = ring_pt(j, r + 1);
             const auto [p01, n01] = ring_pt(i, r + 1);
-            const MeshVertex a = V(p00, n00, 0, 0, part, ao0);
-            const MeshVertex b = V(p10, n10, 0, 0, part, ao0);
-            const MeshVertex c = V(p11, n11, 0, 0, part, ao1);
-            const MeshVertex d = V(p01, n01, 0, 0, part, ao1);
+            const MeshVertex a = mk(p00, n00, ao0);
+            const MeshVertex b = mk(p10, n10, ao0);
+            const MeshVertex c = mk(p11, n11, ao1);
+            const MeshVertex d = mk(p01, n01, ao1);
             if (dir > 0) {
                 out.insert(out.end(), {a, b, c, a, c, d});
             } else {
@@ -626,13 +643,13 @@ void AddDomedCap(std::vector<MeshVertex>& out, const std::vector<Vec2>& outline,
             }
         }
     }
-    const MeshVertex apex = V({cx + mid.x, cy + mid.y, z_base + dir * abs_h}, {0, 0, dir}, 0.5f, 0.5f, part, 1.0f);
+    const MeshVertex apex = mk({cx + mid.x, cy + mid.y, z_base + dir * abs_h}, {0, 0, dir}, 1.0f, 0.5f, 0.5f);
     for (std::size_t i = 0; i < n; ++i) {
         const std::size_t j = (i + 1) % n;
         const auto [p0, n0] = ring_pt(i, rings - 1);
         const auto [p1, n1] = ring_pt(j, rings - 1);
-        const MeshVertex v0 = V(p0, n0, 0, 0, part, 1.0f);
-        const MeshVertex v1 = V(p1, n1, 0, 0, part, 1.0f);
+        const MeshVertex v0 = mk(p0, n0, 1.0f);
+        const MeshVertex v1 = mk(p1, n1, 1.0f);
         if (dir > 0) {
             out.insert(out.end(), {apex, v0, v1});
         } else {

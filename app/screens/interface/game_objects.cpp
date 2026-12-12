@@ -47,7 +47,7 @@ struct StyleDefaults {
 };
 
 constexpr StyleDefaults STYLES[] = {
-    {"pocket", 0.877f, 0.115f, {0.105f, 0.28f, 0.79f, 0.57f}, 5, "foil"},
+    {"pocket", 0.877f, 0.126f, {0.125f, 0.285f, 0.750f, 0.580f}, 5, "foil"},
 };
 
 gfx::Rect ClampStickerRect(gfx::Rect r) {
@@ -63,8 +63,9 @@ gfx::Rect ClampStickerRect(gfx::Rect r) {
 }
 
 std::vector<gfx::Vec2> PocketOutline(float a) {
-    const float x = a * 0.5f, rt = 0.045f, rb = 0.02f;
-    const float notch_x = x - 0.11f * a, notch_y = 0.37f;
+    const float x = a * 0.5f, rt = 0.028f, rb = 0.018f;
+    // Real Game Boy DMG top-right power-switch notch (~9.5% wide, ~4.8% tall).
+    const float notch_x = x - 0.095f * a, notch_y = 0.452f;
     constexpr float PI = 3.14159265f;
     std::vector<gfx::Vec2> pts;
     const auto arc = [&](float cx, float cy, float r, float from, float to, int steps) {
@@ -79,6 +80,34 @@ std::vector<gfx::Vec2> PocketOutline(float a) {
     pts.push_back({notch_x, 0.5f});
     arc(-x + rt, 0.5f - rt, rt, PI * 0.5f, PI, 5);
     arc(-x + rb, -0.5f + rb, rb, PI, PI * 1.5f, 5);
+    return pts;
+}
+
+// Sticker / label-well outline: matches DS/3DS bottom-left 45-degree chamfer or rounded rect.
+std::vector<gfx::Vec2> StickerOutline(const GameObject& o, float w, float h, float r) {
+    if (o.style != "nds" && o.style != "n3ds") {
+        return RoundedOutline(w, h, r, r, 0, 5);
+    }
+    const float x = w * 0.5f, y = h * 0.5f;
+    const float rr = std::clamp(r, 0.0f, std::min(x, y) * 0.4f);
+    const float clip = std::min(w, h) * 0.115f;
+    constexpr float PI = 3.14159265f;
+    std::vector<gfx::Vec2> pts;
+    const auto arc = [&](float cx, float cy, float rad, float from, float to) {
+        if (rad <= 0.0f) {
+            pts.push_back({cx, cy});
+            return;
+        }
+        for (int i = 0; i <= 4; ++i) {
+            const float ang = from + (to - from) * static_cast<float>(i) / 4.0f;
+            pts.push_back({cx + std::cos(ang) * rad, cy + std::sin(ang) * rad});
+        }
+    };
+    pts.push_back({-x + clip, -y});
+    arc(x - rr, -y + rr, rr, -PI * 0.5f, 0.0f);
+    arc(x - rr, y - rr, rr, 0.0f, PI * 0.5f);
+    arc(-x + rr, y - rr, rr, PI * 0.5f, PI);
+    pts.push_back({-x, -y + clip});
     return pts;
 }
 
@@ -100,34 +129,36 @@ void AddLabelWell(std::vector<gfx::MeshVertex>& out, const GameObject& o, float 
     const float a = o.aspect;
     const gfx::Rect& l = o.label;
     const gfx::Vec2 lc = Centre(o, l);
-    const float well_top = std::min(0.486f, 0.5f - l.y + 0.018f);
-    const float well_bottom = std::max(-0.486f, 0.5f - (l.y + l.h) - 0.018f);
-    const float well_w = std::min(a - 0.036f, l.w * a + 0.036f);
+    const float margin = 0.015f;
+    const float well_top = std::min(0.486f, 0.5f - l.y + margin);
+    const float well_bottom = std::max(-0.486f, 0.5f - (l.y + l.h) - margin);
+    const float well_w = std::min(a - 0.030f, l.w * a + 2.0f * margin);
     const float well_h = std::max(0.06f, well_top - well_bottom);
     const float wy = (well_top + well_bottom) * 0.5f;
-    // Real 3D shallow recessed bezel frame around the sticker with baked inner crease AO.
-    const auto outer = RoundedOutline(well_w + 0.022f, well_h + 0.022f, 0.022f, 0.022f, 0, 5);
-    const auto inner = RoundedOutline(well_w, well_h, 0.014f, 0.014f, 0, 5);
-    gfx::AddWindowFrame(out, outer, inner, 0.0065f, 0.0022f, part, part, z + 0.0028f, lc.x, wy, 0.52f);
+    const float r = (o.style == "pocket_wide") ? 0.044f : 0.022f;
+    const Part relief = o.photo ? Part::Photo : part;
+    const float photo_w = o.photo ? a : 0.0f;
+    const float gw = o.photo ? 0.0080f : 0.0110f;
+    const float gz = z + (o.photo ? 0.0009f : 0.0014f);
+    gfx::AddGroove(out, StickerOutline(o, well_w, well_h, r), gw, gz, lc.x, wy, relief, false, photo_w);
 }
 
 void AddSticker(std::vector<gfx::MeshVertex>& out, const GameObject& o, float z) {
     const float a = o.aspect;
     const gfx::Rect c = ClampStickerRect(o.CoverRect());
     const gfx::Vec2 cc = Centre(o, c);
+    const float r = (o.style == "pocket_wide") ? 0.036f : 0.012f;
     if (o.label_edge.empty() || o.label_edge == "none") {
         SlabParts parts = All(Part::Paper);
         parts.front = Part::Label;
-        gfx::AddSlab(out, RoundedOutline(c.w * a, c.h, 0.010f, 0.010f, 0, 4), 0.0032f, 0.0010f, parts, z + 0.0018f,
-                     cc.x, cc.y, 2);
+        gfx::AddSlab(out, StickerOutline(o, c.w * a, c.h, r), 0.0028f, 0.0009f, parts, z + 0.0014f, cc.x, cc.y, 2);
         return;
     }
     const Part edge = o.label_edge == "foil" ? Part::Steel : Part::Paper;
     const gfx::Rect lbl = ClampStickerRect(o.label);
     const gfx::Vec2 sc = Centre(o, lbl);
-    gfx::AddSlab(out, RoundedOutline(lbl.w * a, lbl.h, 0.012f, 0.012f, 0, 4), 0.0032f, 0.0010f, All(edge), z + 0.0018f,
-                 sc.x, sc.y, 2);
-    gfx::AddSlab(out, RoundedOutline(c.w * a, c.h, 0.003f, 0.003f, 0, 2), 0.0014f, 0, All(Part::Label), z + 0.0040f,
+    gfx::AddSlab(out, StickerOutline(o, lbl.w * a, lbl.h, r), 0.0028f, 0.0009f, All(edge), z + 0.0014f, sc.x, sc.y, 2);
+    gfx::AddSlab(out, RoundedOutline(c.w * a, c.h, 0.003f, 0.003f, 0, 2), 0.0012f, 0, All(Part::Label), z + 0.0034f,
                  cc.x, cc.y, 0);
 }
 
@@ -233,8 +264,9 @@ void AddBack(std::vector<gfx::MeshVertex>& out, const GameObject& o, bool screw,
     const float back_z = -d * 0.5f;
     const Part shell_p = o.smoke ? Part::Dark : Part::Shell;
 
-    // Recessed rectangular back caution/info label mold panel.
-    if (o.shape == "cartridge" && !o.smoke && a > 0.6f) {
+    const bool is_card = o.shape == "card" || o.style == "nds" || o.style == "n3ds";
+    // Recessed rectangular back caution/info label mold panel (traditional cartridges, not flat game cards).
+    if (o.shape == "cartridge" && !is_card && !o.smoke && a > 0.6f) {
         gfx::AddRecessPocket(out, RoundedOutline(a * 0.66f, 0.44f, 0.022f, 0.022f, 0, 4), 0.0032f, 0.012f, shell_p,
                              Part::BackPanel, back_z, 0, 0.06f, 0.68f, true);
     }
@@ -261,14 +293,15 @@ void AddBack(std::vector<gfx::MeshVertex>& out, const GameObject& o, bool screw,
     }
 
     // Rear exposed gold contact pads with plastic pin-divider ribs (especially visible on DS/3DS/Switch cards).
-    const bool is_card = o.shape == "card" || o.style == "nds" || o.style == "n3ds";
     const float strip_h = is_card ? 0.145f : 0.068f;
-    const float strip_y = -0.5f + strip_h * 0.5f + 0.028f;
-    gfx::AddBox(out, a * 0.76f, strip_h, 0.005f, Part::Dark, 0, strip_y, back_z - 0.001f, 0.42f);
+    const float strip_y = -0.5f + strip_h * 0.5f + 0.032f;
+    const float strip_x = (o.style == "nds" || o.style == "n3ds") ? a * 0.022f : 0.0f;
+    const float strip_w = is_card ? a * 0.70f : a * 0.76f;
+    gfx::AddBox(out, strip_w, strip_h, 0.005f, Part::Dark, strip_x, strip_y, back_z - 0.001f, 0.42f);
     const int contacts = is_card ? 10 : 14;
-    const float pitch = a * 0.70f / contacts;
+    const float pitch = (strip_w - 0.04f) / contacts;
     for (int i = 0; i < contacts; ++i) {
-        const float px = -a * 0.35f + pitch * (i + 0.5f);
+        const float px = strip_x - (strip_w - 0.04f) * 0.5f + pitch * (i + 0.5f);
         gfx::AddBox(out, pitch * 0.58f, strip_h * 0.82f, 0.0025f, Part::Metal, px, strip_y, back_z - 0.0035f);
         if (is_card && i + 1 < contacts) {
             // Iconic vertical plastic guide fins separating contacts on DS/3DS/Switch cards.
@@ -284,89 +317,122 @@ void BuildCartridge(Built& b, const GameObject& o) {
     const float a = o.aspect, d = o.depth, front = d * 0.5f;
     auto& shell = b.Shell(o);
     const Part part = ShellPart(o);
+    const Part relief = o.photo ? Part::Photo : part;
+    const float photo_w = o.photo ? a : 0.0f;
     const auto outline = RoundedOutline(a, 1, o.radius, 0.03f, o.notch);
-    gfx::AddSlab(shell, outline, d, std::min(0.022f, d * 0.3f), All(part));
+    SlabParts slab = All(part);
+    if (o.photo) {
+        slab.front = Part::Photo;
+        slab.bevel = Part::Photo;
+        slab.back = Part::Back;
+    }
+    gfx::AddSlab(shell, outline, d, std::min(0.016f, d * 0.25f), slab);
     if (!o.smoke) {
         gfx::AddSeamRing(b.solid, outline, 0.0038f, 0.0008f, 0.0f, Part::Dark, 0, 0, 0.36f);
     }
     AddLabelWell(shell, o, front, part);
-    AddSticker(b.solid, o, front);
+    if (!o.photo) {
+        AddSticker(b.solid, o, front);
+    }
 
     const float top = 0.5f - (o.label.y + o.label.h) - 0.05f, bottom = -0.5f + 0.05f;
     const int ridges = std::clamp(o.grip, 0, 8);
     if (ridges > 0 && top - bottom > 0.05f) {
         const float gap = (top - bottom) / ridges;
         for (int i = 0; i < ridges; ++i) {
-            const float h = std::min(0.019f, gap * 0.45f);
-            gfx::AddExtrudedRib(shell, RoundedOutline(a * 0.56f, h, h * 0.42f, h * 0.42f, 0, 2), 0.007f, 0.0025f, part,
-                                front, 0, top - gap * (i + 0.5f), 0.60f);
+            const float h = std::min(0.018f, gap * 0.45f);
+            gfx::AddGroove(shell, RoundedOutline(a * 0.56f, h, h * 0.42f, h * 0.42f, 0, 2), h * 0.48f,
+                           front + (o.photo ? 0.0009f : 0.0014f), 0, top - gap * (i + 0.5f), relief, false, photo_w);
         }
     }
     if (o.smoke) {
         AddBoard(b.solid, o, false);
     }
     AddBottomConnector(b.solid, o);
-    AddBack(b.solid, o, true);
+    if (!o.has_back_photo) {
+        AddBack(b.solid, o, true);
+    }
 }
 
-// Game Boy DMG cartridge: asymmetric top-right power notch, extruded upper grip ridges,
-// recessed pill panel, recessed label well, sculpted insertion arrow, parting seam and PCB slot.
+// Game Boy DMG cartridge after the real mould: crisp top-right power-switch notch (~4.8% tall),
+// 5 upper side grip grooves, sunken Nintendo GAME BOY oval pill, flush recessed label well,
+// downward insertion arrow, parting seam, bottom PCB connector slot and sculpted back.
 void BuildPocket(Built& b, const GameObject& o) {
     const float a = o.aspect, d = o.depth, face = d * 0.5f;
     auto& shell = b.Shell(o);
     const Part part = ShellPart(o);
+    const Part relief = o.photo ? Part::Photo : part;
+    const float photo_w = o.photo ? a : 0.0f;
+    const float gz = face + (o.photo ? 0.0009f : 0.0014f);
     const auto outline = PocketOutline(a);
-    gfx::AddSlab(shell, outline, d, std::min(0.013f, d * 0.22f), All(part));
+    SlabParts slab = All(part);
+    if (o.photo) {
+        slab.front = Part::Photo;
+        slab.bevel = Part::Photo;
+        slab.back = Part::Back;
+    }
+    gfx::AddSlab(shell, outline, d, std::min(0.012f, d * 0.20f), slab);
     if (!o.smoke) {
         gfx::AddSeamRing(b.solid, outline, 0.0036f, 0.0007f, 0.0f, Part::Dark, 0, 0, 0.36f);
     }
 
     const gfx::Rect& l = o.label;
     const gfx::Vec2 lc = Centre(o, l);
-    const float margin = 0.020f, label_top = 0.5f - l.y, label_bottom = 0.5f - (l.y + l.h);
-    const float well_top = label_top + margin, well_bottom = -0.5f + 0.036f;
-    // Recessed lower label + arrow well.
-    const auto w_out = RoundedOutline(l.w * a + 2 * margin + 0.024f, well_top - well_bottom + 0.024f, 0.026f, 0.026f,
-                                      0, 5);
-    const auto w_in = RoundedOutline(l.w * a + 2 * margin, well_top - well_bottom, 0.018f, 0.018f, 0, 5);
-    gfx::AddWindowFrame(shell, w_out, w_in, 0.007f, 0.0024f, part, part, face + 0.003f, lc.x,
-                        (well_top + well_bottom) * 0.5f, 0.52f);
-    // Recessed insertion triangle below the label.
-    const float ay = (label_bottom + well_bottom) * 0.5f;
-    gfx::AddRecessPocket(shell, {{0, ay - 0.022f}, {0.048f, ay + 0.020f}, {-0.048f, ay + 0.020f}}, 0.0032f, 0.010f,
-                         part, part, face, 0, 0, 0.60f);
-    // Sunken Game Boy pill header along the top.
-    const float top = 0.5f - 0.044f, bottom = well_top + 0.038f, px = a * 0.5f - a * 0.135f - 0.018f;
-    const float r = (top - bottom) * 0.5f;
-    gfx::AddRecessPocket(shell, RoundedOutline(2 * px, top - bottom, r, r, 0, 10), 0.0045f, 0.015f, part, part, face,
-                         -a * 0.03f, (top + bottom) * 0.5f, 0.56f);
-    // Extruded tactile grip ridges along upper left and right edges below the power notch.
+    const float margin = 0.016f, label_top = 0.5f - l.y, label_bottom = 0.5f - (l.y + l.h);
+    const float well_top = label_top + margin, well_bottom = label_bottom - margin;
+    // Recessed label well matching the real DMG sticker surround.
+    gfx::AddGroove(shell, RoundedOutline(l.w * a + 2 * margin, well_top - well_bottom, 0.022f, 0.022f, 0, 5),
+                   o.photo ? 0.008f : 0.011f, gz, lc.x, (well_top + well_bottom) * 0.5f, relief, false, photo_w);
+    // Recessed downward insertion triangle centered below the label well.
+    const float ay = (well_bottom + (-0.5f)) * 0.5f;
+    gfx::AddGroove(shell, {{0, ay - 0.028f}, {0.054f, ay + 0.022f}, {-0.054f, ay + 0.022f}},
+                   o.photo ? 0.008f : 0.012f, gz, 0, 0, relief, false, photo_w);
+    // Sunken oval Nintendo GAME BOY pill along the top.
+    const float pill_top = 0.448f, pill_bot = 0.264f;
+    const float pill_h = pill_top - pill_bot, pill_r = pill_h * 0.5f;
+    gfx::AddGroove(shell, RoundedOutline(a * 0.78f, pill_h, pill_r, pill_r, 0, 10), o.photo ? 0.010f : 0.014f, gz,
+                   -a * 0.015f, (pill_top + pill_bot) * 0.5f, relief, false, photo_w);
+    // 5 crisp horizontal grip grooves flanking the pill on upper left & right edges.
     const int ridges = std::clamp(o.grip, 0, 8);
     const float rw = a * 0.105f;
     for (int i = 0; i < ridges; ++i) {
-        const float y = 0.345f - static_cast<float>(i) * 0.024f;
+        const float y = 0.420f - static_cast<float>(i) * 0.029f;
         for (const float side : {-1.0f, 1.0f}) {
-            gfx::AddExtrudedRib(shell, RoundedOutline(rw, 0.011f, 0.003f, 0.003f, 0, 2), 0.0065f, 0.0025f, part, face,
-                                side * (a * 0.5f - rw * 0.5f - 0.012f), y, 0.58f);
+            gfx::AddGroove(shell, RoundedOutline(rw, 0.010f, 0.003f, 0.003f, 0, 2), 0.0045f, gz,
+                           side * (a * 0.5f - rw * 0.5f - 0.006f), y, relief, false, photo_w);
         }
     }
-    AddSticker(b.solid, o, face);
+    if (!o.photo) {
+        AddSticker(b.solid, o, face);
+    }
     if (o.smoke) {
         AddBoard(b.solid, o, false);
     }
     AddBottomConnector(b.solid, o);
-    AddBack(b.solid, o, true);
+    if (!o.has_back_photo) {
+        AddBack(b.solid, o, true);
+    }
 }
 
 void BuildCard(std::vector<gfx::MeshVertex>& out, const GameObject& o) {
     const float a = o.aspect, d = o.depth;
-    gfx::AddSlab(out, RoundedOutline(a, 1, o.radius, o.radius, o.notch), d, std::min(0.014f, d * 0.35f),
-                 All(Part::Shell));
+    SlabParts slab = All(Part::Shell);
+    if (o.photo) {
+        slab.front = Part::Photo;
+        slab.bevel = Part::Photo;
+        slab.back = Part::Back;
+    }
+    gfx::AddSlab(out, RoundedOutline(a, 1, o.radius, o.radius, o.notch), d, std::min(0.012f, d * 0.30f), slab);
     AddLabelWell(out, o, d * 0.5f, Part::Shell);
-    AddSticker(out, o, d * 0.5f);
-    gfx::AddExtrudedRib(out, RoundedOutline(a * 0.52f, 0.024f, 0.010f, 0.010f, 0, 3), 0.008f, 0.003f, Part::Shell,
-                        d * 0.5f, 0, 0.5f - o.label.y * 0.5f, 0.65f);
-    AddBack(out, o, false);
+    if (!o.photo) {
+        AddSticker(out, o, d * 0.5f);
+    }
+    gfx::AddGroove(out, RoundedOutline(a * 0.52f, 0.020f, 0.009f, 0.009f, 0, 3), 0.007f,
+                   d * 0.5f + (o.photo ? 0.0009f : 0.0014f), 0, 0.5f - o.label.y * 0.5f,
+                   o.photo ? Part::Photo : Part::Shell, true, o.photo ? a : 0.0f);
+    if (!o.has_back_photo) {
+        AddBack(out, o, false);
+    }
 }
 
 void BuildPhoto(Built& b, const GameObject& o) {
@@ -453,10 +519,10 @@ DEN_REGISTER_SHUTDOWN([] {
 
 const Meshes& MeshesFor(const GameObject& o) {
     const std::string key = std::format(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {} {}",
-        o.shape, o.style, o.label_edge, o.smoke, o.photo, o.case_box, o.full_inlay, o.pal_jewel, o.interior_tray,
-        o.clear_case, o.mini_disc, o.dark_disc, o.blue_disc, o.dvd_disc, o.aspect, o.depth, o.label.x, o.label.y,
-        o.label.w, o.label.h, o.radius, o.notch, o.grip, o.hack);
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {} {}",
+        o.shape, o.style, o.label_edge, o.smoke, o.photo, o.has_back_photo, o.case_box, o.full_inlay, o.pal_jewel,
+        o.interior_tray, o.clear_case, o.mini_disc, o.dark_disc, o.blue_disc, o.dvd_disc, o.aspect, o.depth, o.label.x,
+        o.label.y, o.label.w, o.label.h, o.radius, o.notch, o.grip, o.hack);
     Meshes& meshes = g_meshes[key];
     meshes.used = g_frame;
     if (!meshes.solid) {
@@ -465,11 +531,11 @@ const Meshes& MeshesFor(const GameObject& o) {
             BuildCarton(b.solid, o);
         } else if (o.shape == "disc") {
             BuildDisc(b, o.depth, o.hack, o.mini_disc, o.dark_disc, o.blue_disc, o.dvd_disc);
-        } else if (o.photo) {
-            BuildPhoto(b, o);
         } else if (BuildMould(b, o)) {
         } else if (o.shape == "cartridge" && o.style != "plain") {
             BuildPocket(b, o);
+        } else if (o.photo) {
+            BuildPhoto(b, o);
         } else if (o.shape == "cartridge") {
             BuildCartridge(b, o);
         } else if (o.shape == "card") {

@@ -27,9 +27,10 @@ enum class Outline {
     StepBottom,   // the sides step in near the bottom (the end that goes in)
     ArchTop,      // smooth curved arch across the top (Nintendo 64, Mega Drive, PAL/SFC SNES)
     Chamfer,      // both top corners cut off at 45 degrees
-    Advance,      // GBA: narrower bottom strip and outward-flared top grip lip
-    Card,         // Nintendo DS card: bottom narrower, top right corner notched
-    Card3ds,      // the same with the 3DS's tab standing out at the top right
+    Advance,      // GBA: straight lower sides, flared top ears, smooth curved arch crown
+    Gbc,          // Game Boy Color: symmetric rounded top with subtle arched crown (no notch)
+    Card,         // Nintendo DS card: flat top, bottom-left 45-degree chamfer
+    Card3ds,      // Nintendo 3DS card: bottom-left chamfer + top-right lock tab
     SwitchCard,   // Nintendo Switch / Switch 2 game card: rounded top, stepped bottom
     MasterSystem, // slight upward taper
 };
@@ -65,23 +66,23 @@ struct Mould {
 
 // Proportions are the front's width over its height; depth and label in heights.
 constexpr Mould MOULDS[] = {
-    // 60 x 34.5 x 7.5 mm Game Boy Advance cartridge.
-    {"pocket_wide", "cartridge", 1.73f, 0.217f, {52, 54, 60, 255}, {0.11f, 0.24f, 0.78f, 0.61f}, "none",
-     Outline::Advance, 0.03f, 0.02f, 0.026f, 0.16f, 0, 0, 0, false, false, false, true, 0, 0, false, false, 0.13f,
-     false, false, false, false, false, true},
-    // 57 x 65 x 8.2 mm translucent Game Boy Color cartridge.
-    {"gbc", "cartridge", 0.877f, 0.126f, {58, 61, 68, 168}, {0.105f, 0.28f, 0.79f, 0.57f}, "paper",
-     Outline::Rect, 0.045f, 0.02f, 0, 0, 0, 0, 0, false, false, false, true, 0, 0, false, false, 0, true, false,
+    // 60 x 34.5 x 7.5 mm Game Boy Advance cartridge: curved arch crown + flared ears + straight sides.
+    {"pocket_wide", "cartridge", 1.742f, 0.217f, {52, 54, 60, 255}, {0.130f, 0.225f, 0.740f, 0.650f}, "none",
+     Outline::Advance, 0.028f, 0.022f, 0.032f, 0.195f, 0, 0, 0, false, false, false, true, 0, 0, false, false, 0.115f,
+     false, false, false, false, false, false},
+    // 57 x 65 x 8.2 mm translucent Game Boy Color cartridge: smooth arched top + convex brow.
+    {"gbc", "cartridge", 0.877f, 0.126f, {58, 61, 68, 168}, {0.125f, 0.320f, 0.750f, 0.575f}, "paper",
+     Outline::Gbc, 0.058f, 0.022f, 0, 0.016f, 0, 0, 0, false, false, false, false, 0, 0, false, false, 0, true, false,
      false, true},
-    // 33 x 35 x 3.8 mm Nintendo DS game card.
-    {"nds", "cartridge", 0.943f, 0.109f, {48, 50, 56, 255}, {0.09f, 0.08f, 0.82f, 0.68f}, "none", Outline::Card,
-     0.035f, 0.03f, 0.03f, 0.2f, 0, 0, 0, false, false, false, true},
-    // Nintendo 3DS game card with top-right lock tab.
-    {"n3ds", "cartridge", 0.943f, 0.109f, {222, 224, 228, 255}, {0.09f, 0.08f, 0.82f, 0.68f}, "none",
-     Outline::Card3ds, 0.035f, 0.03f, 0.03f, 0.2f, 0, 0, 0, false, false, false, true},
+    // 33 x 35 x 3.8 mm Nintendo DS game card: flat top, bottom-left 45-degree chamfer.
+    {"nds", "cartridge", 0.935f, 0.109f, {48, 50, 56, 255}, {0.088f, 0.045f, 0.824f, 0.835f}, "none", Outline::Card,
+     0.028f, 0.024f, 0.012f, 0.14f, 0, 0, 0, false, false, false, true},
+    // Nintendo 3DS game card: bottom-left chamfer + top-right lock tab.
+    {"n3ds", "cartridge", 0.960f, 0.109f, {222, 224, 228, 255}, {0.080f, 0.045f, 0.785f, 0.835f}, "none",
+     Outline::Card3ds, 0.028f, 0.024f, 0.012f, 0.14f, 0, 0, 0, false, false, false, true},
     // 21 x 31 x 3.8 mm Switch / Switch 2 game card.
-    {"switch", "card", 0.677f, 0.123f, {46, 48, 54, 255}, {0.09f, 0.07f, 0.82f, 0.75f}, "none", Outline::SwitchCard,
-     0.065f, 0.035f, 0.018f, 0.14f, 0, 0, 0, false, false, false, true},
+    {"switch", "card", 0.677f, 0.123f, {46, 48, 54, 255}, {0.085f, 0.105f, 0.830f, 0.770f}, "none", Outline::SwitchCard,
+     0.068f, 0.025f, 0.016f, 0.11f, 0, 0, 0, false, false, false, true},
     // 120 x 133 x 20 mm 72-pin NA/PAL NES cartridge.
     {"nes", "cartridge", 0.902f, 0.150f, {134, 136, 140, 255}, {0.29f, 0.0f, 0.59f, 0.65f}, "none",
      Outline::StepBottom, 0.015f, 0.018f, 0.032f, 0.095f, 0, 0, 0, false, false, false, true, 0, 0, false, false, 0,
@@ -211,36 +212,57 @@ std::vector<Vec2> OutlineOf(const Mould& m, float a) {
                         {-x + m.cut_w, 0.5f, 0.018f},
                         {-x, 0.5f - m.cut_h, 0.018f}});
     case Outline::Advance: {
-        const float sx = 0.018f, sy = -0.5f + 0.11f, gy = 0.5f - m.cut_h, flare = m.cut_w;
-        return Rounded({{-x + sx, -0.5f, rb},
-                        {x - sx, -0.5f, rb},
-                        {x - sx, sy, 0},
-                        {x, sy + sx, 0},
-                        {x, gy, 0},
-                        {x + flare, gy + flare, 0},
-                        {x + flare, 0.5f, rt},
-                        {-x - flare, 0.5f, rt},
-                        {-x - flare, gy + flare, 0},
-                        {-x, gy, 0},
-                        {-x, sy + sx, 0},
-                        {-x + sx, sy, 0}});
+        // Real GBA cart: straight lower walls at +/-(x - flare), flared top ears reaching +/-x,
+        // and a graceful arched crown across the top reaching y = +0.500 at the center.
+        const float flare = m.cut_w * a;
+        const float bx = x - flare;
+        const float gy = 0.5f - m.cut_h;
+        const float shoulder_y = gy + 0.032f;
+        const float crown_base = 0.456f;
+        const float crown_h = 0.5f - crown_base;
+        std::vector<Corner> c{{-bx, -0.5f, rb}, {bx, -0.5f, rb}, {bx, gy, 0.006f}, {x, shoulder_y, 0.008f},
+                              {x, crown_base, rt}};
+        constexpr int ARCH_STEPS = 12;
+        for (int k = 1; k < ARCH_STEPS; ++k) {
+            const float t = PI * static_cast<float>(k) / ARCH_STEPS;
+            c.push_back({(x - rt) * std::cos(t), crown_base + crown_h * std::sin(t), 0});
+        }
+        c.push_back({-x, crown_base, rt});
+        c.push_back({-x, shoulder_y, 0.008f});
+        c.push_back({-bx, gy, 0.006f});
+        return Rounded(c);
+    }
+    case Outline::Gbc: {
+        // Real GBC cart: symmetric straight sides, rounded corners, subtle smooth arched top crown.
+        const float arch_h = std::max(0.010f, m.cut_h);
+        const float shoulder = 0.5f - arch_h;
+        std::vector<Corner> c{{-x, -0.5f, rb}, {x, -0.5f, rb}, {x, shoulder, rt}};
+        constexpr int ARCH_STEPS = 10;
+        for (int k = 1; k < ARCH_STEPS; ++k) {
+            const float t = PI * static_cast<float>(k) / ARCH_STEPS;
+            c.push_back({(x - rt) * std::cos(t), shoulder + arch_h * std::sin(t), 0});
+        }
+        c.push_back({-x, shoulder, rt});
+        return Rounded(c);
     }
     case Outline::Card:
     case Outline::Card3ds: {
-        const float sx = m.cut_w, sy = -0.5f + m.cut_h, notch = 0.1f;
-        std::vector<Corner> c{{-x + sx, -0.5f, rb}, {x - sx, -0.5f, rb}, {x - sx, sy, 0}, {x, sy + sx, 0}};
+        // Real DS/3DS cart: flat top, 45-degree diagonal chamfer at BOTTOM-LEFT, subtle bottom rail step.
+        const float sx = m.cut_w, sy = -0.5f + m.cut_h, notch = 0.115f;
+        const float tab = m.outline == Outline::Card3ds ? 0.055f * a : 0.0f;
+        const float rx = x - tab;
+        std::vector<Corner> c{{-x + notch, -0.5f, 0.012f}, {rx - sx, -0.5f, rb}, {rx - sx, sy, 0},
+                              {rx, sy + 0.016f, 0}};
         if (m.outline == Outline::Card3ds) {
-            const float tab = 0.035f;
-            c.push_back({x, 0.30f, 0});
-            c.push_back({x + tab, 0.34f, 0});
-            c.push_back({x + tab, 0.5f, rt});
+            // Top-right locking tab that distinguishes a 3DS cartridge from a DS cartridge.
+            c.push_back({rx, 0.32f, 0});
+            c.push_back({x, 0.36f, 0});
+            c.push_back({x, 0.5f, rt});
         } else {
-            c.push_back({x, 0.5f - notch, 0});
-            c.push_back({x - notch, 0.5f, 0});
+            c.push_back({rx, 0.5f, rt});
         }
         c.push_back({-x, 0.5f, rt});
-        c.push_back({-x, sy + sx, 0});
-        c.push_back({-x + sx, sy, 0});
+        c.push_back({-x, -0.5f + notch, 0.012f});
         return Rounded(c);
     }
     case Outline::SwitchCard: {
@@ -310,109 +332,121 @@ bool BuildMould(Built& b, const GameObject& o) {
         return false;
     }
     const float a = o.aspect, d = o.depth, face = d * 0.5f;
+    const float gz = face + (o.photo ? 0.0009f : 0.0014f);
     auto& shell = b.Shell(o);
     const Part part = ShellPart(o);
+    const Part relief = o.photo ? Part::Photo : part;
+    const float photo_w = o.photo ? a : 0.0f;
     const std::vector<Vec2> outline = OutlineOf(*m, a);
 
-    // 1. Primary moulded body slab.
+    // 1. Primary moulded body slab (photo-textured across front & front bevel when o.photo).
     gfx::SlabParts slab = All(part);
-    gfx::AddSlab(shell, outline, d, std::min(0.013f, d * 0.22f), slab);
+    if (o.photo) {
+        slab.front = Part::Photo;
+        slab.bevel = Part::Photo;
+        slab.back = Part::Back;
+    }
+    gfx::AddSlab(shell, outline, d, std::min(0.012f, d * 0.20f), slab);
 
     // Parting seam dividing front and back injection-molded halves on solid cartridges.
     if (o.shape == "cartridge" && d >= 0.09f && !o.smoke) {
         gfx::AddSeamRing(b.solid, outline, 0.0038f, 0.0008f, 0.0f, Part::Dark, 0, 0, 0.36f);
     }
 
-    // 2. Macro sculpted 3D contours (GBA flared lip, Jaguar top handle, GBC dome, SFC pillow).
-    if (m->gba_lip) {
-        // GBA's thicker ergonomic top grip lip protruding slightly on front & back.
-        gfx::AddExtrudedRib(shell, RoundedOutline(a * 0.96f, 0.145f, 0.025f, 0.018f, 0, 4), 0.014f, 0.006f, part,
-                            face - 0.001f, 0, 0.5f - 0.076f, 0.72f);
-        gfx::AddExtrudedRib(shell, RoundedOutline(a * 0.96f, 0.145f, 0.025f, 0.018f, 0, 4), -0.010f, 0.005f, part,
-                            -face + 0.001f, 0, 0.5f - 0.076f, 0.72f);
-    }
-    if (m->handle) {
+    // 2. Macro sculpted 3D contours (Jaguar handle, GBA crescent brow, GBC convex dome, SFC pillow).
+    if (m->handle && !o.photo) {
         gfx::AddSlab(shell, RoundedOutline(a * 0.94f, 0.17f, 0.08f, 0.02f), d * 1.32f, 0.022f, All(part), d * 0.10f, 0,
                      0.5f - 0.085f, 3);
     }
-    if (m->top_band > 0) {
-        const float z_top = m->gba_lip ? face + 0.013f : face;
-        gfx::AddRecessPocket(shell, RoundedOutline(a * 0.68f, m->top_band * 0.88f, 0.022f, 0.022f, 0, 5), 0.0045f,
-                             0.015f, part, part, z_top, 0, 0.5f - 0.028f - m->top_band * 0.5f, 0.58f);
+    if (m->top_band > 0 && !o.photo) {
+        // Sleek recessed GAME BOY ADVANCE crescent brow under the curved top arch (untextured fallback).
+        gfx::AddGroove(shell, RoundedOutline(a * 0.66f, m->top_band * 0.92f, 0.052f, 0.022f, 0, 6), 0.013f, gz, 0,
+                       0.5f - 0.052f - m->top_band * 0.5f, part, false, 0.0f);
     }
     if (m->top_bulge) {
-        // GBC iconic raised convex domed oval along the top.
-        gfx::AddDomedCap(shell, RoundedOutline(a * 0.66f, 0.135f, 0.062f, 0.062f, 0, 8), 0.022f, part, face - 0.001f, 0,
-                         0.5f - 0.102f, 0.74f, 5);
+        // GBC iconic raised convex upper brow pillow — photo-UV-mapped so the GAME BOY COLOR
+        // logo curves smoothly in 3D and catches an arched highlight across the photograph.
+        gfx::AddDomedCap(shell, RoundedOutline(a * 0.72f, 0.185f, 0.048f, 0.042f, 0, 8), o.photo ? 0.011f : 0.016f,
+                         relief, face - 0.0008f, 0, 0.318f, o.photo ? 0.88f : 0.76f, 5, photo_w);
     }
     if (m->sfc_dome) {
-        // PAL SNES / Super Famicom smooth subtle pillow dome on upper shell + side finger pads.
-        gfx::AddDomedCap(shell, RoundedOutline(a * 0.86f, 0.24f, 0.08f, 0.05f, 0, 8), 0.018f, part, face - 0.002f, 0,
-                         0.33f, 0.82f, 4);
-        for (const float side : {-1.0f, 1.0f}) {
-            gfx::AddRecessPocket(shell, RoundedOutline(0.10f, 0.28f, 0.03f, 0.03f, 0, 4), 0.003f, 0.012f, part, part,
-                                 face, side * (a * 0.5f - 0.095f), -0.22f, 0.68f);
+        // PAL SNES / Super Famicom smooth subtle pillow dome on upper shell.
+        gfx::AddDomedCap(shell, RoundedOutline(a * 0.86f, 0.24f, 0.08f, 0.05f, 0, 8), o.photo ? 0.012f : 0.018f,
+                         relief, face - 0.0015f, 0, 0.33f, 0.86f, 4, photo_w);
+        if (!o.photo) {
+            for (const float side : {-1.0f, 1.0f}) {
+                gfx::AddGroove(shell, RoundedOutline(0.10f, 0.28f, 0.03f, 0.03f, 0, 4), 0.011f, gz,
+                               side * (a * 0.5f - 0.095f), -0.22f, part, false, 0.0f);
+            }
         }
     }
     if (m->ridge) {
-        gfx::AddExtrudedRib(shell, RoundedOutline(a * 0.86f, 0.048f, 0.018f, 0.018f, 0, 4), 0.011f, 0.0045f, part,
-                            face - 0.001f, 0, 0.5f - 0.055f, 0.65f);
+        gfx::AddGroove(shell, RoundedOutline(a * 0.86f, 0.048f, 0.018f, 0.018f, 0, 4), o.photo ? 0.009f : 0.012f, gz,
+                       0, 0.5f - 0.055f, relief, true, photo_w);
     }
 
-    // 3. True 3D recessed label well + laminated vinyl sticker.
+    // 3. Flush recessed label well groove + laminated vinyl sticker (when no full cart photo).
     AddLabelWell(shell, o, face, part);
-    AddSticker(b.solid, o, face);
+    if (!o.photo) {
+        AddSticker(b.solid, o, face);
+    }
 
-    // 4. Console-specific sculpted front details (NES fluted channel, SNES lock pockets, N64 indents, ribs).
+    // 4. Console-specific sculpted front details (photo-UV-mapped when o.photo).
     const gfx::Rect& l = o.label;
     const Vec2 lc = Centre(o, l);
     const float label_top = 0.5f - l.y, label_bottom = 0.5f - (l.y + l.h);
-    const float low = m->band > 0 ? -0.5f + m->band + 0.02f : -0.5f + 0.04f + std::max(0.0f, m->contacts);
+    const float low = m->band > 0 ? -0.5f + m->band + 0.02f : -0.5f + 0.025f + std::max(0.0f, m->contacts);
     const float high = 0.5f - 0.04f - std::max(0.0f, -m->contacts) - (m->ridge || m->handle ? 0.12f : 0) -
-                       (m->top_band > 0 ? m->top_band + 0.03f : 0) - (m->top_bulge ? 0.14f : 0);
+                       (m->top_band > 0 ? m->top_band + 0.03f : 0) - (m->top_bulge ? 0.18f : 0);
     const bool below = label_bottom - low >= high - label_top;
-    const float free_top = below ? label_bottom - 0.04f : high;
+    const float free_top = below ? label_bottom - 0.02f : high;
     float free_bottom = below ? low : label_top + 0.04f;
     const float side_left = -a * 0.5f + 0.05f, side_right = lc.x - l.w * a * 0.5f - 0.035f;
 
     if (m->nes_front) {
-        // NES asymmetric left stepped fluted channel + upper thumb pocket + 9 real extruded louvers.
+        // NES asymmetric left stepped fluted channel + upper thumb pocket + 9 horizontal louvers.
         const float ch_x = -a * 0.5f + 0.145f;
-        gfx::AddRecessPocket(shell, RoundedOutline(0.175f, 0.84f, 0.016f, 0.016f, 0, 4), 0.006f, 0.012f, part, part,
-                             face, ch_x, 0.02f, 0.54f);
-        gfx::AddRecessPocket(shell, RoundedOutline(0.14f, 0.19f, 0.014f, 0.014f, 0, 4), 0.005f, 0.011f, part,
-                             Part::Dark, face + 0.001f, ch_x, 0.325f, 0.48f);
+        gfx::AddGroove(shell, RoundedOutline(0.155f, 0.20f, 0.014f, 0.014f, 0, 4), 0.011f, gz, ch_x, 0.335f, relief,
+                       false, photo_w);
         for (int i = 0; i < 9; ++i) {
-            gfx::AddExtrudedRib(shell, RoundedOutline(0.132f, 0.020f, 0.004f, 0.004f, 0, 2), 0.0085f, 0.003f, part,
-                                face + 0.001f, ch_x, 0.16f - static_cast<float>(i) * 0.056f, 0.56f);
+            if (o.photo) {
+                gfx::AddGroove(shell, RoundedOutline(0.135f, 0.020f, 0.004f, 0.004f, 0, 2), 0.007f, gz, ch_x,
+                               0.16f - static_cast<float>(i) * 0.056f, relief, false, photo_w);
+            } else {
+                gfx::AddExtrudedRib(shell, RoundedOutline(0.132f, 0.020f, 0.004f, 0.004f, 0, 2), 0.008f, 0.003f, part,
+                                    face, ch_x, 0.16f - static_cast<float>(i) * 0.056f, 0.58f);
+            }
         }
     }
     if (m->lock_pockets) {
-        // NA SNES protruding twin side pillars + deep twin bottom-front lock pockets.
+        // NA SNES twin raised side pillars + twin bottom-front lock pockets.
         for (const float side : {-1.0f, 1.0f}) {
-            gfx::AddExtrudedRib(shell, RoundedOutline(0.135f, 0.82f, 0.024f, 0.024f, 0, 4), 0.018f, 0.008f, part,
-                                face - 0.001f, side * (a * 0.5f - 0.095f), 0.06f, 0.68f);
-            gfx::AddRecessPocket(shell, RoundedOutline(0.135f, 0.095f, 0.014f, 0.014f, 0, 4), 0.0055f, 0.014f, part,
-                                 Part::Dark, face, side * a * 0.27f, -0.355f, 0.44f);
+            gfx::AddExtrudedRib(shell, RoundedOutline(0.130f, 0.80f, 0.024f, 0.024f, 0, 4), o.photo ? 0.009f : 0.016f,
+                                o.photo ? 0.005f : 0.007f, relief, face - 0.0005f, side * (a * 0.5f - 0.095f), 0.06f,
+                                o.photo ? 0.84f : 0.70f, photo_w);
+            gfx::AddGroove(shell, RoundedOutline(0.130f, 0.090f, 0.012f, 0.012f, 0, 4), 0.010f, gz, side * a * 0.27f,
+                           -0.355f, relief, false, photo_w);
         }
     }
     if (m->side_grips) {
         if (m->outline == Outline::ArchTop) {
             // N64 deep curved side finger wells + lower edge micro-grip ridges.
             for (const float side : {-1.0f, 1.0f}) {
-                gfx::AddRecessPocket(shell, RoundedOutline(a * 0.17f, 0.66f, 0.068f, 0.028f, 0, 6), 0.005f, 0.016f,
-                                     part, part, face, side * a * 0.355f, -0.02f, 0.60f);
+                gfx::AddGroove(shell, RoundedOutline(a * 0.17f, 0.66f, 0.068f, 0.028f, 0, 6), 0.012f, gz,
+                               side * a * 0.355f, -0.02f, relief, false, photo_w);
                 for (int i = 0; i < 5; ++i) {
-                    gfx::AddExtrudedRib(shell, RoundedOutline(0.088f, 0.011f, 0.003f, 0.003f, 0, 2), 0.0065f, 0.0025f,
-                                        part, face, side * a * 0.425f, -0.40f + static_cast<float>(i) * 0.032f, 0.58f);
+                    gfx::AddGroove(shell, RoundedOutline(0.088f, 0.011f, 0.003f, 0.003f, 0, 2), 0.0045f, gz,
+                                   side * a * 0.425f, -0.40f + static_cast<float>(i) * 0.032f, relief, false, photo_w);
                 }
             }
         } else {
-            // GBC upper left/right extruded tactile grip ribs.
+            // GBC 5 short crisp horizontal grip ticks along upper outer rails.
+            const float rw = a * 0.055f;
             for (const float side : {-1.0f, 1.0f}) {
                 for (int i = 0; i < 5; ++i) {
-                    gfx::AddExtrudedRib(shell, RoundedOutline(0.105f, 0.011f, 0.003f, 0.003f, 0, 2), 0.0065f, 0.0025f,
-                                        part, face, side * a * 0.415f, 0.27f + static_cast<float>(i) * 0.032f, 0.58f);
+                    gfx::AddGroove(shell, RoundedOutline(rw, 0.010f, 0.003f, 0.003f, 0, 2), 0.0042f, gz,
+                                   side * (a * 0.5f - rw * 0.5f - 0.005f), 0.370f - static_cast<float>(i) * 0.028f,
+                                   relief, false, photo_w);
                 }
             }
         }
@@ -422,8 +456,8 @@ bool BuildMould(Built& b, const GameObject& o) {
         for (int i = 0; i < m->flutes; ++i) {
             for (const float side : {-1.0f, 1.0f}) {
                 const float x = side * (side_left + pitch * (i + 0.5f));
-                gfx::AddExtrudedRib(shell, RoundedOutline(pitch * 0.42f, l.h, 0.005f, 0.005f, 0, 2), 0.006f, 0.0022f,
-                                    part, face, x, lc.y, 0.62f);
+                gfx::AddGroove(shell, RoundedOutline(pitch * 0.42f, l.h, 0.005f, 0.005f, 0, 2), pitch * 0.16f, gz, x,
+                               lc.y, relief, false, photo_w);
             }
         }
     }
@@ -432,29 +466,32 @@ bool BuildMould(Built& b, const GameObject& o) {
         for (int i = 0; i < m->ribs; ++i) {
             const float y = label_top - pitch * (i + 0.5f);
             for (const float side : {-1.0f, 1.0f}) {
-                gfx::AddExtrudedRib(shell, RoundedOutline(w, pitch * 0.38f, 0.005f, 0.005f, 0, 2), 0.007f, 0.0025f,
-                                    part, face, side * (side_left + w * 0.5f), y, 0.60f);
+                gfx::AddGroove(shell, RoundedOutline(w, pitch * 0.38f, 0.005f, 0.005f, 0, 2), pitch * 0.15f, gz,
+                               side * (side_left + w * 0.5f), y, relief, false, photo_w);
             }
         }
     }
 
     float free_y = free_top;
     if (m->slot) {
-        gfx::AddRecessPocket(shell, RoundedOutline(a * 0.60f, 0.042f, 0.018f, 0.018f, 0, 5), 0.0045f, 0.014f, part,
-                             Part::Dark, face, 0, free_y - 0.04f, 0.46f);
+        gfx::AddGroove(shell, RoundedOutline(a * 0.60f, 0.042f, 0.018f, 0.018f, 0, 5), 0.011f, gz, 0, free_y - 0.04f,
+                       relief, false, photo_w);
         free_y -= 0.10f;
     }
-    if (m->arrow && free_y - free_bottom > 0.08f) {
-        const float ay = below ? free_bottom + 0.05f : free_y - 0.05f;
+    if (m->arrow && free_y - free_bottom > 0.03f) {
+        const float ay = below ? (free_top + free_bottom) * 0.5f : free_y - 0.05f;
         const float dir = below ? 1.0f : -1.0f;
         const float ax = m->nes_front ? lc.x : 0.0f;
-        const std::vector<Vec2> tri = {{ax, ay - 0.026f * dir}, {ax + 0.048f, ay + 0.020f * dir},
-                                       {ax - 0.048f, ay + 0.020f * dir}};
-        gfx::AddRecessPocket(shell, tri, 0.0032f, 0.010f, part, part, face, 0, 0, 0.62f);
+        const bool is_gba = (o.style == "pocket_wide");
+        const bool is_card = (o.style == "nds" || o.style == "n3ds" || o.style == "switch");
+        const float hw = is_gba ? 0.105f : (is_card ? 0.040f : 0.050f);
+        const float hh = is_gba ? 0.022f : (is_card ? 0.014f : 0.024f);
+        const std::vector<Vec2> tri = {{ax, ay - hh * dir}, {ax + hw, ay + hh * dir}, {ax - hw, ay + hh * dir}};
+        gfx::AddGroove(shell, tri, is_card ? 0.006f : 0.009f, gz, 0, 0, relief, false, photo_w);
         if (below) {
-            free_bottom += 0.1f;
+            free_bottom += 0.08f;
         } else {
-            free_y -= 0.1f;
+            free_y -= 0.08f;
         }
     }
     if (m->grips > 0 && free_y - free_bottom > 0.06f) {
@@ -462,11 +499,11 @@ bool BuildMould(Built& b, const GameObject& o) {
         const float top = below ? free_y : free_bottom + span, gap = span / m->grips;
         for (int i = 0; i < m->grips; ++i) {
             const float h = std::min(0.017f, gap * 0.45f);
-            gfx::AddExtrudedRib(shell, RoundedOutline(a * 0.52f, h, h * 0.42f, h * 0.42f, 0, 2), 0.007f, 0.0025f, part,
-                                face, 0, top - gap * (i + 0.5f), 0.60f);
+            gfx::AddGroove(shell, RoundedOutline(a * 0.52f, h, h * 0.42f, h * 0.42f, 0, 2), h * 0.45f, gz, 0,
+                           top - gap * (i + 0.5f), relief, false, photo_w);
         }
     }
-    if (m->screws) {
+    if (m->screws && !o.photo) {
         for (const float side : {-1.0f, 1.0f}) {
             const float sx = side * a * 0.38f, sy = -0.5f + m->cut_h * 0.5f + 0.04f;
             gfx::AddRecessPocket(b.solid, RoundedOutline(0.046f, 0.046f, 0.022f, 0.022f, 0, 6), 0.0035f, 0.010f, part,
@@ -479,10 +516,10 @@ bool BuildMould(Built& b, const GameObject& o) {
             }
         }
     }
-    if (m->contacts != 0) {
+    if (m->contacts != 0 && !o.photo) {
         AddContacts(b.solid, o, m->contacts, face);
     }
-    if (m->band > 0) {
+    if (m->band > 0 && !o.photo) {
         const std::size_t from = b.solid.size();
         gfx::AddBox(b.solid, a * 0.97f, m->band, 0.006f, Part::Paint, 0, -0.5f + m->band * 0.5f + 0.012f,
                     face + 0.001f);
@@ -496,7 +533,7 @@ bool BuildMould(Built& b, const GameObject& o) {
     if (o.shape == "cartridge" && m->contacts == 0 && d >= 0.11f) {
         AddBottomConnector(b.solid, o);
     }
-    if (o.shape == "cartridge" || (o.shape == "card" && m->contacts == 0)) {
+    if (!o.has_back_photo && (o.shape == "cartridge" || (o.shape == "card" && m->contacts == 0))) {
         const int screw_count = (o.style == "nes") ? 3 : (o.style == "snes" || o.style == "sfc" || o.style == "n64" ||
                                                           o.style == "megadrive")
                                                              ? 2

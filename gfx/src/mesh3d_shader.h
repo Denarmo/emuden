@@ -65,6 +65,7 @@ uniform float u_boot;
 uniform int u_foil;
 uniform vec4 u_env;
 uniform int u_metallic;
+uniform vec4 u_photo_label;
 uniform vec4 u_cast_shadow;
 uniform float u_cast_strength;
 out vec4 o_color;
@@ -213,6 +214,10 @@ void main() {
             roughness = clamp(0.28 + speck * 0.10 * micro_fade, 0.16, 0.42);
             clearcoat = 0.55;
             cc_rough = 0.10;
+        } else if (u_metallic == 2) {
+            roughness = clamp(0.22 + speck * 0.04 * micro_fade, 0.16, 0.30);
+            clearcoat = 0.85;
+            cc_rough = 0.07;
         }
     } else if (part == 1) {
         // Semi-gloss laminated cartridge sticker or booklet cover.
@@ -355,14 +360,49 @@ void main() {
 )";
 
 inline constexpr const char* FRAGMENT_TAIL = R"(
-        vec4 p = has_art(4) ? texture(u_cart_art, u_cart_uv.xy + clamp(v_uv, 0.0, 1.0) * u_cart_uv.zw) : vec4(0.0);
+        vec2 puv = u_cart_uv.xy + clamp(v_uv, 0.002, 0.998) * u_cart_uv.zw;
+        vec4 p = has_art(4) ? texture(u_cart_art, puv) : vec4(0.0);
         base_srgb = mix(u_shell.rgb, p.rgb, p.a);
-        roughness = 0.36;
-        clearcoat = 0.2;
+        // Dual-material PBR: matte ABS / glossy polycarbonate / metallic gold shell outside,
+        // smooth semi-gloss laminated vinyl sticker inside u_photo_label.
+        float in_lbl = 0.0;
+        if (u_photo_label.z > 0.01 && u_photo_label.w > 0.01) {
+            vec2 lc = u_photo_label.xy + u_photo_label.zw * 0.5;
+            vec2 lh = u_photo_label.zw * 0.5;
+            vec2 d = abs(v_uv - lc) - lh;
+            float sd = length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0);
+            in_lbl = 1.0 - smoothstep(-0.012, 0.012, sd);
+        }
+        float plast_rough = 0.45;
+        float plast_metal = 0.0;
+        float plast_cc = 0.08;
+        float plast_cc_r = 0.16;
+        if (u_metallic == 1) {
+            plast_metal = 0.56;
+            plast_rough = 0.28;
+            plast_cc = 0.52;
+            plast_cc_r = 0.10;
+        } else if (u_metallic == 2) {
+            plast_rough = 0.22;
+            plast_cc = 0.84;
+            plast_cc_r = 0.075;
+        } else {
+            // Subtle band-limited ABS grain only on matte plastic outside the laminated label.
+            vec2 g = noise_grad(v_local.xy * 115.0 + v_local.z * 80.0);
+            vec3 t1 = normalize(abs(n.y) < 0.9 ? cross(vec3(0.0, 1.0, 0.0), n) : cross(vec3(1.0, 0.0, 0.0), n));
+            vec3 t2 = cross(n, t1);
+            n = normalize(n + (t1 * g.x + t2 * g.y) * (0.045 * micro_fade * (1.0 - in_lbl)));
+        }
+        roughness = mix(plast_rough, 0.26, in_lbl);
+        metallic = mix(plast_metal, 0.0, in_lbl);
+        clearcoat = mix(plast_cc, 0.48, in_lbl);
+        cc_rough = mix(plast_cc_r, 0.13, in_lbl);
         vec2 s = (v_uv - u_sticker.xy) / max(u_sticker.zw, vec2(0.0001));
         if (u_has_tex == 1 && u_sticker.z > 0.0 && all(greaterThanEqual(s, vec2(0.0))) && all(lessThanEqual(s, vec2(1.0)))) {
             base_srgb = texture(u_tex, u_label.xy + s * u_label.zw).rgb;
-            roughness = 0.30;
+            roughness = 0.28;
+            metallic = 0.0;
+            clearcoat = 0.45;
         }
     } else if (part == 15) {
         base_srgb = vec3(0.04, 0.05, 0.045);
