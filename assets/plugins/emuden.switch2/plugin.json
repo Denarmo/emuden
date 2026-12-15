@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "emuden.switch2",
   "name": "Nintendo Switch 2 and Switch",
-  "version": "1.2.14",
+  "version": "1.2.15",
   "kind": "console",
   "engine": "switch2",
   "publisher": "EmuDEN",
@@ -107,7 +107,7 @@
         "linux-x86_64": "bin/emuden-switch2",
         "windows-x86_64": "bin/emuden-switch2.exe"
       },
-      "version": "2026.12.21",
+      "version": "2027.01.24",
       "downloads": {
         "linux-x86_64": {
           "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2026-11-23/emuden-switch2-60e04f7fec67-linux-x86_64.zip",
@@ -116,9 +116,9 @@
           "archive": "zip"
         },
         "windows-x86_64": {
-          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2026-12-21/emuden-switch2-d43e0afc6d00-windows-x86_64.zip",
-          "sha256": "832c445184a38ab82b3937cc46a6a91c81b6b3107fadfcce79e3f4c818558c69",
-          "size": 52081210,
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2027-01-24/emuden-switch2-ad360e2c5bd6-windows-x86_64.zip",
+          "sha256": "8888003dbba58f6d3b7a53c4ce23c77cf33bda02f7df0db5dcb9c8593086e1b4",
+          "size": 52410356,
           "archive": "zip"
         }
       },
@@ -140,11 +140,11 @@
       "android": {
         "package": "io.github.denarmo.dennx",
         "cert_sha256": "29fab5c39cdeea0bb3d5a26ab761082e009e47c7b7d7c64d89519bc8fda27ca9",
-        "min_version_code": 317,
+        "min_version_code": 393,
         "apk": {
-          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2026-12-21/dennx-2026.12.21-android-arm64.apk",
-          "sha256": "3f71c97ac72ebeae4cd1098431b1c1b45b802ebc94e4f7ecc1cdea96dd02495a",
-          "size": 9772646,
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/engines-switch2-2027-01-24/dennx-2027.01.24-android-arm64.apk",
+          "sha256": "af13af561edea89e0233e22eafa3348a018976dd3f6e761a1b691d9c049c0a27",
+          "size": 10088838,
           "archive": "none"
         }
       }
