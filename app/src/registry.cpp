@@ -53,6 +53,10 @@ void Registry::AddShutdown(std::function<void()> hook) {
     shutdown_.push_back(std::move(hook));
 }
 
+void Registry::AddTrim(std::function<void(bool)> hook) {
+    trims_.push_back(std::move(hook));
+}
+
 std::vector<RailEntry> Registry::Rail() const {
     std::vector<RailEntry> out = rail_;
     std::stable_sort(out.begin(), out.end(),

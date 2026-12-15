@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -293,7 +294,12 @@ std::optional<SettingDef> ReadSetting(const JsonValue& value) {
 
 JsonValue TypedValue(const SettingDef* setting, const std::string& text) {
     if (setting != nullptr && setting->type == "toggle") {
-        return JsonBool(text == "true" || text == "1" || text == "on");
+        std::string lower;
+        lower.reserve(text.size());
+        for (const char c : text) {
+            lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        return JsonBool(lower == "true" || lower == "1" || lower == "on" || lower == "yes");
     }
     if (setting != nullptr && setting->type == "range") {
         return JsonNumber(std::strtod(text.c_str(), nullptr));

@@ -60,11 +60,30 @@ void Transfer(JNIEnv* env, const HttpRequest& request, HttpResponse& response) {
         response.error = "this build has no HTTP client";
         return;
     }
+    std::vector<std::pair<std::string, std::string>> sent_headers = request.headers;
+    if (!request.to_file.empty()) {
+        const bool has_encoding = std::any_of(sent_headers.begin(), sent_headers.end(), [](const auto& h) {
+            if (h.first.size() != 15) {
+                return false;
+            }
+            const char expected[] = "accept-encoding";
+            for (std::size_t i = 0; i < 15; ++i) {
+                const char c = h.first[i];
+                if ((c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c) != expected[i]) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        if (!has_encoding) {
+            sent_headers.emplace_back("Accept-Encoding", "identity");
+        }
+    }
     jclass string_class = env->FindClass("java/lang/String");
-    jobjectArray headers = env->NewObjectArray(static_cast<jsize>(request.headers.size() * 2),
+    jobjectArray headers = env->NewObjectArray(static_cast<jsize>(sent_headers.size() * 2),
                                                string_class, nullptr);
     jsize index = 0;
-    for (const auto& [name, value] : request.headers) {
+    for (const auto& [name, value] : sent_headers) {
         jstring n = env->NewStringUTF(name.c_str());
         jstring v = env->NewStringUTF(value.c_str());
         env->SetObjectArrayElement(headers, index++, n);

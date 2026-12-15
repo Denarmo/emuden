@@ -65,6 +65,8 @@ void SetTheme(const std::string& key);
 const ui::Theme& ThemeForKey(const std::string& key);
 /// Switches and remembers full screen ("window.fullscreen").
 void SetFullscreen(bool on);
+/// Evicts reloadable cached textures/meshes/targets and returns freed heap pages to the OS.
+void TrimMemory(bool aggressive);
 
 /// The whole app: starts everything, runs the frame loop, returns the exit code.
 int Run(int argc, char** argv);

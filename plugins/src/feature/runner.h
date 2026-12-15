@@ -53,7 +53,8 @@ struct RunnerConfig {
     std::shared_ptr<TuneServices> tune;         // den.device.info, den.game, den.steam; may be null
     std::shared_ptr<AchievementServices> achievements; // den.achievements; may be null
     std::shared_ptr<ModServices> mods;    // den.mods; may be null
-    std::filesystem::path mods_dir;       // <data>/mods/<id>: what den.mods applied
+    std::filesystem::path mods_dir;       // <data>/mods/<id>: what den.mods applied (Steam/layers)
+    std::filesystem::path title_mods_dir; // <data>/mods (or $EMUDEN_MODS_DIR): per-title Switch/Switch 2 mods
     std::function<std::int64_t()> now;
     std::function<std::string()> language; // the app's language code ("es"); empty: English
     long long instruction_limit = 200'000'000;
@@ -106,7 +107,7 @@ public:
     /// The same, and hands what it returned to `done` (on the worker thread). With `progress`
     /// the function gets a progress function as its last argument.
     void Invoke(std::vector<std::string> path, std::vector<JsonValue> args, InvokeDone done,
-                InvokeProgress progress = {});
+                InvokeProgress progress = {}, std::shared_ptr<std::atomic<bool>> call_cancel = {});
     /// Invoked functions that have not returned yet.
     int Invoking() const {
         return invoking_.load();
@@ -165,9 +166,10 @@ public:
     WebVisit& Web() {
         return web_;
     }
-    /// Runs the function `ref` (a registry reference) with a number, for den.download's
-    /// on_progress. Posted from a helper thread.
-    void CallProgress(int ref, float fraction);
+    std::shared_ptr<std::atomic<bool>> CurrentCancel(lua_State* L);
+    /// Runs the function `ref` (a registry reference) with a fraction (and optional received/total
+    /// bytes), for den.download / den.http.request on_progress. Posted from a helper thread.
+    void CallProgress(int ref, float fraction, std::uint64_t received = 0, std::uint64_t total = 0);
     void ReleaseRef(int ref);
     void AddLog(std::string line);
     /// `fn` changes the page stack under the lock; the revision moves when it returns true.
@@ -205,6 +207,7 @@ private:
         bool from_user = false; // started by something the user pressed (plugin.actions.*)
         InvokeDone done;        // Invoke: who waits for the results
         int progress_key = 0;   // Invoke: its entry in progress_fns_
+        std::shared_ptr<std::atomic<bool>> call_cancel;
     };
 
     void ThreadMain();
@@ -215,7 +218,8 @@ private:
     void Post(std::function<void()> task);
     void Boot();
     void StartCall(const std::vector<std::string>& path, const std::vector<JsonValue>& args,
-                   InvokeDone done = {}, InvokeProgress progress = {});
+                   InvokeDone done = {}, InvokeProgress progress = {},
+                   std::shared_ptr<std::atomic<bool>> call_cancel = {});
     /// Hands an invoked coroutine's `results` values (or its failure) to its waiter.
     void Answer(Coroutine& co, int results, const std::string& failure);
     static int ProgressThunk(lua_State* L);

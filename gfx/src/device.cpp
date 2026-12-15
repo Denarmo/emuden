@@ -134,10 +134,16 @@ void Device::UpdateTexture(const Texture& texture, int x, int y, int width, int 
 }
 
 void Device::DestroyTexture(Texture& texture) {
-    if (texture.id) {
+    if (texture.id && gl::DeleteTextures) {
         gl::DeleteTextures(1, &texture.id);
     }
     texture = Texture{};
+}
+
+void Device::Flush() {
+    if (gl::Flush) {
+        gl::Flush();
+    }
 }
 
 void Device::BeginFrame(int width, int height, Color clear) {

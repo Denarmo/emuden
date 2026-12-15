@@ -21,6 +21,7 @@
 #include "den/platform/apps.h"
 #include "den/platform/engine_apps.h"
 #include "den/platform/pal.h"
+#include "den/player/session.h"
 #include "den/library/library.h"
 #include "den/store/settings.h"
 
@@ -176,18 +177,13 @@ engine::EngineSetup EngineSetupFor(const plugins::CoreInfo& core) {
     }
     setup.settings = core.option_hints;
     if (svc.settings) {
-        for (const std::string& item : svc.settings->GetList("engine_options." + core.id)) {
-            const std::size_t eq = item.find('=');
-            if (eq == std::string::npos || eq == 0) {
-                continue;
-            }
-            const std::string key = item.substr(0, eq);
+        for (const auto& [key, value] : player::ReadEngineOptions(*svc.settings, core.id)) {
             auto it = std::find_if(setup.settings.begin(), setup.settings.end(),
-                                   [&](const auto& value) { return value.first == key; });
+                                   [&](const auto& existing) { return existing.first == key; });
             if (it != setup.settings.end()) {
-                it->second = item.substr(eq + 1);
+                it->second = value;
             } else {
-                setup.settings.emplace_back(key, item.substr(eq + 1));
+                setup.settings.emplace_back(key, value);
             }
         }
     }
@@ -202,6 +198,7 @@ engine::Install EngineInstallFor(const plugins::CoreInfo& core) {
     install.core_id = core.id;
     install.package = core.engine.package;
     install.cert_sha256 = core.engine.cert_sha256;
+    install.args = core.engine.args;
     return install;
 }
 

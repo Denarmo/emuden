@@ -44,36 +44,120 @@ void PlayerScreen::BuildOptions(ui::Node* list) {
             Rebuild();
         }));
     }
-    for (std::size_t i = 0; i < options_.size(); ++i) {
-        const player::CoreOption& option = options_[i];
-        if (option.values.empty()) {
-            continue;
+    const auto apply_option = [this](std::size_t idx, const std::string& value) {
+        if (idx >= options_.size()) {
+            return;
         }
-        rows.push_back(ChoiceRow(
-            "option." + option.key, option.label.empty() ? option.key : option.label, option.values,
-            [this, i] {
-                if (i >= options_.size()) {
-                    return 0;
+        const player::OptionScope scope =
+            options_for_game_ ? player::OptionScope::Game : player::OptionScope::Console;
+        const Result<std::string> applied = Svc().player->ApplyOption(options_[idx].key, value, scope);
+        if (!applied) {
+            options_ = Svc().player->Options();
+            GetStage().Toast(applied.error().empty() ? "Setting could not be applied" : applied.error(), 4.0f);
+            return;
+        }
+        options_[idx].value = value;
+        options_[idx].for_game = options_for_game_;
+        if (applied.value() == "restart" || options_[idx].applies == "restart") {
+            GetStage().Toast("Takes effect on restart");
+        } else {
+            GetStage().Toast("Applied");
+        }
+    };
+    auto flush_rows = [&](std::vector<ui::RowSpec>& batch) {
+        for (ui::RowSpec& spec : batch) {
+            const float height = spec.description.empty() ? ROW_HEIGHT : 0.0f;
+            std::vector<ui::RowSpec> one;
+            one.push_back(std::move(spec));
+            AddRows(list, std::move(one), height);
+        }
+        batch.clear();
+    };
+    flush_rows(rows);
+
+    const bool has_categories = std::any_of(options_.begin(), options_.end(),
+                                            [](const player::CoreOption& o) { return !o.category.empty(); });
+    std::vector<std::string> groups;
+    if (has_categories) {
+        for (const player::CoreOption& option : options_) {
+            if (option.values.empty()) {
+                continue;
+            }
+            const std::string g = option.category.empty() ? std::string("Other") : option.category;
+            if (std::find(groups.begin(), groups.end(), g) == groups.end()) {
+                groups.push_back(g);
+            }
+        }
+    } else {
+        groups.emplace_back();
+    }
+
+    for (const std::string& group : groups) {
+        if (!group.empty()) {
+            auto heading = ui::MakeHeading(group);
+            heading->pad_top = 12;
+            heading->pad_bottom = 4;
+            list->Add(std::move(heading));
+        }
+        for (std::size_t i = 0; i < options_.size(); ++i) {
+            const player::CoreOption& option = options_[i];
+            if (option.values.empty()) {
+                continue;
+            }
+            if (has_categories) {
+                const std::string g = option.category.empty() ? std::string("Other") : option.category;
+                if (g != group) {
+                    continue;
                 }
-                const player::CoreOption& current = options_[i];
-                const auto it = std::find(current.values.begin(), current.values.end(), current.value);
-                return it == current.values.end() ? 0 : static_cast<int>(it - current.values.begin());
-            },
-            [this, i](int index) {
-                if (i >= options_.size() || index >= static_cast<int>(options_[i].values.size())) {
-                    return;
-                }
-                const std::string value = options_[i].values[static_cast<std::size_t>(index)];
-                Svc().player->SetOption(options_[i].key, value,
-                                        options_for_game_ ? player::OptionScope::Game
-                                                          : player::OptionScope::Console);
-                options_[i].value = value;
-            }));
+            }
+            const std::string row_id = "option." + option.key;
+            const std::string label = option.label.empty() ? option.key : option.label;
+            ui::RowSpec row;
+            if (option.type == "toggle") {
+                row = ToggleRow(
+                    row_id, label,
+                    [this, i] {
+                        if (i >= options_.size()) {
+                            return false;
+                        }
+                        const std::string& v = options_[i].value;
+                        return v == "true" || v == "1" || v == "on";
+                    },
+                    [apply_option, i](bool on) { apply_option(i, on ? "true" : "false"); });
+            } else {
+                const std::vector<std::string>& display =
+                    option.value_labels.size() == option.values.size() ? option.value_labels : option.values;
+                row = ChoiceRow(
+                    row_id, label, display,
+                    [this, i] {
+                        if (i >= options_.size()) {
+                            return 0;
+                        }
+                        const player::CoreOption& current = options_[i];
+                        const auto it = std::find(current.values.begin(), current.values.end(), current.value);
+                        return it == current.values.end() ? 0 : static_cast<int>(it - current.values.begin());
+                    },
+                    [this, apply_option, i](int index) {
+                        if (i >= options_.size() || index < 0 ||
+                            static_cast<std::size_t>(index) >= options_[i].values.size()) {
+                            return;
+                        }
+                        apply_option(i, options_[i].values[static_cast<std::size_t>(index)]);
+                    });
+            }
+            if (!option.help.empty()) {
+                row.description = option.help;
+            } else if (option.applies == "restart") {
+                row.description = "Takes effect on restart";
+            }
+            rows.push_back(std::move(row));
+        }
+        flush_rows(rows);
     }
     if (options_.empty()) {
         rows.push_back(ValueRow("option.none", "This core has no options", [] { return std::string(); }));
+        flush_rows(rows);
     }
-    AddRows(list, std::move(rows), ROW_HEIGHT);
 }
 
 void PlayerScreen::BuildPlayers(ui::Node* list) {

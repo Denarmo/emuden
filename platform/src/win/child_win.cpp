@@ -302,6 +302,12 @@ public:
         }
     }
 
+    void AllowForeground() override {
+        if (!Poll()) {
+            AllowSetForegroundWindow(GetProcessId(process_));
+        }
+    }
+
 private:
     HANDLE job_;
     HANDLE process_;
@@ -393,6 +399,7 @@ Result<std::unique_ptr<Child>> StartChild(const ChildDesc& desc) {
         return Status::Fail("could not start " + name + ": " + error);
     }
     ResumeThread(info.hThread);
+    AllowSetForegroundWindow(info.dwProcessId);
     CloseHandle(info.hThread);
     return std::unique_ptr<Child>(new WinChild(job, info.hProcess, desc.channel ? pipes.TakeStream() : nullptr));
 }

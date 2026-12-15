@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "den/gfx/images.h"
+#include "den/gfx/text.h"
 #include "den/gfx/types.h"
 
 namespace den::app {
@@ -47,6 +48,18 @@ struct ShellChoice {
     gfx::Color color;
 };
 ShellChoice ClassifyCartShell(gfx::Color sampled, gfx::Color canonical, std::string_view system = {});
+
+/// The front of a cartridge or card that has no photograph, drawn as a photograph would show it
+/// so it goes on the 3D mould the same way (`height` pixels high, `aspect` its width over its
+/// height): the plastic in soft studio light with fine moulded grain, console-specific relief
+/// (`style`: "pocket", "gbc", "pocket_wide", "switch", "nds", "n3ds", ...), recessed label well,
+/// and the label's paper or brushed foil (`foil`) over `label`, 0..1 of the front.
+gfx::ImageData DrawCartFace(gfx::Color plastic, float aspect, gfx::Rect label, bool foil, int height = 512,
+                            std::string_view style = {});
+
+/// Moulds `mask` (a line of text) into the plastic of `image`, centred at (`cx`, `cy`) pixels:
+/// sunk in the plastic's own colour with a lit lower edge, as lettering moulded into a shell.
+void EmbossMask(gfx::ImageData& image, const gfx::TextBitmap& mask, int cx, int cy);
 
 enum class GameRegion { Default, Usa, Europe, Japan };
 /// Infers the game's release region from standard parenthesised ROM tags in `original_name`.

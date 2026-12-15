@@ -75,6 +75,12 @@ private:
         if (seen.path == "/redirect") {
             reply = "HTTP/1.1 307 Temporary Redirect\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n"
                     "Connection: close\r\n\r\n";
+        } else if (seen.path == "/redir-ok") {
+            reply = "HTTP/1.1 302 Found\r\nLocation: /post\r\nContent-Length: 0\r\n"
+                    "Connection: close\r\n\r\n";
+        } else if (seen.path == "/resume308") {
+            reply = "HTTP/1.1 308 Resume Incomplete\r\nRange: bytes=0-1023\r\nContent-Length: 0\r\n"
+                    "Connection: close\r\n\r\n";
         } else {
             const std::string body = seen.method == "HEAD" ? "" : seen.method + ":" + seen.body;
             reply = "HTTP/1.1 200 OK\r\nX-Echo-Method: " + seen.method +
@@ -92,7 +98,7 @@ private:
 } // namespace
 
 TEST_CASE("http sends methods and bodies and reads answer headers", "[platform][http]") {
-    EchoServer server(4);
+    EchoServer server(7);
     pal::HttpRequest request;
     request.url = server.Url("/post");
     request.method = "POST";
@@ -132,6 +138,29 @@ TEST_CASE("http sends methods and bodies and reads answer headers", "[platform][
     answer = pal::HttpGet(request);
     CHECK(answer.status == 307);
     CHECK(answer.Header("location") == "/elsewhere");
+
+    // 308 Resume Incomplete without a Location header must be returned directly even when
+    // follow_redirects is true (Google Drive resumable uploads rely on this).
+    request = {};
+    request.url = server.Url("/resume308");
+    request.method = "PUT";
+    request.headers = {{"Content-Range", "bytes */2048"}};
+    request.follow_redirects = true;
+    answer = pal::HttpGet(request);
+    INFO(answer.error);
+    CHECK(answer.error.empty());
+    CHECK(answer.status == 308);
+    CHECK(answer.Header("range") == "bytes=0-1023");
+
+    request = {};
+    request.url = server.Url("/redir-ok");
+    request.method = "POST";
+    request.body = "ignored";
+    request.follow_redirects = true;
+    answer = pal::HttpGet(request);
+    INFO(answer.error);
+    REQUIRE(answer.ok());
+    CHECK(answer.body == "GET:");
 }
 
 TEST_CASE("loopback addresses are told apart", "[platform][http]") {

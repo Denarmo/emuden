@@ -96,10 +96,10 @@ Status CheckUrl(std::string_view url, const std::vector<std::string>& hosts) {
 
 HttpPolicy::HttpPolicy(HttpSettings settings) : settings_(std::move(settings)) {}
 
-Status HttpPolicy::Enter(const std::string& host, int interval_ms) {
+Status HttpPolicy::Enter(const std::string& host, int interval_ms, const std::atomic<bool>* call_cancel) {
     std::unique_lock lock(mutex_);
     for (;;) {
-        if (Cancelled()) {
+        if (Cancelled(call_cancel)) {
             return Status::Fail("cancelled");
         }
         if (const auto blocked = blocked_until_.find(host);
@@ -280,7 +280,8 @@ Result<Route> HttpPolicy::AllowedRequest(std::string_view url) const {
 }
 
 HttpAnswer HttpPolicy::Request(pal::HttpRequest request, std::uint64_t max_file,
-                               const std::function<void(float)>& progress) {
+                               const std::function<void(std::uint64_t received, std::uint64_t total)>& progress,
+                               const std::atomic<bool>* call_cancel) {
     HttpAnswer answer;
     const Result<Route> route = AllowedRequest(request.url);
     if (!route) {
@@ -291,12 +292,12 @@ HttpAnswer HttpPolicy::Request(pal::HttpRequest request, std::uint64_t max_file,
     // this device get none, and their redirects are handed to the script as they are.
     const bool own = route.value() != Route::Declared;
     const int interval = own ? 0 : settings_.min_interval_ms;
-    request.follow_redirects = !own;
+    request.follow_redirects = request.follow_redirects && !own;
     request.loopback_any_certificate = route.value() == Route::Local;
     request.headers = Headers(request.headers, true);
     request.max_body = MAX_HTTP_BODY;
     const std::string host = ParseUrl(request.url).host;
-    if (const Status entered = Enter(host, interval); !entered.ok) {
+    if (const Status entered = Enter(host, interval, call_cancel); !entered.ok) {
         answer.error = entered.error;
         return answer;
     }
@@ -308,9 +309,9 @@ HttpAnswer HttpPolicy::Request(pal::HttpRequest request, std::uint64_t max_file,
             return false;
         }
         if (progress) {
-            progress(total > 0 ? static_cast<float>(received) / static_cast<float>(total) : -1.0f);
+            progress(received, total);
         }
-        return !Cancelled();
+        return !Cancelled(call_cancel);
     };
     const pal::HttpResponse response = settings_.http(request);
     Leave(host, response.status, interval);
@@ -319,6 +320,10 @@ HttpAnswer HttpPolicy::Request(pal::HttpRequest request, std::uint64_t max_file,
         fs::remove(request.to_file, ec);
         answer.error = request.to_file.empty() ? "the answer is larger than 8 MiB"
                                                : "the file is larger than allowed";
+        return answer;
+    }
+    if (Cancelled(call_cancel)) {
+        answer.error = "cancelled";
         return answer;
     }
     if (response.status == 0) {

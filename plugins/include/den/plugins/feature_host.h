@@ -98,6 +98,12 @@ public:
     virtual JobPtr Remove(const std::string& id, bool delete_data, bool delete_hacks, bool undo_mods = false) = 0;
     /// Starts the script, runs plugin.open. Fails for an interface, which has none.
     virtual Status Open(const std::string& id) = 0;
+    /// Starts the script (or focuses a running one) and passes `arg` to plugin.open(arg).
+    /// When `arg` is a non-empty JSON object, plugin.open(arg) runs even if the plugin has pages.
+    virtual Status Open(const std::string& id, const JsonValue& arg) {
+        (void)arg;
+        return Open(id);
+    }
     virtual void Close(const std::string& id) = 0;  // the page left the stage
     virtual void Reload(const std::string& id) = 0; // developer plugins
     /// Reads the plugins on the device again: those of the developer folder come and go.
@@ -126,11 +132,13 @@ public:
     /// `progress` the function gets a progress function (done, total) as its last argument.
     virtual void Invoke(const std::string& id, std::vector<std::string> path, std::vector<JsonValue> args,
                         std::function<void(Result<std::vector<JsonValue>>)> done,
-                        std::function<void(double, double)> progress = {}) {
+                        std::function<void(double, double)> progress = {},
+                        std::shared_ptr<std::atomic<bool>> call_cancel = {}) {
         (void)id;
         (void)path;
         (void)args;
         (void)progress;
+        (void)call_cancel;
         done(Status::Fail("this app runs no plugins"));
     }
     /// Lends a file to a plugin until ReturnFile: the text its script names it by

@@ -192,7 +192,8 @@ std::string DualScreens::Summary() const {
     return text;
 }
 
-void DualScreens::DrawMain(ui::Context& ctx, const gfx::Rect& room, bool integer, bool button, bool blank) {
+void DualScreens::DrawMain(ui::Context& ctx, const gfx::Rect& room, bool integer, bool button, bool blank,
+                           const std::vector<gfx::Rect>& explicit_screens) {
     gfx::Canvas& canvas = *ctx.canvas;
     room_ = room;
     integer_ = integer;
@@ -206,6 +207,12 @@ void DualScreens::DrawMain(ui::Context& ctx, const gfx::Rect& room, bool integer
     if (split_) {
         const std::size_t shown = Mode() == MODE_TOP_ON_SECOND ? 1 : 0;
         rects_[0][shown] = player::FitScreen(screens_[shown], room, scale, integer);
+    } else if (explicit_screens.size() >= 2) {
+        const std::size_t first = Swapped() ? 1 : 0;
+        const std::size_t second = Swapped() ? 0 : 1;
+        rects_[0][first] = player::FitScreen(screens_[first], explicit_screens[0], scale, integer);
+        rects_[0][second] = player::FitScreen(screens_[second], explicit_screens[1], scale, integer);
+        layout = ScreenLayout::Stacked;
     } else {
         layout = LayoutFor(room);
         rects_[0] = player::LayoutScreens({layout, room, scale, integer, Swapped()}, screens_[0], screens_[1]);

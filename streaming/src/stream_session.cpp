@@ -1,0 +1,1915 @@
+// SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "den/streaming/stream_session.h"
+
+#include <SDL3/SDL_audio.h>
+#include <SDL3/SDL_init.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <format>
+#include <random>
+
+#include "den/base/files.h"
+#include "den/base/log.h"
+#include "den/platform/artemis_crypto.h"
+#include "den/platform/net.h"
+#include "den/platform/pal.h"
+#include "den/streaming/frame_pacer.h"
+#include "den/streaming/network_quality.h"
+
+namespace den::streaming {
+
+namespace {
+
+// --- Endian helpers -----------------------------------------------------------------------------
+
+std::uint16_t ReadBe16(std::span<const std::uint8_t> d, std::size_t off) {
+    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(d[off]) << 8) | d[off + 1]);
+}
+
+std::uint32_t ReadBe32(std::span<const std::uint8_t> d, std::size_t off) {
+    return (static_cast<std::uint32_t>(d[off]) << 24) |
+           (static_cast<std::uint32_t>(d[off + 1]) << 16) |
+           (static_cast<std::uint32_t>(d[off + 2]) << 8) |
+           static_cast<std::uint32_t>(d[off + 3]);
+}
+
+std::uint16_t ReadLe16(std::span<const std::uint8_t> d, std::size_t off) {
+    return static_cast<std::uint16_t>(d[off] | (static_cast<std::uint16_t>(d[off + 1]) << 8));
+}
+
+std::uint32_t ReadLe32(std::span<const std::uint8_t> d, std::size_t off) {
+    return static_cast<std::uint32_t>(d[off]) |
+           (static_cast<std::uint32_t>(d[off + 1]) << 8) |
+           (static_cast<std::uint32_t>(d[off + 2]) << 16) |
+           (static_cast<std::uint32_t>(d[off + 3]) << 24);
+}
+
+void AppendBe16(std::vector<std::uint8_t>& out, std::uint16_t v) {
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+}
+
+void AppendBe32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+}
+
+void AppendLe16(std::vector<std::uint8_t>& out, std::uint16_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+}
+
+void AppendLe32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+}
+
+std::uint16_t MonotonicMs16() {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    return static_cast<std::uint16_t>(ms & 0xFFFF);
+}
+
+// --- Pure C++ AES-128-GCM (FIPS-197 + NIST SP 800-38D) -----------------------------------------
+
+constexpr std::array<std::uint8_t, 256> kAesSbox = {
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16};
+
+std::uint8_t Xtime(std::uint8_t x) {
+    return static_cast<std::uint8_t>((x << 1) ^ ((x & 0x80u) ? 0x1Bu : 0x00u));
+}
+
+std::array<std::uint8_t, 176> ExpandAes128Key(std::span<const std::uint8_t> key16) {
+    static constexpr std::array<std::uint8_t, 11> kRcon = {
+        0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36};
+    std::array<std::uint8_t, 176> rk{};
+    std::memcpy(rk.data(), key16.data(), 16);
+    for (std::size_t i = 4; i < 44; ++i) {
+        std::array<std::uint8_t, 4> temp = {
+            rk[(i - 1) * 4 + 0], rk[(i - 1) * 4 + 1], rk[(i - 1) * 4 + 2], rk[(i - 1) * 4 + 3]};
+        if ((i % 4) == 0) {
+            const std::uint8_t t = temp[0];
+            temp[0] = kAesSbox[temp[1]] ^ kRcon[i / 4];
+            temp[1] = kAesSbox[temp[2]];
+            temp[2] = kAesSbox[temp[3]];
+            temp[3] = kAesSbox[t];
+        }
+        for (std::size_t j = 0; j < 4; ++j) {
+            rk[i * 4 + j] = rk[(i - 4) * 4 + j] ^ temp[j];
+        }
+    }
+    return rk;
+}
+
+std::array<std::uint8_t, 16> Aes128EncryptBlock(const std::array<std::uint8_t, 176>& rk,
+                                                const std::array<std::uint8_t, 16>& in) {
+    std::array<std::uint8_t, 16> s = in;
+    auto add_rk = [&](std::size_t round) {
+        for (std::size_t i = 0; i < 16; ++i) {
+            s[i] ^= rk[round * 16 + i];
+        }
+    };
+    add_rk(0);
+    for (std::size_t round = 1; round <= 10; ++round) {
+        for (std::size_t i = 0; i < 16; ++i) {
+            s[i] = kAesSbox[s[i]];
+        }
+        // ShiftRows (column-major state)
+        std::uint8_t t = s[1];
+        s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+        std::swap(s[2], s[10]); std::swap(s[6], s[14]);
+        t = s[15];
+        s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+
+        if (round < 10) {
+            for (std::size_t c = 0; c < 4; ++c) {
+                const std::size_t o = c * 4;
+                const std::uint8_t a0 = s[o], a1 = s[o + 1], a2 = s[o + 2], a3 = s[o + 3];
+                const std::uint8_t xr = a0 ^ a1 ^ a2 ^ a3;
+                s[o + 0] ^= xr ^ Xtime(a0 ^ a1);
+                s[o + 1] ^= xr ^ Xtime(a1 ^ a2);
+                s[o + 2] ^= xr ^ Xtime(a2 ^ a3);
+                s[o + 3] ^= xr ^ Xtime(a3 ^ a0);
+            }
+        }
+        add_rk(round);
+    }
+    return s;
+}
+
+void Gf128Mul(std::array<std::uint8_t, 16>& x, const std::array<std::uint8_t, 16>& y) {
+    std::array<std::uint8_t, 16> z{};
+    std::array<std::uint8_t, 16> v = y;
+    for (std::size_t byte = 0; byte < 16; ++byte) {
+        for (int bit = 7; bit >= 0; --bit) {
+            if ((x[byte] >> bit) & 1u) {
+                for (std::size_t k = 0; k < 16; ++k) {
+                    z[k] ^= v[k];
+                }
+            }
+            const bool lsb = (v[15] & 1u) != 0;
+            for (int k = 15; k > 0; --k) {
+                v[k] = static_cast<std::uint8_t>((v[k] >> 1) | ((v[k - 1] & 1u) << 7));
+            }
+            v[0] >>= 1;
+            if (lsb) {
+                v[0] ^= 0xE1u;
+            }
+        }
+    }
+    x = z;
+}
+
+void GhashUpdate(std::array<std::uint8_t, 16>& acc,
+                 const std::array<std::uint8_t, 16>& h,
+                 std::span<const std::uint8_t> data) {
+    std::size_t off = 0;
+    while (off < data.size()) {
+        const std::size_t take = std::min<std::size_t>(16, data.size() - off);
+        for (std::size_t i = 0; i < take; ++i) {
+            acc[i] ^= data[off + i];
+        }
+        Gf128Mul(acc, h);
+        off += take;
+    }
+}
+
+std::array<std::uint8_t, 16> ComputeJ0(const std::array<std::uint8_t, 16>& h,
+                                       std::span<const std::uint8_t> iv) {
+    std::array<std::uint8_t, 16> j0{};
+    if (iv.size() == 12) {
+        std::memcpy(j0.data(), iv.data(), 12);
+        j0[15] = 1;
+        return j0;
+    }
+    GhashUpdate(j0, h, iv);
+    std::array<std::uint8_t, 16> len_block{};
+    const std::uint64_t iv_bits = static_cast<std::uint64_t>(iv.size()) * 8ULL;
+    for (int i = 0; i < 8; ++i) {
+        len_block[8 + i] = static_cast<std::uint8_t>((iv_bits >> ((7 - i) * 8)) & 0xFFu);
+    }
+    GhashUpdate(j0, h, len_block);
+    return j0;
+}
+
+void Inc32(std::array<std::uint8_t, 16>& ctr) {
+    for (int i = 15; i >= 12; --i) {
+        if (++ctr[static_cast<std::size_t>(i)] != 0) {
+            break;
+        }
+    }
+}
+
+void GctrCrypt(const std::array<std::uint8_t, 176>& rk,
+               const std::array<std::uint8_t, 16>& icb,
+               std::span<const std::uint8_t> in,
+               std::vector<std::uint8_t>& out) {
+    out.resize(in.size());
+    std::array<std::uint8_t, 16> cb = icb;
+    std::size_t off = 0;
+    while (off < in.size()) {
+        const auto ks = Aes128EncryptBlock(rk, cb);
+        Inc32(cb);
+        const std::size_t take = std::min<std::size_t>(16, in.size() - off);
+        for (std::size_t i = 0; i < take; ++i) {
+            out[off + i] = in[off + i] ^ ks[i];
+        }
+        off += take;
+    }
+}
+
+// --- nanors GF(256) Vandermonde RS tables (0x11D primitive polynomial) ---------------------------
+
+struct NanoRsGfTables {
+    std::array<std::uint8_t, 512> exp{};
+    std::array<std::uint8_t, 256> log{};
+    std::array<std::uint8_t, 256> inv{};
+
+    NanoRsGfTables() {
+        int x = 1;
+        for (int i = 0; i < 255; ++i) {
+            exp[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(x);
+            log[static_cast<std::size_t>(x)] = static_cast<std::uint8_t>(i);
+            x <<= 1;
+            if (x & 0x100) {
+                x ^= 0x11D;
+            }
+        }
+        for (int i = 255; i < 512; ++i) {
+            exp[static_cast<std::size_t>(i)] = exp[static_cast<std::size_t>(i - 255)];
+        }
+        inv[0] = 0;
+        for (int a = 1; a < 256; ++a) {
+            inv[static_cast<std::size_t>(a)] = exp[255u - static_cast<std::size_t>(log[a])];
+        }
+    }
+};
+
+const NanoRsGfTables& RsGf() {
+    static const NanoRsGfTables t;
+    return t;
+}
+
+std::uint8_t RsMul(std::uint8_t a, std::uint8_t b) {
+    if (a == 0 || b == 0) {
+        return 0;
+    }
+    const auto& t = RsGf();
+    return t.exp[static_cast<std::size_t>(t.log[a]) + static_cast<std::size_t>(t.log[b])];
+}
+
+// Matches nanors/rs.c: p[j * ds + i] = GF2_8_INV[(ps + i) ^ j]
+std::uint8_t NanoRsCoeff(std::size_t parity_count, std::size_t parity_row, std::size_t data_col) {
+    const auto idx = static_cast<std::uint8_t>((parity_count + data_col) ^ parity_row);
+    return RsGf().inv[idx];
+}
+
+void RsMulAdd(std::vector<std::uint8_t>& dst, const std::vector<std::uint8_t>& src, std::uint8_t coeff) {
+    if (coeff == 0 || src.empty()) {
+        return;
+    }
+    const std::size_t n = std::min(dst.size(), src.size());
+    if (coeff == 1) {
+        for (std::size_t i = 0; i < n; ++i) {
+            dst[i] ^= src[i];
+        }
+        return;
+    }
+    const auto& t = RsGf();
+    const std::size_t log_c = t.log[coeff];
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint8_t s = src[i];
+        if (s != 0) {
+            dst[i] ^= t.exp[static_cast<std::size_t>(t.log[s]) + log_c];
+        }
+    }
+}
+
+bool InvertRsMatrix(std::vector<std::vector<std::uint8_t>>& mat) {
+    const std::size_t n = mat.size();
+    std::vector<std::vector<std::uint8_t>> inv(n, std::vector<std::uint8_t>(n, 0));
+    for (std::size_t i = 0; i < n; ++i) {
+        inv[i][i] = 1;
+    }
+    const auto& t = RsGf();
+    for (std::size_t col = 0; col < n; ++col) {
+        std::size_t pivot = col;
+        while (pivot < n && mat[pivot][col] == 0) {
+            ++pivot;
+        }
+        if (pivot == n) {
+            return false;
+        }
+        if (pivot != col) {
+            std::swap(mat[pivot], mat[col]);
+            std::swap(inv[pivot], inv[col]);
+        }
+        const std::uint8_t inv_diag = t.inv[mat[col][col]];
+        for (std::size_t j = 0; j < n; ++j) {
+            mat[col][j] = RsMul(mat[col][j], inv_diag);
+            inv[col][j] = RsMul(inv[col][j], inv_diag);
+        }
+        for (std::size_t row = 0; row < n; ++row) {
+            if (row == col || mat[row][col] == 0) {
+                continue;
+            }
+            const std::uint8_t f = mat[row][col];
+            for (std::size_t j = 0; j < n; ++j) {
+                mat[row][j] ^= RsMul(f, mat[col][j]);
+                inv[row][j] ^= RsMul(f, inv[col][j]);
+            }
+        }
+    }
+    mat = std::move(inv);
+    return true;
+}
+
+// --- RTSP client helpers ------------------------------------------------------------------------
+
+struct RtspEndpoint {
+    std::string host;
+    std::uint16_t port = 48010;
+};
+
+RtspEndpoint ParseRtspEndpoint(std::string_view url, const std::string& fallback_host) {
+    RtspEndpoint ep;
+    ep.host = fallback_host;
+    std::string_view rest = url;
+    if (const std::size_t scheme = rest.find("://"); scheme != std::string_view::npos) {
+        rest = rest.substr(scheme + 3);
+    }
+    if (const std::size_t slash = rest.find('/'); slash != std::string_view::npos) {
+        rest = rest.substr(0, slash);
+    }
+    if (!rest.empty() && rest.front() == '[') {
+        if (const std::size_t close = rest.find(']'); close != std::string_view::npos) {
+            ep.host = std::string(rest.substr(1, close - 1));
+            if (close + 1 < rest.size() && rest[close + 1] == ':') {
+                const int p = std::atoi(std::string(rest.substr(close + 2)).c_str());
+                if (p > 0 && p <= 65535) {
+                    ep.port = static_cast<std::uint16_t>(p);
+                }
+            }
+        }
+        return ep;
+    }
+    if (const std::size_t colon = rest.rfind(':'); colon != std::string_view::npos) {
+        const std::string h(rest.substr(0, colon));
+        if (!h.empty()) {
+            ep.host = h;
+        }
+        const int p = std::atoi(std::string(rest.substr(colon + 1)).c_str());
+        if (p > 0 && p <= 65535) {
+            ep.port = static_cast<std::uint16_t>(p);
+        }
+    } else if (!rest.empty()) {
+        ep.host = std::string(rest);
+    }
+    return ep;
+}
+
+std::uint16_t ParseServerPortFromTransport(std::string_view transport, std::uint16_t fallback) {
+    const std::string low = ToLower(transport);
+    const std::size_t pos = low.find("server_port=");
+    if (pos == std::string::npos) {
+        return fallback;
+    }
+    const int p = std::atoi(low.c_str() + pos + 12);
+    return (p > 0 && p <= 65535) ? static_cast<std::uint16_t>(p) : fallback;
+}
+
+std::string CleanRtspSessionId(std::string_view raw) {
+    const std::size_t semi = raw.find(';');
+    return Trim(semi == std::string_view::npos ? raw : raw.substr(0, semi));
+}
+
+} // namespace
+
+// --- Public Wire Protocol Helpers ---------------------------------------------------------------
+
+bool Aes128GcmEncrypt(std::span<const std::uint8_t> key16,
+                      std::span<const std::uint8_t> iv,
+                      std::span<const std::uint8_t> plaintext,
+                      std::array<std::uint8_t, 16>& out_tag,
+                      std::vector<std::uint8_t>& out_ciphertext) {
+    if (key16.size() != 16 || iv.empty()) {
+        return false;
+    }
+    const auto rk = ExpandAes128Key(key16);
+    const std::array<std::uint8_t, 16> zero_block{};
+    const auto h = Aes128EncryptBlock(rk, zero_block);
+    const auto j0 = ComputeJ0(h, iv);
+    auto cb1 = j0;
+    Inc32(cb1);
+    GctrCrypt(rk, cb1, plaintext, out_ciphertext);
+
+    std::array<std::uint8_t, 16> s{};
+    GhashUpdate(s, h, out_ciphertext);
+    std::array<std::uint8_t, 16> len_block{};
+    const std::uint64_t c_bits = static_cast<std::uint64_t>(out_ciphertext.size()) * 8ULL;
+    for (int i = 0; i < 8; ++i) {
+        len_block[8 + i] = static_cast<std::uint8_t>((c_bits >> ((7 - i) * 8)) & 0xFFu);
+    }
+    GhashUpdate(s, h, len_block);
+
+    const auto enc_j0 = Aes128EncryptBlock(rk, j0);
+    for (std::size_t i = 0; i < 16; ++i) {
+        out_tag[i] = s[i] ^ enc_j0[i];
+    }
+    return true;
+}
+
+bool Aes128GcmDecrypt(std::span<const std::uint8_t> key16,
+                      std::span<const std::uint8_t> iv,
+                      std::span<const std::uint8_t> ciphertext,
+                      std::span<const std::uint8_t> tag16,
+                      std::vector<std::uint8_t>& out_plaintext) {
+    if (key16.size() != 16 || iv.empty() || tag16.size() != 16) {
+        return false;
+    }
+    const auto rk = ExpandAes128Key(key16);
+    const std::array<std::uint8_t, 16> zero_block{};
+    const auto h = Aes128EncryptBlock(rk, zero_block);
+    const auto j0 = ComputeJ0(h, iv);
+
+    std::array<std::uint8_t, 16> s{};
+    GhashUpdate(s, h, ciphertext);
+    std::array<std::uint8_t, 16> len_block{};
+    const std::uint64_t c_bits = static_cast<std::uint64_t>(ciphertext.size()) * 8ULL;
+    for (int i = 0; i < 8; ++i) {
+        len_block[8 + i] = static_cast<std::uint8_t>((c_bits >> ((7 - i) * 8)) & 0xFFu);
+    }
+    GhashUpdate(s, h, len_block);
+
+    const auto enc_j0 = Aes128EncryptBlock(rk, j0);
+    std::uint8_t diff = 0;
+    for (std::size_t i = 0; i < 16; ++i) {
+        diff |= static_cast<std::uint8_t>((s[i] ^ enc_j0[i]) ^ tag16[i]);
+    }
+    if (diff != 0) {
+        return false;
+    }
+    auto cb1 = j0;
+    Inc32(cb1);
+    GctrCrypt(rk, cb1, ciphertext, out_plaintext);
+    return true;
+}
+
+std::vector<std::uint8_t> BuildSsPingPacket(std::string_view ping_payload_16,
+                                            std::uint32_t sequence_number) {
+    if (ping_payload_16.empty()) {
+        return {0x50, 0x49, 0x4E, 0x47}; // Legacy "PING"
+    }
+    std::vector<std::uint8_t> pkt(20, 0);
+    const std::size_t copy_n = std::min<std::size_t>(16, ping_payload_16.size());
+    std::memcpy(pkt.data(), ping_payload_16.data(), copy_n);
+    pkt[16] = static_cast<std::uint8_t>((sequence_number >> 24) & 0xFFu);
+    pkt[17] = static_cast<std::uint8_t>((sequence_number >> 16) & 0xFFu);
+    pkt[18] = static_cast<std::uint8_t>((sequence_number >> 8) & 0xFFu);
+    pkt[19] = static_cast<std::uint8_t>(sequence_number & 0xFFu);
+    return pkt;
+}
+
+Result<RtspResponse> SendRtspTransaction(const std::string& host,
+                                         std::uint16_t port,
+                                         std::string_view request,
+                                         int timeout_ms) {
+    const int effective_timeout = std::max(100, timeout_ms);
+    auto sock_res = pal::net::ConnectTcp(host, port, effective_timeout);
+    if (!sock_res) {
+        return Status::Fail("RTSP connect failed: " + sock_res.error());
+    }
+    auto sock = sock_res.take();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(effective_timeout);
+
+    auto remaining_ms = [&] {
+        return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    deadline - std::chrono::steady_clock::now())
+                                    .count());
+    };
+
+    sock->SetTimeoutMs(effective_timeout);
+    if (!sock->SendText(request)) {
+        sock->Close();
+        return Status::Fail("Failed to send RTSP request.");
+    }
+
+    std::string rx_buf;
+    std::array<std::uint8_t, 4096> chunk{};
+    std::size_t hdr_end = std::string::npos;
+    while ((hdr_end = rx_buf.find("\r\n\r\n")) == std::string::npos) {
+        const int rem = remaining_ms();
+        if (rem <= 0) {
+            sock->Close();
+            return Status::Fail("Timed out reading RTSP response headers.");
+        }
+        sock->SetTimeoutMs(rem);
+        const long got = sock->Receive(chunk);
+        if (got <= 0) {
+            sock->Close();
+            return Status::Fail(got == 0 ? "Timed out reading RTSP response."
+                                         : "Connection closed while reading RTSP response.");
+        }
+        rx_buf.append(reinterpret_cast<const char*>(chunk.data()), static_cast<std::size_t>(got));
+        if (rx_buf.size() > 256 * 1024) {
+            sock->Close();
+            return Status::Fail("RTSP response exceeded size limit.");
+        }
+    }
+
+    auto parsed = ParseRtspResponse(std::string_view(rx_buf.data(), hdr_end + 4));
+    if (!parsed) {
+        sock->Close();
+        return parsed.status();
+    }
+
+    const std::size_t body_start = hdr_end + 4;
+    const auto cl_it = parsed->headers.find("content-length");
+    if (cl_it != parsed->headers.end()) {
+        char* end = nullptr;
+        const unsigned long long cl_val = std::strtoull(cl_it->second.c_str(), &end, 10);
+        const std::size_t content_len =
+            (end != cl_it->second.c_str())
+                ? static_cast<std::size_t>(std::min<unsigned long long>(cl_val, 256ULL * 1024ULL))
+                : 0u;
+        const std::size_t total_len = body_start + content_len;
+        while (rx_buf.size() < total_len) {
+            const int rem = remaining_ms();
+            if (rem <= 0) {
+                sock->Close();
+                return Status::Fail("Timed out reading RTSP body.");
+            }
+            sock->SetTimeoutMs(rem);
+            const long got = sock->Receive(chunk);
+            if (got <= 0) {
+                sock->Close();
+                return Status::Fail(got == 0 ? "Timed out reading RTSP body."
+                                             : "Connection closed while reading RTSP body.");
+            }
+            rx_buf.append(reinterpret_cast<const char*>(chunk.data()), static_cast<std::size_t>(got));
+        }
+        parsed->body = rx_buf.substr(body_start, content_len);
+    } else {
+        // Apollo closes the TCP socket after every RTSP response and omits Content-Length.
+        // Read until clean EOF or a short idle window if the peer keeps the socket open.
+        const auto ct_it = parsed->headers.find("content-type");
+        const bool is_sdp = ct_it != parsed->headers.end() &&
+                            ToLower(ct_it->second).find("application/sdp") != std::string::npos;
+        const int idle_slice_ms = is_sdp ? 200 : 100;
+        while (rx_buf.size() < 256 * 1024) {
+            const int rem = remaining_ms();
+            if (rem <= 0) {
+                break;
+            }
+            sock->SetTimeoutMs(std::min(rem, idle_slice_ms));
+            const long got = sock->Receive(chunk);
+            if (got <= 0) {
+                break;
+            }
+            rx_buf.append(reinterpret_cast<const char*>(chunk.data()), static_cast<std::size_t>(got));
+        }
+        parsed->body = rx_buf.substr(body_start);
+    }
+
+    sock->Close();
+    return parsed;
+}
+
+std::vector<std::uint8_t> BuildEncryptedControlMessage(std::span<const std::uint8_t> key16,
+                                                       std::uint32_t seq,
+                                                       std::uint16_t ptype,
+                                                       std::span<const std::uint8_t> payload,
+                                                       bool enc_v2) {
+    std::vector<std::uint8_t> pt;
+    pt.reserve(4 + payload.size());
+    AppendLe16(pt, ptype);
+    AppendLe16(pt, static_cast<std::uint16_t>(payload.size()));
+    pt.insert(pt.end(), payload.begin(), payload.end());
+
+    std::vector<std::uint8_t> iv;
+    if (enc_v2) {
+        iv.assign(12, 0);
+        iv[0] = static_cast<std::uint8_t>(seq & 0xFFu);
+        iv[1] = static_cast<std::uint8_t>((seq >> 8) & 0xFFu);
+        iv[2] = static_cast<std::uint8_t>((seq >> 16) & 0xFFu);
+        iv[3] = static_cast<std::uint8_t>((seq >> 24) & 0xFFu);
+        iv[10] = 'C';
+        iv[11] = 'C';
+    } else {
+        iv.assign(16, 0);
+        iv[0] = static_cast<std::uint8_t>(seq & 0xFFu);
+        iv[1] = static_cast<std::uint8_t>((seq >> 8) & 0xFFu);
+        iv[2] = static_cast<std::uint8_t>((seq >> 16) & 0xFFu);
+        iv[3] = static_cast<std::uint8_t>((seq >> 24) & 0xFFu);
+    }
+
+    std::array<std::uint8_t, 16> tag{};
+    std::vector<std::uint8_t> ct;
+    if (!Aes128GcmEncrypt(key16, iv, pt, tag, ct)) {
+        return {};
+    }
+
+    std::vector<std::uint8_t> out;
+    out.reserve(8 + 16 + ct.size());
+    AppendLe16(out, 0x0001u); // control_encrypted_t::encryptedHeaderType
+    AppendLe16(out, static_cast<std::uint16_t>(4 + 16 + ct.size()));
+    AppendLe32(out, seq);
+    out.insert(out.end(), tag.begin(), tag.end());
+    out.insert(out.end(), ct.begin(), ct.end());
+    return out;
+}
+
+std::vector<std::uint8_t> BuildEnetConnectPacket(std::uint32_t connect_id,
+                                                 std::uint32_t connect_data,
+                                                 std::uint16_t sent_time_ms,
+                                                 std::uint16_t outgoing_peer_id) {
+    std::vector<std::uint8_t> pkt;
+    pkt.reserve(52);
+    // ENetProtocolHeader: peerID = 0x0FFF | SENT_TIME(0x8000)
+    AppendBe16(pkt, 0x8FFFu);
+    AppendBe16(pkt, sent_time_ms);
+    // ENetProtocolConnect (48 bytes)
+    pkt.push_back(0x82u); // ENET_PROTOCOL_COMMAND_CONNECT | ACKNOWLEDGE
+    pkt.push_back(0xFFu); // channelID
+    AppendBe16(pkt, 1);   // reliableSequenceNumber
+    AppendBe16(pkt, outgoing_peer_id);
+    pkt.push_back(0xFFu); // incomingSessionID
+    pkt.push_back(0xFFu); // outgoingSessionID
+    AppendBe32(pkt, 1400);  // mtu
+    AppendBe32(pkt, 32768); // windowSize
+    AppendBe32(pkt, 2);     // channelCount
+    AppendBe32(pkt, 0);     // incomingBandwidth
+    AppendBe32(pkt, 0);     // outgoingBandwidth
+    AppendBe32(pkt, 5000);  // packetThrottleInterval
+    AppendBe32(pkt, 2);     // packetThrottleAcceleration
+    AppendBe32(pkt, 2);     // packetThrottleDeceleration
+    AppendBe32(pkt, connect_id);
+    AppendBe32(pkt, connect_data);
+    return pkt;
+}
+
+bool ParseEnetVerifyConnect(std::span<const std::uint8_t> datagram, EnetVerifyConnectInfo& out) {
+    if (datagram.size() < 2) {
+        return false;
+    }
+    const std::uint16_t peer_field = ReadBe16(datagram, 0);
+    const bool has_sent_time = (peer_field & 0x8000u) != 0;
+    const std::size_t hdr_size = has_sent_time ? 4u : 2u;
+    if (datagram.size() < hdr_size + 44u) {
+        return false;
+    }
+    out.header_sent_time = has_sent_time ? ReadBe16(datagram, 2) : 0;
+    const auto cmd = datagram.subspan(hdr_size);
+    if ((cmd[0] & 0x0Fu) != 3u) { // ENET_PROTOCOL_COMMAND_VERIFY_CONNECT
+        return false;
+    }
+    out.reliable_seq = ReadBe16(cmd, 2);
+    out.server_peer_id = ReadBe16(cmd, 4);
+    out.incoming_session_id = cmd[6];
+    out.outgoing_session_id = cmd[7];
+    out.connect_id = ReadBe32(cmd, 40);
+    return true;
+}
+
+std::vector<std::uint8_t> BuildEnetAckPacket(std::uint16_t server_peer_id,
+                                             std::uint8_t outgoing_session_id,
+                                             std::uint8_t channel_id,
+                                             std::uint16_t recv_reliable_seq,
+                                             std::uint16_t recv_sent_time,
+                                             std::uint16_t sent_time_ms) {
+    std::vector<std::uint8_t> pkt;
+    pkt.reserve(12);
+    const std::uint16_t peer_hdr = static_cast<std::uint16_t>(
+        0x8000u | ((static_cast<std::uint16_t>(outgoing_session_id) & 0x03u) << 12) |
+        (server_peer_id & 0x0FFFu));
+    AppendBe16(pkt, peer_hdr);
+    AppendBe16(pkt, sent_time_ms);
+    pkt.push_back(0x01u); // ENET_PROTOCOL_COMMAND_ACKNOWLEDGE
+    pkt.push_back(channel_id);
+    AppendBe16(pkt, 0);
+    AppendBe16(pkt, recv_reliable_seq);
+    AppendBe16(pkt, recv_sent_time);
+    return pkt;
+}
+
+std::vector<std::uint8_t> BuildEnetSendReliablePacket(std::uint16_t server_peer_id,
+                                                      std::uint8_t outgoing_session_id,
+                                                      std::uint8_t channel_id,
+                                                      std::uint16_t reliable_seq,
+                                                      std::uint16_t sent_time_ms,
+                                                      std::span<const std::uint8_t> data) {
+    std::vector<std::uint8_t> pkt;
+    pkt.reserve(10 + data.size());
+    const std::uint16_t peer_hdr = static_cast<std::uint16_t>(
+        0x8000u | ((static_cast<std::uint16_t>(outgoing_session_id) & 0x03u) << 12) |
+        (server_peer_id & 0x0FFFu));
+    AppendBe16(pkt, peer_hdr);
+    AppendBe16(pkt, sent_time_ms);
+    pkt.push_back(0x86u); // ENET_PROTOCOL_COMMAND_SEND_RELIABLE | ACKNOWLEDGE
+    pkt.push_back(channel_id);
+    AppendBe16(pkt, reliable_seq);
+    AppendBe16(pkt, static_cast<std::uint16_t>(data.size()));
+    pkt.insert(pkt.end(), data.begin(), data.end());
+    return pkt;
+}
+
+std::vector<std::uint8_t> BuildEnetPingPacket(std::uint16_t server_peer_id,
+                                              std::uint8_t outgoing_session_id,
+                                              std::uint16_t reliable_seq,
+                                              std::uint16_t sent_time_ms) {
+    std::vector<std::uint8_t> pkt;
+    pkt.reserve(8);
+    const std::uint16_t peer_hdr = static_cast<std::uint16_t>(
+        0x8000u | ((static_cast<std::uint16_t>(outgoing_session_id) & 0x03u) << 12) |
+        (server_peer_id & 0x0FFFu));
+    AppendBe16(pkt, peer_hdr);
+    AppendBe16(pkt, sent_time_ms);
+    pkt.push_back(0x85u); // ENET_PROTOCOL_COMMAND_PING | ACKNOWLEDGE
+    pkt.push_back(0xFFu);
+    AppendBe16(pkt, reliable_seq);
+    return pkt;
+}
+
+std::vector<std::uint8_t> BuildEnetDisconnectPacket(std::uint16_t server_peer_id,
+                                                    std::uint8_t outgoing_session_id,
+                                                    std::uint16_t reliable_seq,
+                                                    std::uint16_t sent_time_ms) {
+    std::vector<std::uint8_t> pkt;
+    pkt.reserve(12);
+    const std::uint16_t peer_hdr = static_cast<std::uint16_t>(
+        0x8000u | ((static_cast<std::uint16_t>(outgoing_session_id) & 0x03u) << 12) |
+        (server_peer_id & 0x0FFFu));
+    AppendBe16(pkt, peer_hdr);
+    AppendBe16(pkt, sent_time_ms);
+    pkt.push_back(0x84u); // ENET_PROTOCOL_COMMAND_DISCONNECT | ACKNOWLEDGE
+    pkt.push_back(0xFFu);
+    AppendBe16(pkt, reliable_seq);
+    AppendBe32(pkt, 0);
+    return pkt;
+}
+
+bool ParseApolloVideoPacket(std::span<const std::uint8_t> datagram, ParsedVideoPacket& out) {
+    if (datagram.size() < 12) {
+        return false;
+    }
+    const std::uint8_t rtp_hdr = datagram[0];
+    const std::size_t rtp_size = (rtp_hdr & 0x10u) ? 16u : 12u; // FLAG_EXTENSION = 0x10
+    if (datagram.size() < rtp_size + 16u) {
+        return false;
+    }
+    out.rtp_header_size = rtp_size;
+    out.rtp_sequence = ReadBe16(datagram, 2);
+    out.rtp_timestamp_90khz = ReadBe32(datagram, 4);
+
+    const auto nv = datagram.subspan(rtp_size, 16);
+    out.stream_packet_index = ReadLe32(nv, 0);
+    out.frame_index = ReadLe32(nv, 4);
+    out.flags = nv[8];
+    out.extra_flags = nv[9];
+    out.fec_block_index = static_cast<std::uint8_t>((nv[11] >> 4) & 0x03u);
+    out.fec_block_count = static_cast<std::uint8_t>(((nv[11] >> 6) & 0x03u) + 1u);
+
+    const std::uint32_t fec_info = ReadLe32(nv, 12);
+    out.fec_shard_index = static_cast<std::uint16_t>((fec_info >> 12) & 0x3FFu);
+    out.fec_data_shards = static_cast<std::uint16_t>((fec_info >> 22) & 0x3FFu);
+    out.fec_percentage = static_cast<std::uint8_t>((fec_info >> 4) & 0xFFu);
+    if (out.fec_data_shards == 0) {
+        out.fec_data_shards = 1;
+        out.fec_shard_index = 0;
+    }
+    out.fec_parity_shards = out.fec_percentage > 0
+                                ? static_cast<std::uint16_t>((out.fec_data_shards * out.fec_percentage + 99u) / 100u)
+                                : 0;
+    out.raw_shard = datagram;
+    out.payload = datagram.subspan(rtp_size + 16u);
+    return true;
+}
+
+bool ParseApolloFrameHeader(std::span<const std::uint8_t> payload,
+                            ParsedFrameHeader& out,
+                            int app_version_minor) {
+    if (payload.size() < 8) {
+        return false;
+    }
+    out.header_type = payload[0];
+    out.processing_latency_tenth_ms = ReadLe16(payload, 1);
+    out.frame_type = payload[3];
+    out.last_payload_len = ReadLe16(payload, 4);
+    if (out.header_type == 0x01u) {
+        out.header_size = 8;
+    } else if (out.header_type == 0x81u) {
+        out.header_size = app_version_minor >= 450 ? 44u : (app_version_minor >= 446 ? 41u : 24u);
+    } else {
+        return false;
+    }
+    return payload.size() >= out.header_size;
+}
+
+std::vector<std::vector<std::uint8_t>> EncodeNanoRsParity(
+    const std::vector<std::vector<std::uint8_t>>& data_shards,
+    std::size_t parity_count) {
+    const std::size_t k = data_shards.size();
+    if (k == 0 || parity_count == 0 || k + parity_count > 255) {
+        return {};
+    }
+    std::size_t shard_size = 0;
+    for (const auto& s : data_shards) {
+        shard_size = std::max(shard_size, s.size());
+    }
+    std::vector<std::vector<std::uint8_t>> parity(parity_count, std::vector<std::uint8_t>(shard_size, 0));
+    for (std::size_t r = 0; r < parity_count; ++r) {
+        for (std::size_t c = 0; c < k; ++c) {
+            RsMulAdd(parity[r], data_shards[c], NanoRsCoeff(parity_count, r, c));
+        }
+    }
+    return parity;
+}
+
+bool RecoverNanoRsDataShards(std::vector<std::vector<std::uint8_t>>& data_shards,
+                             std::vector<bool>& data_present,
+                             const std::vector<std::vector<std::uint8_t>>& parity_shards,
+                             const std::vector<bool>& parity_present) {
+    const std::size_t k = data_shards.size();
+    const std::size_t m = parity_shards.size();
+    if (k == 0 || data_present.size() != k || parity_present.size() != m || k + m > 255) {
+        return false;
+    }
+    std::vector<std::size_t> missing;
+    std::vector<std::size_t> present;
+    std::size_t shard_size = 0;
+    for (std::size_t c = 0; c < k; ++c) {
+        if (data_present[c]) {
+            present.push_back(c);
+            shard_size = std::max(shard_size, data_shards[c].size());
+        } else {
+            missing.push_back(c);
+        }
+    }
+    if (missing.empty()) {
+        return true;
+    }
+    std::vector<std::size_t> usable_parity;
+    for (std::size_t r = 0; r < m && usable_parity.size() < missing.size(); ++r) {
+        if (parity_present[r]) {
+            usable_parity.push_back(r);
+            shard_size = std::max(shard_size, parity_shards[r].size());
+        }
+    }
+    if (usable_parity.size() < missing.size()) {
+        return false;
+    }
+    const std::size_t n = missing.size();
+    std::vector<std::vector<std::uint8_t>> rhs(n, std::vector<std::uint8_t>(shard_size, 0));
+    std::vector<std::vector<std::uint8_t>> sub(n, std::vector<std::uint8_t>(n, 0));
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t p_row = usable_parity[i];
+        std::copy(parity_shards[p_row].begin(), parity_shards[p_row].end(), rhs[i].begin());
+        for (const std::size_t c : present) {
+            RsMulAdd(rhs[i], data_shards[c], NanoRsCoeff(m, p_row, c));
+        }
+        for (std::size_t j = 0; j < n; ++j) {
+            sub[i][j] = NanoRsCoeff(m, p_row, missing[j]);
+        }
+    }
+    if (!InvertRsMatrix(sub)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t target = missing[i];
+        data_shards[target].assign(shard_size, 0);
+        for (std::size_t j = 0; j < n; ++j) {
+            RsMulAdd(data_shards[target], rhs[j], sub[i][j]);
+        }
+        data_present[target] = true;
+    }
+    return true;
+}
+
+// --- ApolloVideoDepacketizer --------------------------------------------------------------------
+
+ApolloVideoDepacketizer::ApolloVideoDepacketizer(Codec codec, std::uint32_t max_reorder_frames)
+    : codec_(codec), max_reorder_frames_(std::max<std::uint32_t>(1, max_reorder_frames)) {}
+
+void ApolloVideoDepacketizer::SetCodec(Codec codec) {
+    codec_ = codec;
+}
+
+void ApolloVideoDepacketizer::Reset() {
+    has_last_emitted_ = false;
+    last_emitted_frame_ = 0;
+    highest_frame_seen_ = 0;
+    frames_.clear();
+    stats_ = {};
+}
+
+bool ApolloVideoDepacketizer::TryCompleteBlock(BlockSlot& blk) {
+    if (blk.completed) {
+        return true;
+    }
+    if (blk.data_received == blk.data_count) {
+        blk.completed = true;
+        return true;
+    }
+    const std::size_t missing = blk.data_count - blk.data_received;
+    if (missing <= blk.parity_received &&
+        RecoverNanoRsDataShards(blk.data_shards, blk.data_present, blk.parity_shards, blk.parity_present)) {
+        blk.completed = true;
+        blk.recovered = true;
+        blk.recovered_count = static_cast<int>(missing);
+        stats_.packets_recovered_fec += missing;
+        return true;
+    }
+    return false;
+}
+
+bool ApolloVideoDepacketizer::TryEmitFrame(FrameAssembly& fa, DepacketizedFrame& out) {
+    if (fa.blocks.size() < fa.block_count) {
+        return false;
+    }
+    for (std::uint8_t b = 0; b < fa.block_count; ++b) {
+        auto it = fa.blocks.find(b);
+        if (it == fa.blocks.end() || !TryCompleteBlock(it->second)) {
+            return false;
+        }
+    }
+
+    auto& b0 = fa.blocks.at(0);
+    if (b0.data_shards.empty()) {
+        return false;
+    }
+    const std::size_t hdr_offset0 = b0.rtp_header_size + 16u;
+    if (b0.data_shards[0].size() <= hdr_offset0) {
+        return false;
+    }
+    const std::span<const std::uint8_t> payload0(
+        b0.data_shards[0].data() + hdr_offset0, b0.data_shards[0].size() - hdr_offset0);
+    ParsedFrameHeader fhdr{};
+    if (!ParseApolloFrameHeader(payload0, fhdr)) {
+        return false;
+    }
+
+    out = {};
+    out.frame_index = fa.frame_index;
+    out.timestamp_us = fa.timestamp_us;
+    out.host_latency_tenth_ms = fhdr.processing_latency_tenth_ms;
+    out.is_idr = (fhdr.frame_type == 2);
+
+    std::size_t total_data_shards = 0;
+    for (std::uint8_t b = 0; b < fa.block_count; ++b) {
+        const auto& blk = fa.blocks.at(b);
+        total_data_shards += blk.data_shards.size();
+        if (blk.recovered) {
+            out.recovered_via_fec = true;
+            out.recovered_shards += blk.recovered_count;
+        }
+    }
+
+    std::size_t seen_shard = 0;
+    for (std::uint8_t b = 0; b < fa.block_count; ++b) {
+        const auto& blk = fa.blocks.at(b);
+        const std::size_t base_off = blk.rtp_header_size + 16u;
+        for (std::size_t s = 0; s < blk.data_shards.size(); ++s) {
+            const auto& shard = blk.data_shards[s];
+            std::size_t start = base_off;
+            if (b == 0 && s == 0) {
+                start += fhdr.header_size;
+            }
+            if (start >= shard.size()) {
+                ++seen_shard;
+                continue;
+            }
+            std::size_t len = shard.size() - start;
+            const bool is_last_shard = (seen_shard + 1 == total_data_shards);
+            if (is_last_shard && fhdr.last_payload_len > 0) {
+                if (total_data_shards == 1) {
+                    if (fhdr.last_payload_len > fhdr.header_size) {
+                        len = std::min<std::size_t>(len, fhdr.last_payload_len - fhdr.header_size);
+                    }
+                } else {
+                    len = std::min<std::size_t>(len, fhdr.last_payload_len);
+                }
+            }
+            out.bitstream.insert(out.bitstream.end(), shard.begin() + static_cast<std::ptrdiff_t>(start),
+                                 shard.begin() + static_cast<std::ptrdiff_t>(start + len));
+            ++seen_shard;
+        }
+    }
+
+    ++stats_.frames_completed;
+    has_last_emitted_ = true;
+    last_emitted_frame_ = fa.frame_index;
+    return !out.bitstream.empty();
+}
+
+std::vector<DepacketizedFrame> ApolloVideoDepacketizer::PushDatagram(
+    std::span<const std::uint8_t> datagram,
+    bool& out_needs_idr) {
+    out_needs_idr = false;
+    std::vector<DepacketizedFrame> emitted;
+
+    ParsedVideoPacket pkt{};
+    if (!ParseApolloVideoPacket(datagram, pkt)) {
+        return emitted;
+    }
+    if (pkt.fec_data_shards == 0 ||
+        static_cast<std::size_t>(pkt.fec_data_shards) + pkt.fec_parity_shards > 255u ||
+        pkt.fec_shard_index >= pkt.fec_data_shards + pkt.fec_parity_shards) {
+        return emitted;
+    }
+
+    ++stats_.packets_received;
+    if (has_last_emitted_ && pkt.frame_index <= last_emitted_frame_) {
+        return emitted;
+    }
+    if (pkt.frame_index > highest_frame_seen_) {
+        highest_frame_seen_ = pkt.frame_index;
+    }
+
+    auto [f_it, f_ins] = frames_.try_emplace(pkt.frame_index);
+    FrameAssembly& fa = f_it->second;
+    if (f_ins) {
+        fa.frame_index = pkt.frame_index;
+        fa.timestamp_us = (static_cast<std::uint64_t>(pkt.rtp_timestamp_90khz) * 1000ULL) / 90ULL;
+        fa.block_count = std::max<std::uint8_t>(1, pkt.fec_block_count);
+    }
+
+    auto [b_it, b_ins] = fa.blocks.try_emplace(pkt.fec_block_index);
+    BlockSlot& blk = b_it->second;
+    if (b_ins) {
+        blk.data_count = pkt.fec_data_shards;
+        blk.parity_count = pkt.fec_parity_shards;
+        blk.rtp_header_size = pkt.rtp_header_size;
+        blk.data_shards.resize(blk.data_count);
+        blk.data_present.assign(blk.data_count, false);
+        blk.parity_shards.resize(blk.parity_count);
+        blk.parity_present.assign(blk.parity_count, false);
+    }
+
+    if (pkt.fec_shard_index < blk.data_count) {
+        if (!blk.data_present[pkt.fec_shard_index]) {
+            blk.data_shards[pkt.fec_shard_index].assign(pkt.raw_shard.begin(), pkt.raw_shard.end());
+            blk.data_present[pkt.fec_shard_index] = true;
+            blk.max_shard_size = std::max(blk.max_shard_size, pkt.raw_shard.size());
+            ++blk.data_received;
+        }
+    } else {
+        const std::size_t p_idx = pkt.fec_shard_index - blk.data_count;
+        if (p_idx < blk.parity_count && !blk.parity_present[p_idx]) {
+            blk.parity_shards[p_idx].assign(pkt.raw_shard.begin(), pkt.raw_shard.end());
+            blk.parity_present[p_idx] = true;
+            blk.max_shard_size = std::max(blk.max_shard_size, pkt.raw_shard.size());
+            ++blk.parity_received;
+        }
+    }
+
+    while (!frames_.empty()) {
+        auto oldest = frames_.begin();
+        DepacketizedFrame df;
+        if (TryEmitFrame(oldest->second, df)) {
+            emitted.push_back(std::move(df));
+            frames_.erase(oldest);
+            continue;
+        }
+        if (highest_frame_seen_ > oldest->first + max_reorder_frames_) {
+            ++stats_.frames_dropped;
+            out_needs_idr = true;
+            has_last_emitted_ = true;
+            last_emitted_frame_ = oldest->first;
+            frames_.erase(oldest);
+            continue;
+        }
+        break;
+    }
+    return emitted;
+}
+
+// --- StreamSession ------------------------------------------------------------------------------
+
+StreamSession::~StreamSession() {
+    Stop();
+}
+
+void StreamSession::Start(const StreamSessionConfig& config) {
+    Stop();
+    {
+        std::lock_guard lock(stop_mu_);
+        stop_requested_.store(false, std::memory_order_release);
+        idr_requested_.store(false, std::memory_order_release);
+        launch_attempted_.store(false, std::memory_order_release);
+        session_launched_.store(false, std::memory_order_release);
+        cancelled_.store(false, std::memory_order_release);
+        {
+            std::lock_guard state_lock(state_mu_);
+            active_host_ = config.host;
+            active_identity_ = {};
+        }
+        custom_transport_ = config.custom_transport;
+        {
+            std::lock_guard in_lock(input_mu_);
+            input_queue_.clear();
+        }
+        {
+            std::lock_guard f_lock(frame_mu_);
+            latest_frame_ = {};
+            latest_frame_seq_ = 0;
+        }
+        SetStatus(StreamState::Connecting, "Connecting to " + config.host.name + "...");
+        startup_thread_ = std::thread(&StreamSession::RunSession, this, config);
+    }
+}
+
+void StreamSession::Stop() {
+    std::lock_guard lock(stop_mu_);
+    stop_requested_.store(true, std::memory_order_release);
+
+    if (startup_thread_.joinable()) {
+        startup_thread_.join();
+    }
+    if (control_thread_.joinable()) {
+        control_thread_.join();
+    }
+    if (video_thread_.joinable()) {
+        video_thread_.join();
+    }
+    if (audio_thread_.joinable()) {
+        audio_thread_.join();
+    }
+
+    const bool was_launched = session_launched_.load(std::memory_order_acquire);
+    const bool was_launch_attempted = launch_attempted_.load(std::memory_order_acquire);
+    if ((was_launched || was_launch_attempted) && !cancelled_.exchange(true)) {
+        SetStatus(StreamState::Stopping, "Restoring PC displays...");
+        HostProfile cancel_host;
+        ClientIdentity cancel_identity;
+        {
+            std::lock_guard state_lock(state_mu_);
+            cancel_host = active_host_;
+            cancel_identity = active_identity_;
+        }
+        Status cancel_status = CancelStreamSession(cancel_host, cancel_identity, custom_transport_);
+        if (!cancel_status) {
+            log::Warn("artemis", "CancelStreamSession attempt 1 failed ({}); retrying in 250 ms...",
+                      cancel_status.error);
+            pal::SleepMs(250);
+            cancel_status = CancelStreamSession(cancel_host, cancel_identity, custom_transport_);
+        }
+        if (cancel_status) {
+            log::Info("artemis", "CancelStreamSession succeeded for {} ({})",
+                      cancel_host.name.empty() ? cancel_host.address : cancel_host.name,
+                      cancel_host.address);
+        } else {
+            log::Warn("artemis", "CancelStreamSession failed after retry for {} ({}): {}",
+                      cancel_host.name.empty() ? cancel_host.address : cancel_host.name,
+                      cancel_host.address, cancel_status.error);
+        }
+        session_launched_.store(false, std::memory_order_release);
+        launch_attempted_.store(false, std::memory_order_release);
+    }
+    SetStatus(StreamState::Disconnected, "Disconnected");
+}
+
+StreamState StreamSession::State() const {
+    std::lock_guard lock(state_mu_);
+    return stats_.state;
+}
+
+StreamStats StreamSession::Stats() const {
+    std::lock_guard lock(state_mu_);
+    return stats_;
+}
+
+bool StreamSession::TakeLatestFrame(std::uint64_t& in_out_seq,
+                                    pal::media::DecodedVideoFrame& out_frame) {
+    std::lock_guard lock(frame_mu_);
+    if (latest_frame_seq_ <= in_out_seq || latest_frame_.y_plane.empty()) {
+        return false;
+    }
+    out_frame = latest_frame_;
+    in_out_seq = latest_frame_seq_;
+    return true;
+}
+
+void StreamSession::SendInputPacket(std::span<const std::uint8_t> input_payload) {
+    if (input_payload.empty() || stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard lock(input_mu_);
+    if (input_queue_.size() >= 128) {
+        input_queue_.pop_front();
+    }
+    input_queue_.emplace_back(input_payload.begin(), input_payload.end());
+}
+
+void StreamSession::SendGamepad(const GamepadInputState& state) {
+    const std::vector<std::uint8_t> pkt = EncodeGamepadPacket(state);
+    SendInputPacket(pkt);
+}
+
+void StreamSession::RequestIdrFrame() {
+    idr_requested_.store(true, std::memory_order_release);
+}
+
+void StreamSession::SetStatus(StreamState state, std::string status_text, std::string error) {
+    std::lock_guard lock(state_mu_);
+    stats_.state = state;
+    stats_.status_text = std::move(status_text);
+    if (!error.empty()) {
+        stats_.error = std::move(error);
+    } else if (state != StreamState::Failed) {
+        stats_.error.clear();
+    }
+}
+
+void StreamSession::RunSession(StreamSessionConfig config) {
+    auto fail = [&](const std::string& msg) {
+        log::Warn("artemis", "stream failed: {}", msg);
+        SetStatus(StreamState::Failed, msg, msg);
+    };
+
+    auto id = LoadOrCreateClientIdentity(config.streaming_dir);
+    if (!id) {
+        return fail("Client identity setup failed: " + id.error());
+    }
+    {
+        std::lock_guard state_lock(state_mu_);
+        active_identity_ = *id;
+    }
+    if (stop_requested_.load()) {
+        return;
+    }
+
+    // 1. Query /serverinfo for current game, HTTPS port, and Apollo virtual display support.
+    SetStatus(StreamState::Connecting, "Querying " + config.host.name + "...");
+    HostProfile host = config.host;
+    ServerInfo info{};
+    const double t_serverinfo = pal::NowSeconds();
+    if (auto si = FetchServerInfo(host, id->unique_id)) {
+        info = *si;
+        host.https_port = info.https_port;
+        host.supports_apollo_virtual_display =
+            host.supports_apollo_virtual_display || info.supports_apollo_virtual_display;
+        log::Info("artemis", "/serverinfo completed in {:.1f} ms (https_port={}, vd={}, currentgame={})",
+                  (pal::NowSeconds() - t_serverinfo) * 1000.0, host.https_port,
+                  host.supports_apollo_virtual_display, info.current_game_id);
+    } else {
+        log::Warn("artemis", "/serverinfo failed in {:.1f} ms (continuing with saved host): {}",
+                  (pal::NowSeconds() - t_serverinfo) * 1000.0, si.error());
+    }
+    {
+        std::lock_guard state_lock(state_mu_);
+        active_host_ = host;
+    }
+    if (stop_requested_.load()) {
+        return;
+    }
+
+    // 2. Probe local decoder availability + network quality -> optimal profile (defaulting virtual_display=true for Apollo).
+    ClientCapabilities caps = config.client_caps;
+    if (!pal::media::VideoDecoder::Create(pal::media::VideoCodec::Av1, 1280, 720)) {
+        caps.supports_av1 = false;
+    }
+    if (!pal::media::VideoDecoder::Create(pal::media::VideoCodec::Hevc, 1280, 720)) {
+        caps.supports_hevc = false;
+    }
+
+    ProbeConfig pcfg;
+    pcfg.host_address = host.address;
+    pcfg.port = host.http_port;
+    pcfg.probe_count = 4;
+    pcfg.timeout_ms = 800;
+    const NetworkMetrics metrics = ProbeHostNetwork(pcfg);
+    StreamSettings settings = config.settings;
+    if (host.supports_apollo_virtual_display) {
+        settings.virtual_display = true;
+    }
+    ResolvedStreamProfile profile = SelectOptimalProfile(metrics, caps, settings);
+    if (host.supports_apollo_virtual_display && config.settings.virtual_display) {
+        profile.virtual_display = true;
+    }
+
+    {
+        std::lock_guard lock(state_mu_);
+        stats_.codec = profile.codec;
+        stats_.width = profile.width;
+        stats_.height = profile.height;
+        stats_.target_fps = profile.fps;
+        stats_.bitrate_kbps = profile.bitrate_kbps;
+        stats_.fec_percentage = profile.fec_percentage;
+        stats_.rtt_ms = metrics.min_rtt_ms;
+        stats_.virtual_display_active = profile.virtual_display;
+    }
+    if (stop_requested_.load()) {
+        return;
+    }
+
+    // 3. Generate random 16B RI key + launch/resume over mutual-TLS HTTPS (resolving app_id if needed).
+    std::array<std::uint8_t, 16> ri_key{};
+    std::uint32_t ri_key_id = 0;
+    if (auto rb = pal::artemis::RandomBytes(16); rb && rb->size() == 16) {
+        std::memcpy(ri_key.data(), rb->data(), 16);
+    } else {
+        std::random_device rd;
+        for (auto& b : ri_key) {
+            b = static_cast<std::uint8_t>(rd() & 0xFFu);
+        }
+    }
+    ri_key_id = ReadBe32(ri_key, 0);
+
+    const bool desktop_vd = profile.virtual_display && ToLower(Trim(config.app_title)) == "desktop";
+
+    LaunchParams lparams;
+    lparams.app_id = config.app_id;
+    lparams.profile = profile;
+    lparams.ri_key_hex = BytesToHex(ri_key);
+    lparams.ri_key_id = ri_key_id;
+    lparams.local_audio_play_mode = config.local_audio_play_mode;
+    // Apollo dd_resolution_option = auto requires sops=1 to apply client mode & monitor isolation.
+    lparams.sops = true;
+    lparams.resume = !desktop_vd && (info.current_game_id != 0 && info.current_game_id == config.app_id);
+
+    SetStatus(StreamState::Connecting, "Launching " + config.app_title + " on " + host.name + "...");
+    const double t_launch = pal::NowSeconds();
+    log::Info("artemis", "Sending /{} (app_id={}, title='{}', {}x{}@{}, vd={}, sops={}, resume={})",
+              lparams.resume ? "resume" : "launch",
+              static_cast<std::uint32_t>(lparams.app_id), config.app_title, profile.width,
+              profile.height, profile.fps, profile.virtual_display, lparams.sops, lparams.resume);
+    {
+        std::lock_guard state_lock(state_mu_);
+        active_host_ = host;
+        active_identity_ = *id;
+    }
+    launch_attempted_.store(true, std::memory_order_release);
+    auto launch = LaunchOrResolveStreamSession(host, *id, lparams, config.app_title,
+                                               info.current_game_id, config.custom_transport);
+    if (!launch || !launch->game_session || launch->rtsp_session_url.empty()) {
+        return fail("[/launch] " +
+                    (launch ? std::string("Host did not return an RTSP session URL.") : launch.error()));
+    }
+    log::Info("artemis", "/launch completed in {:.1f} ms (resolved app_id={}, rtsp='{}')",
+              (pal::NowSeconds() - t_launch) * 1000.0, static_cast<std::uint32_t>(lparams.app_id),
+              launch->rtsp_session_url);
+    session_launched_.store(true, std::memory_order_release);
+    if (stop_requested_.load()) {
+        return;
+    }
+
+    // 4. Stateless per-request RTSP negotiation (Apollo closes the TCP socket after each command).
+    SetStatus(StreamState::Connecting, "Negotiating RTSP session...");
+    RtspEndpoint rtsp_ep = ParseRtspEndpoint(launch->rtsp_session_url, host.address);
+    if (rtsp_ep.host.empty() || rtsp_ep.host == "0.0.0.0" || rtsp_ep.host == "::") {
+        rtsp_ep.host = host.address;
+    }
+
+    const std::string base_rtsp = std::format("rtsp://{}:{}", rtsp_ep.host, rtsp_ep.port);
+    int cseq = 1;
+
+    auto rtsp_step = [&](std::string_view stage, std::string_view method, std::string_view target_url,
+                         const std::vector<std::pair<std::string, std::string>>& headers = {},
+                         std::string_view body = {}) -> Result<RtspResponse> {
+        const double t0 = pal::NowSeconds();
+        const std::string req = BuildRtspRequest(method, target_url, cseq++, headers, body);
+        auto res = SendRtspTransaction(rtsp_ep.host, rtsp_ep.port, req, 10000);
+        const double ms = (pal::NowSeconds() - t0) * 1000.0;
+        if (!res) {
+            return Status::Fail(std::format("[{}] {}", stage, res.error()));
+        }
+        if (res->status_code != 200) {
+            return Status::Fail(std::format("[{}] Host returned status {} ({}).",
+                                            stage, res->status_code, res->reason));
+        }
+        log::Info("artemis", "{} completed in {:.1f} ms", stage, ms);
+        return res;
+    };
+
+    if (auto r = rtsp_step("RTSP OPTIONS", "OPTIONS", base_rtsp); !r) {
+        return fail(r.error());
+    }
+    if (auto r = rtsp_step("RTSP DESCRIBE", "DESCRIBE", base_rtsp,
+                           {{"Accept", "application/sdp"},
+                            {"If-Modified-Since", "Thu, 01 Jan 1970 00:00:00 GMT"}});
+        !r) {
+        return fail(r.error());
+    }
+
+    auto setup_audio = rtsp_step("RTSP SETUP audio", "SETUP", base_rtsp + "/streamid=audio/0/0",
+                                 {{"Transport", "unicast;X-GS-ClientPort=50000-50001"}});
+    if (!setup_audio) {
+        return fail(setup_audio.error());
+    }
+    const std::string rtsp_session =
+        setup_audio->headers.contains("session") ? CleanRtspSessionId(setup_audio->headers.at("session")) : "DEADBEEF";
+    const std::uint16_t audio_port = ParseServerPortFromTransport(
+        setup_audio->headers.contains("transport") ? setup_audio->headers.at("transport") : "", 48000);
+    const std::string audio_ping = setup_audio->headers.contains("x-ss-ping-payload")
+                                       ? Trim(setup_audio->headers.at("x-ss-ping-payload"))
+                                       : "";
+
+    auto setup_video = rtsp_step("RTSP SETUP video", "SETUP", base_rtsp + "/streamid=video/0/0",
+                                 {{"Session", rtsp_session},
+                                  {"Transport", "unicast;X-GS-ClientPort=50002-50003"}});
+    if (!setup_video) {
+        return fail(setup_video.error());
+    }
+    const std::uint16_t video_port = ParseServerPortFromTransport(
+        setup_video->headers.contains("transport") ? setup_video->headers.at("transport") : "", 47998);
+    const std::string video_ping = setup_video->headers.contains("x-ss-ping-payload")
+                                       ? Trim(setup_video->headers.at("x-ss-ping-payload"))
+                                       : "";
+
+    auto setup_ctrl = rtsp_step("RTSP SETUP control", "SETUP", base_rtsp + "/streamid=control/13/0",
+                                {{"Session", rtsp_session},
+                                 {"Transport", "unicast;X-GS-ClientPort=50004-50005"}});
+    if (!setup_ctrl) {
+        return fail(setup_ctrl.error());
+    }
+    const std::uint16_t control_port = ParseServerPortFromTransport(
+        setup_ctrl->headers.contains("transport") ? setup_ctrl->headers.at("transport") : "", 47999);
+    std::uint32_t connect_data = 0;
+    if (setup_ctrl->headers.contains("x-ss-connect-data")) {
+        connect_data = static_cast<std::uint32_t>(
+            std::strtoul(setup_ctrl->headers.at("x-ss-connect-data").c_str(), nullptr, 10));
+    }
+
+    const std::string sdp = BuildArtemisSdp(profile, rtsp_ep.host);
+    if (auto announce = rtsp_step("RTSP ANNOUNCE", "ANNOUNCE", base_rtsp + "/streamid=control/13/0",
+                                  {{"Session", rtsp_session}, {"Host", rtsp_ep.host}}, sdp);
+        !announce) {
+        return fail(announce.error());
+    }
+
+    if (auto play = rtsp_step("RTSP PLAY", "PLAY", base_rtsp + "/", {{"Session", rtsp_session}}); !play) {
+        return fail(play.error());
+    }
+
+    if (stop_requested_.load()) {
+        return;
+    }
+
+    // 5. Spawn Control, Video, and Audio threads.
+    SetStatus(StreamState::Connecting, "Connecting A/V & control channels...");
+    log::Info("artemis", "Starting A/V & control channels (ctrl={}, video={}, audio={})",
+              control_port, video_port, audio_port);
+    control_thread_ = std::thread(&StreamSession::ControlLoop, this, rtsp_ep.host, control_port,
+                                  connect_data, ri_key);
+    video_thread_ = std::thread(&StreamSession::VideoLoop, this, rtsp_ep.host, video_port,
+                                video_ping, profile);
+    audio_thread_ = std::thread(&StreamSession::AudioLoop, this, rtsp_ep.host, audio_port,
+                                audio_ping, profile.audio_channels);
+}
+
+void StreamSession::ControlLoop(std::string host_address,
+                                std::uint16_t control_port,
+                                std::uint32_t connect_data,
+                                std::array<std::uint8_t, 16> ri_key) {
+    const auto dst = pal::net::Address::Parse(host_address);
+    if (!dst) {
+        const std::string err = "[ENet control] Invalid control host IP: " + host_address;
+        SetStatus(StreamState::Failed, err, err);
+        stop_requested_.store(true, std::memory_order_release);
+        return;
+    }
+    const pal::net::Address peer{dst->ip, control_port};
+    auto sock_res = pal::net::OpenUdp(0, false);
+    if (!sock_res) {
+        const std::string err = "[ENet control] Could not open control UDP socket: " + sock_res.error();
+        SetStatus(StreamState::Failed, err, err);
+        stop_requested_.store(true, std::memory_order_release);
+        return;
+    }
+    auto sock = sock_res.take();
+
+    std::random_device rd;
+    const std::uint32_t connect_id = (static_cast<std::uint32_t>(rd()) | 1u);
+
+    bool connected = false;
+    std::uint16_t server_peer_id = 0x0FFFu;
+    std::uint8_t outgoing_session_id = 0;
+    std::uint16_t next_reliable_seq = 1;     // Channel 0 reliable messages
+    std::uint16_t next_sys_reliable_seq = 2; // Channel 0xFF (CONNECT used seq 1)
+    std::uint32_t enc_seq = 0;
+
+    auto send_connect = [&] {
+        const auto pkt = BuildEnetConnectPacket(connect_id, connect_data, MonotonicMs16(), 0);
+        sock->SendTo(peer, pkt);
+    };
+
+    const double connect_start = pal::NowSeconds();
+    send_connect();
+    log::Info("artemis", "[ENet control] CONNECT sent to {}:{} (connect_data={})",
+              host_address, control_port, connect_data);
+    double last_connect_sent = connect_start;
+    double last_periodic_ping = connect_start;
+    double last_enet_ping = connect_start;
+
+    struct PendingReliable {
+        std::uint16_t seq = 0;
+        double last_sent = 0.0;
+        std::vector<std::uint8_t> packet;
+    };
+    std::vector<PendingReliable> pending;
+
+    auto send_control = [&](std::uint16_t ptype, std::span<const std::uint8_t> payload) {
+        const std::vector<std::uint8_t> enc =
+            BuildEncryptedControlMessage(ri_key, enc_seq++, ptype, payload, true);
+        if (enc.empty()) {
+            return;
+        }
+        const std::uint16_t seq = next_reliable_seq++;
+        const auto enet_pkt = BuildEnetSendReliablePacket(
+            server_peer_id, outgoing_session_id, 0, seq, MonotonicMs16(), enc);
+        sock->SendTo(peer, enet_pkt);
+        pending.push_back({seq, pal::NowSeconds(), enet_pkt});
+    };
+
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+        const double now = pal::NowSeconds();
+        if (!connected) {
+            if (now - connect_start >= 12.0) {
+                const std::string err = std::format(
+                    "[ENet control] Timed out waiting for host control handshake (port {}).", control_port);
+                log::Warn("artemis", "{}", err);
+                SetStatus(StreamState::Failed, err, err);
+                stop_requested_.store(true, std::memory_order_release);
+                break;
+            }
+            if (now - last_connect_sent >= 0.25) {
+                send_connect();
+                last_connect_sent = now;
+            }
+        }
+
+        bool had_activity = false;
+        while (auto dg = sock->Receive()) {
+            had_activity = true;
+            if (!connected) {
+                EnetVerifyConnectInfo vc{};
+                if (ParseEnetVerifyConnect(dg->data, vc)) {
+                    server_peer_id = vc.server_peer_id;
+                    outgoing_session_id = vc.outgoing_session_id;
+                    connected = true;
+                    log::Info("artemis", "[ENet control] VERIFY_CONNECT received in {:.1f} ms (peer={}, session={})",
+                              (pal::NowSeconds() - connect_start) * 1000.0, server_peer_id, outgoing_session_id);
+                    // Acknowledge VERIFY_CONNECT so Apollo fires ENET_EVENT_TYPE_CONNECT.
+                    const auto ack = BuildEnetAckPacket(
+                        server_peer_id, outgoing_session_id, 0xFFu, vc.reliable_seq, vc.header_sent_time,
+                        MonotonicMs16());
+                    sock->SendTo(peer, ack);
+                    // Send START_B (0x0307) immediately using SS_ENC_CONTROL_V2 encryption.
+                    const std::array<std::uint8_t, 1> start_b_payload = {0x00};
+                    send_control(0x0307u, start_b_payload);
+                    SetStatus(StreamState::Streaming, "Streaming");
+                }
+                continue;
+            }
+
+            if (dg->data.size() < 2) {
+                continue;
+            }
+            const std::uint16_t hdr = ReadBe16(dg->data, 0);
+            const bool has_time = (hdr & 0x8000u) != 0;
+            const std::uint16_t recv_sent_time = (has_time && dg->data.size() >= 4) ? ReadBe16(dg->data, 2) : 0;
+            std::size_t off = has_time ? 4u : 2u;
+
+            while (off + 4 <= dg->data.size()) {
+                const std::uint8_t cmd_byte = dg->data[off];
+                const std::uint8_t cmd_num = cmd_byte & 0x0Fu;
+                const bool need_ack = (cmd_byte & 0x80u) != 0;
+                const std::uint8_t ch = dg->data[off + 1];
+                const std::uint16_t rseq = ReadBe16(dg->data, off + 2);
+
+                std::size_t cmd_len = 4;
+                if (cmd_num == 1) { // ACKNOWLEDGE
+                    cmd_len = 8;
+                    if (off + cmd_len <= dg->data.size()) {
+                        const std::uint16_t acked_seq = ReadBe16(dg->data, off + 4);
+                        std::erase_if(pending, [&](const PendingReliable& p) { return p.seq == acked_seq; });
+                    }
+                } else if (cmd_num == 4) { // DISCONNECT
+                    cmd_len = 8;
+                    if (need_ack) {
+                        sock->SendTo(peer, BuildEnetAckPacket(server_peer_id, outgoing_session_id, ch,
+                                                              rseq, recv_sent_time, MonotonicMs16()));
+                    }
+                    SetStatus(StreamState::Disconnected, "Host ended stream");
+                    stop_requested_.store(true, std::memory_order_release);
+                    break;
+                } else if (cmd_num == 5) { // PING
+                    cmd_len = 4;
+                } else if (cmd_num == 6) { // SEND_RELIABLE
+                    if (off + 6 > dg->data.size()) {
+                        break;
+                    }
+                    const std::uint16_t dlen = ReadBe16(dg->data, off + 4);
+                    cmd_len = 6u + dlen;
+                } else if (cmd_num == 7 || cmd_num == 9) { // SEND_UNRELIABLE / UNSEQUENCED
+                    if (off + 8 > dg->data.size()) {
+                        break;
+                    }
+                    const std::uint16_t dlen = ReadBe16(dg->data, off + 6);
+                    cmd_len = 8u + dlen;
+                } else if (cmd_num == 8 || cmd_num == 12) { // SEND_FRAGMENT
+                    if (off + 24 > dg->data.size()) {
+                        break;
+                    }
+                    const std::uint16_t dlen = ReadBe16(dg->data, off + 6);
+                    cmd_len = 24u + dlen;
+                } else if (cmd_num == 10) { // BANDWIDTH_LIMIT
+                    cmd_len = 12;
+                } else if (cmd_num == 11) { // THROTTLE_CONFIGURE
+                    cmd_len = 16;
+                } else {
+                    break;
+                }
+
+                if (off + cmd_len > dg->data.size()) {
+                    break;
+                }
+                if (need_ack) {
+                    sock->SendTo(peer, BuildEnetAckPacket(server_peer_id, outgoing_session_id, ch,
+                                                          rseq, recv_sent_time, MonotonicMs16()));
+                }
+                off += cmd_len;
+            }
+        }
+
+        if (connected) {
+            // Retransmit unacked reliable commands after 150ms.
+            for (PendingReliable& p : pending) {
+                if (now - p.last_sent >= 0.15) {
+                    sock->SendTo(peer, p.packet);
+                    p.last_sent = now;
+                }
+            }
+            if (pending.size() > 64) {
+                pending.erase(pending.begin(), pending.begin() + 32);
+            }
+
+            if (now - last_periodic_ping >= 0.10) {
+                send_control(0x0200u, {}); // IDX_PERIODIC_PING
+                last_periodic_ping = now;
+            }
+            if (now - last_enet_ping >= 0.50) {
+                const std::uint16_t seq = next_sys_reliable_seq++;
+                const auto ep = BuildEnetPingPacket(server_peer_id, outgoing_session_id, seq, MonotonicMs16());
+                sock->SendTo(peer, ep);
+                last_enet_ping = now;
+            }
+            if (idr_requested_.exchange(false, std::memory_order_acq_rel)) {
+                const std::array<std::uint8_t, 2> idr_payload = {0x00, 0x00};
+                send_control(0x0302u, idr_payload);
+            }
+
+            std::deque<std::vector<std::uint8_t>> to_send;
+            {
+                std::lock_guard lock(input_mu_);
+                to_send.swap(input_queue_);
+            }
+            for (const auto& payload : to_send) {
+                send_control(0x0206u, payload);
+            }
+        }
+
+        if (!had_activity) {
+            pal::SleepMs(2);
+        }
+    }
+
+    if (connected) {
+        const auto disc = BuildEnetDisconnectPacket(
+            server_peer_id, outgoing_session_id, next_sys_reliable_seq++, MonotonicMs16());
+        sock->SendTo(peer, disc);
+    }
+}
+
+void StreamSession::VideoLoop(std::string host_address,
+                              std::uint16_t video_port,
+                              std::string ping_payload,
+                              ResolvedStreamProfile profile) {
+    const auto dst = pal::net::Address::Parse(host_address);
+    if (!dst) {
+        const std::string err = "[Video] Invalid video host IP: " + host_address;
+        SetStatus(StreamState::Failed, err, err);
+        stop_requested_.store(true, std::memory_order_release);
+        return;
+    }
+    const pal::net::Address peer{dst->ip, video_port};
+    auto sock_res = pal::net::OpenUdp(0, false);
+    if (!sock_res) {
+        const std::string err = "[Video] Could not open video UDP socket: " + sock_res.error();
+        SetStatus(StreamState::Failed, err, err);
+        stop_requested_.store(true, std::memory_order_release);
+        return;
+    }
+    auto sock = sock_res.take();
+
+    const pal::media::VideoCodec media_codec =
+        profile.codec == Codec::Av1   ? pal::media::VideoCodec::Av1
+        : profile.codec == Codec::Hevc ? pal::media::VideoCodec::Hevc
+                                       : pal::media::VideoCodec::H264;
+    std::string dec_err;
+    auto decoder = pal::media::VideoDecoder::Create(media_codec, profile.width, profile.height, &dec_err);
+    if (!decoder) {
+        const std::string err = "[Video] Video decoder init failed: " + dec_err;
+        SetStatus(StreamState::Failed, err, err);
+        stop_requested_.store(true, std::memory_order_release);
+        return;
+    }
+    {
+        std::lock_guard lock(state_mu_);
+        stats_.decoder_backend = decoder->BackendName();
+    }
+
+    ApolloVideoDepacketizer depacketizer(profile.codec, 2);
+    AdaptiveBitrateController abr(profile, true);
+    std::uint32_t ping_seq = 1;
+    sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+    const double video_start = pal::NowSeconds();
+    double last_ping = video_start;
+    double last_abr = video_start;
+    double fps_window_start = video_start;
+    std::uint64_t fps_window_frames = 0;
+    bool logged_first_frame = false;
+
+    pal::media::DecodedVideoFrame decoded;
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+        const double now = pal::NowSeconds();
+        if (now - last_ping >= 0.50) {
+            sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+            last_ping = now;
+        }
+
+        bool got_packet = false;
+        while (auto dg = sock->Receive()) {
+            got_packet = true;
+            bool needs_idr = false;
+            auto frames = depacketizer.PushDatagram(dg->data, needs_idr);
+            if (needs_idr) {
+                RequestIdrFrame();
+            }
+            for (const DepacketizedFrame& df : frames) {
+                const double t0 = pal::NowSeconds();
+                if (decoder->DecodeFrame(df.bitstream, df.timestamp_us, df.is_idr, decoded)) {
+                    const double decode_ms = (pal::NowSeconds() - t0) * 1000.0;
+                    if (!logged_first_frame) {
+                        logged_first_frame = true;
+                        log::Info("artemis", "[Video] First frame decoded in {:.1f} ms ({}x{}, backend={})",
+                                  (pal::NowSeconds() - video_start) * 1000.0, decoded.width, decoded.height,
+                                  decoder->BackendName());
+                    }
+                    {
+                        std::lock_guard f_lock(frame_mu_);
+                        latest_frame_ = std::move(decoded);
+                        ++latest_frame_seq_;
+                    }
+                    ++fps_window_frames;
+                    std::lock_guard lock(state_mu_);
+                    ++stats_.frames_decoded;
+                    stats_.decode_ms = stats_.decode_ms <= 0.0
+                                           ? decode_ms
+                                           : (stats_.decode_ms * 0.85 + decode_ms * 0.15);
+                    stats_.net_to_glass_ms = stats_.rtt_ms * 0.5 + stats_.decode_ms;
+                }
+            }
+        }
+
+        if (now - last_abr >= 0.50) {
+            const auto dstats = depacketizer.Stats();
+            const double elapsed = std::max(0.1, now - fps_window_start);
+            const double cur_fps = static_cast<double>(fps_window_frames) / elapsed;
+            if (elapsed >= 1.0) {
+                fps_window_start = now;
+                fps_window_frames = 0;
+            }
+            StreamTelemetry tel;
+            tel.timestamp_s = now;
+            {
+                std::lock_guard lock(state_mu_);
+                tel.rtt_ms = stats_.rtt_ms;
+                tel.decode_ms = stats_.decode_ms;
+                stats_.frames_dropped = dstats.frames_dropped;
+                stats_.packets_recovered_fec = dstats.packets_recovered_fec;
+                if (cur_fps > 0.0) {
+                    stats_.presented_fps = cur_fps;
+                }
+            }
+            const auto dec = abr.Update(tel);
+            if (dec.request_idr) {
+                RequestIdrFrame();
+            }
+            last_abr = now;
+        }
+
+        if (!got_packet) {
+            pal::SleepMs(1);
+        }
+    }
+}
+
+void StreamSession::AudioLoop(std::string host_address,
+                              std::uint16_t audio_port,
+                              std::string ping_payload,
+                              int channels) {
+    const auto dst = pal::net::Address::Parse(host_address);
+    if (!dst) {
+        return;
+    }
+    const pal::net::Address peer{dst->ip, audio_port};
+    auto sock_res = pal::net::OpenUdp(0, false);
+    if (!sock_res) {
+        return;
+    }
+    auto sock = sock_res.take();
+
+    const int eff_ch = std::clamp(channels, 1, 2);
+    auto decoder = pal::media::OpusAudioDecoder::Create(48000, eff_ch);
+
+    SDL_AudioStream* audio_stream = nullptr;
+    bool sdl_audio_started = false;
+    if (decoder && SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        sdl_audio_started = true;
+        SDL_AudioSpec spec{};
+        spec.format = SDL_AUDIO_S16;
+        spec.channels = eff_ch;
+        spec.freq = 48000;
+        audio_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+        if (audio_stream) {
+            SDL_ResumeAudioStreamDevice(audio_stream);
+        }
+    }
+
+    std::uint32_t ping_seq = 1;
+    sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+    double last_ping = pal::NowSeconds();
+
+    std::vector<std::int16_t> pcm;
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+        const double now = pal::NowSeconds();
+        if (now - last_ping >= 0.50) {
+            sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+            last_ping = now;
+        }
+
+        bool got = false;
+        while (auto dg = sock->Receive()) {
+            got = true;
+            if (dg->data.size() <= 12) {
+                continue;
+            }
+            const std::uint8_t pt = dg->data[1] & 0x7Fu;
+            if (pt != 97u) { // Skip audio FEC (127)
+                continue;
+            }
+            if (decoder && audio_stream) {
+                const std::span<const std::uint8_t> opus(dg->data.data() + 12, dg->data.size() - 12);
+                if (decoder->Decode(opus, pcm) && !pcm.empty()) {
+                    const int queued = SDL_GetAudioStreamQueued(audio_stream);
+                    const int max_bytes = 48000 * eff_ch * static_cast<int>(sizeof(std::int16_t)) / 12; // ~83ms
+                    if (queued > max_bytes) {
+                        SDL_ClearAudioStream(audio_stream);
+                    }
+                    SDL_PutAudioStreamData(audio_stream, pcm.data(),
+                                           static_cast<int>(pcm.size() * sizeof(std::int16_t)));
+                }
+            }
+        }
+        if (!got) {
+            pal::SleepMs(2);
+        }
+    }
+
+    if (audio_stream) {
+        SDL_DestroyAudioStream(audio_stream);
+    }
+    if (sdl_audio_started) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+}
+
+} // namespace den::streaming

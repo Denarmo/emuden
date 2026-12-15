@@ -33,10 +33,10 @@ struct Stage::Impl {
         float left = 0;
     };
     struct Dialog {
-        std::string title, message, yes, no;
-        std::function<void()> on_yes, on_no;
-        int selected = 0; // 0 = no, 1 = yes
-        gfx::Rect yes_rect, no_rect;
+        std::string title, message;
+        std::vector<Choice> choices;
+        std::vector<gfx::Rect> rects;
+        int selected = 0;
     };
 
     std::map<std::string, Factory> routes;
@@ -196,7 +196,12 @@ struct Stage::Impl {
         canvas.FillRect(gfx::Rect{0, 0, canvas.Width(), canvas.Height()}, theme.scrim);
         const float w = std::min(560.0f, canvas.Width() - 48);
         const std::vector<std::string> lines = WrapText(ctx.Text(), dialog->message, theme.text_body, w - 56);
-        const float h = 64 + 28 * static_cast<float>(lines.size()) + 96;
+        const std::size_t count = dialog->choices.size();
+        const bool stacked = count > 2;
+        const float buttons_h =
+            count == 0 ? 0.0f : stacked ? static_cast<float>(count) * 48.0f + static_cast<float>(count - 1) * 10.0f
+                                        : 48.0f;
+        const float h = 64 + 28 * static_cast<float>(lines.size()) + 24 + buttons_h + 24;
         const gfx::Rect box{(canvas.Width() - w) * 0.5f, (canvas.Height() - h) * 0.5f, w, h};
         canvas.FillRect(box, theme.dialog, theme.radius + 6);
         canvas.DrawText(dialog->title, box.x + 28, box.y + 22, theme.text_heading, theme.fg, gfx::FONT_BOLD);
@@ -205,26 +210,38 @@ struct Stage::Impl {
             canvas.DrawText(line, box.x + 28, y, theme.text_body, theme.text_dim);
             y += 28;
         }
-        const float button_w = (w - 56 - 16) * 0.5f;
-        dialog->no_rect = gfx::Rect{box.x + 28, box.Bottom() - 72, button_w, 48};
-        dialog->yes_rect = gfx::Rect{dialog->no_rect.Right() + 16, dialog->no_rect.y, button_w, 48};
-        const auto button = [&](const gfx::Rect& r, const std::string& label, bool selected) {
+        dialog->rects.resize(count);
+        const float by = box.Bottom() - 24 - buttons_h;
+        if (stacked) {
+            for (std::size_t i = 0; i < count; ++i) {
+                dialog->rects[i] = gfx::Rect{box.x + 28, by + static_cast<float>(i) * 58.0f, w - 56, 48};
+            }
+        } else if (count == 2) {
+            const float button_w = (w - 56 - 16) * 0.5f;
+            dialog->rects[0] = gfx::Rect{box.x + 28, by, button_w, 48};
+            dialog->rects[1] = gfx::Rect{dialog->rects[0].Right() + 16, by, button_w, 48};
+        } else if (count == 1) {
+            dialog->rects[0] = gfx::Rect{box.x + 28, by, w - 56, 48};
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const gfx::Rect& r = dialog->rects[i];
+            const bool selected = dialog->selected == static_cast<int>(i);
+            const std::string shown = ctx.Text().Elide(dialog->choices[i].label, theme.text_body, r.w - 24, gfx::FONT_BOLD);
             canvas.FillRect(r, selected ? theme.panel_strong : theme.panel, theme.radius);
-            const float tw = ctx.Text().Measure(label, theme.text_body, gfx::FONT_BOLD);
-            canvas.DrawText(label, r.x + (r.w - tw) * 0.5f, r.y + 12, theme.text_body, theme.fg, gfx::FONT_BOLD);
+            const float tw = ctx.Text().Measure(shown, theme.text_body, gfx::FONT_BOLD);
+            canvas.DrawText(shown, r.x + (r.w - tw) * 0.5f, r.y + 12, theme.text_body, theme.fg, gfx::FONT_BOLD);
             if (selected) {
                 DrawSelectionBorder(canvas, r, theme.radius, ctx.time, theme.accent);
             }
-        };
-        button(dialog->no_rect, dialog->no, dialog->selected == 0);
-        button(dialog->yes_rect, dialog->yes, dialog->selected == 1);
+        }
     }
 
-    // Backing out answers neither: only the no button runs `on_no`.
-    void Choose(bool yes, bool backed_out = false) {
-        std::function<void()> action = yes ? std::move(dialog->on_yes)
-                                       : backed_out ? std::function<void()>()
-                                                    : std::move(dialog->on_no);
+    // Backing out (`index < 0`) runs no choice action.
+    void PickChoice(int index) {
+        std::function<void()> action;
+        if (dialog && index >= 0 && static_cast<std::size_t>(index) < dialog->choices.size()) {
+            action = std::move(dialog->choices[static_cast<std::size_t>(index)].action);
+        }
         dialog.reset();
         if (action) {
             action();
@@ -233,20 +250,24 @@ struct Stage::Impl {
 
     void DialogEvent(const input::Event& event) {
         using Type = input::Event::Type;
+        const int count = static_cast<int>(dialog->choices.size());
         if (event.type == Type::Nav) {
-            if (event.nav == Nav::Left || event.nav == Nav::Right) {
-                dialog->selected = event.nav == Nav::Right ? 1 : 0;
+            if (count > 0 && (event.nav == Nav::Left || event.nav == Nav::Up)) {
+                dialog->selected = (dialog->selected + count - 1) % count;
+            } else if (count > 0 && (event.nav == Nav::Right || event.nav == Nav::Down)) {
+                dialog->selected = (dialog->selected + 1) % count;
             } else if (event.nav == Nav::Confirm && !event.repeat) {
-                Choose(dialog->selected == 1);
+                PickChoice(dialog->selected);
             } else if (event.nav == Nav::Back) {
-                Choose(false, true);
+                PickChoice(-1);
             }
         } else if (event.type == Type::PointerUp) {
             const float x = event.x / scale, y = event.y / scale;
-            if (dialog->yes_rect.Contains(x, y)) {
-                Choose(true);
-            } else if (dialog->no_rect.Contains(x, y)) {
-                Choose(false);
+            for (int i = 0; i < count && static_cast<std::size_t>(i) < dialog->rects.size(); ++i) {
+                if (dialog->rects[static_cast<std::size_t>(i)].Contains(x, y)) {
+                    PickChoice(i);
+                    return;
+                }
             }
         }
     }
@@ -303,17 +324,25 @@ void Stage::SetNote(std::string text, float fraction) {
     impl_->note_fraction = fraction;
 }
 
-void Stage::Confirm(std::string title, std::string message, std::string yes_label,
-                    std::function<void()> on_yes, std::string no_label, bool yes_first,
-                    std::function<void()> on_no) {
+void Stage::Choose(std::string title, std::string message, std::vector<Choice> choices, int initial) {
     impl_->dialog = std::make_unique<Impl::Dialog>();
     impl_->dialog->title = Translate(title);
     impl_->dialog->message = Translate(message);
-    impl_->dialog->yes = Translate(yes_label);
-    impl_->dialog->no = Translate(no_label);
-    impl_->dialog->on_yes = std::move(on_yes);
-    impl_->dialog->on_no = std::move(on_no);
-    impl_->dialog->selected = yes_first ? 1 : 0;
+    for (Choice& choice : choices) {
+        choice.label = Translate(choice.label);
+    }
+    impl_->dialog->choices = std::move(choices);
+    const int count = static_cast<int>(impl_->dialog->choices.size());
+    impl_->dialog->selected = count > 0 ? std::clamp(initial, 0, count - 1) : 0;
+}
+
+void Stage::Confirm(std::string title, std::string message, std::string yes_label,
+                    std::function<void()> on_yes, std::string no_label, bool yes_first,
+                    std::function<void()> on_no) {
+    std::vector<Choice> choices;
+    choices.push_back({std::move(no_label), std::move(on_no)});
+    choices.push_back({std::move(yes_label), std::move(on_yes)});
+    Choose(std::move(title), std::move(message), std::move(choices), yes_first ? 1 : 0);
 }
 
 bool Stage::DialogOpen() const {
@@ -377,8 +406,10 @@ void Stage::Frame(Context& ctx) {
         impl_->Apply(*this);
         page = Top();
         page->Prepare();
-        // Without buttons to name (a touch-only device) there is no bar either.
-        const bool immersive = page->Immersive() || !ctx.show_hints;
+        // Without buttons to name (a touch-only device, or a portrait phone navigated by touch)
+        // hide the gamepad hint bar so bottom rails and touch layouts run cleanly to the edge.
+        const bool touch_portrait = !impl_->by_pad && canvas.Height() > canvas.Width();
+        const bool immersive = page->Immersive() || !ctx.show_hints || touch_portrait;
         const gfx::Rect area{0, 0, canvas.Width(), canvas.Height() - (immersive ? 0 : HINT_BAR_HEIGHT)};
         page->Draw(ctx, area);
         if (!immersive) {
@@ -413,8 +444,13 @@ std::string Stage::StateJson() const {
         members.emplace_back("focus", JsonValue{});
     }
     if (impl_->dialog) {
+        std::string selected_label;
+        if (impl_->dialog->selected >= 0 &&
+            static_cast<std::size_t>(impl_->dialog->selected) < impl_->dialog->choices.size()) {
+            selected_label = impl_->dialog->choices[static_cast<std::size_t>(impl_->dialog->selected)].label;
+        }
         members.emplace_back("dialog", JsonObject({{"title", JsonString(impl_->dialog->title)},
-                                                   {"selected", JsonString(impl_->dialog->selected ? impl_->dialog->yes : impl_->dialog->no)}}));
+                                                   {"selected", JsonString(selected_label)}}));
     }
     if (impl_->entry) {
         members.emplace_back("text_entry", JsonObject({{"title", JsonString(impl_->entry->Title())},

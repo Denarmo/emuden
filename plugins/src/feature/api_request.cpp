@@ -41,9 +41,16 @@ bool Network(const FeatureAccess& access) {
 
 std::uint64_t FieldNumber(lua_State* L, int table, const char* key) {
     lua_getfield(L, table, key);
-    const lua_Integer value = luaL_optinteger(L, -1, 0);
+    std::uint64_t out = 0;
+    if (lua_isinteger(L, -1)) {
+        const lua_Integer value = lua_tointeger(L, -1);
+        out = value < 0 ? 0 : static_cast<std::uint64_t>(value);
+    } else if (lua_isnumber(L, -1)) {
+        const lua_Number value = lua_tonumber(L, -1);
+        out = value > 0 ? static_cast<std::uint64_t>(value) : 0;
+    }
     lua_pop(L, 1);
-    return value < 0 ? 0 : static_cast<std::uint64_t>(value);
+    return out;
 }
 
 std::vector<std::pair<std::string, std::string>> FieldHeaders(lua_State* L, int table) {
@@ -234,6 +241,11 @@ int Request(lua_State* L) {
             }
         }
     }
+    lua_getfield(L, 1, "follow_redirects");
+    if (lua_type(L, -1) == LUA_TBOOLEAN) {
+        request.follow_redirects = lua_toboolean(L, -1) != 0;
+    }
+    lua_pop(L, 1);
     request.timeout_seconds = to_file.empty() && body_file.empty() && parts.empty() ? 60 : 300;
     int progress_ref = LUA_NOREF;
     lua_getfield(L, 1, "on_progress");
@@ -243,8 +255,10 @@ int Request(lua_State* L) {
         lua_pop(L, 1);
     }
     const fs::path temp_dir = runner.Config().data_dir / "cache" / "requests";
+    std::shared_ptr<std::atomic<bool>> call_cancel = runner.CurrentCancel(L);
     return runner.Suspend(L, [&runner, request = std::move(request), parts = std::move(parts), kind,
-                              max_file, progress_ref, temp_dir]() mutable -> Outcome {
+                              max_file, progress_ref, temp_dir,
+                              call_cancel = std::move(call_cancel)]() mutable -> Outcome {
         fs::path built;
         std::error_code ec;
         if (!parts.empty()) {
@@ -263,13 +277,26 @@ int Request(lua_State* L) {
             fs::create_directories(request.to_file.parent_path(), ec);
         }
         auto last = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-        HttpAnswer answer = runner.Http().Request(std::move(request), max_file, [&](float fraction) {
-            const auto now = std::chrono::steady_clock::now();
-            if (progress_ref != LUA_NOREF && now - last >= std::chrono::milliseconds(100)) {
-                last = now;
-                runner.CallProgress(progress_ref, fraction);
-            }
-        });
+        std::uint64_t last_received = 0;
+        std::uint64_t last_total = 0;
+        HttpAnswer answer = runner.Http().Request(
+            std::move(request), max_file,
+            [&](std::uint64_t received, std::uint64_t total) {
+                last_received = received;
+                last_total = total;
+                const auto now = std::chrono::steady_clock::now();
+                if (progress_ref != LUA_NOREF && now - last >= std::chrono::milliseconds(100)) {
+                    last = now;
+                    const float frac = total > 0 ? static_cast<float>(received) / static_cast<float>(total) : -1.0f;
+                    runner.CallProgress(progress_ref, frac, received, total);
+                }
+            },
+            call_cancel.get());
+        if (progress_ref != LUA_NOREF && (last_received > 0 || last_total > 0) && answer.error.empty()) {
+            const float frac =
+                last_total > 0 ? static_cast<float>(last_received) / static_cast<float>(last_total) : -1.0f;
+            runner.CallProgress(progress_ref, frac, last_received, last_total);
+        }
         if (!built.empty()) {
             fs::remove(built, ec);
         }

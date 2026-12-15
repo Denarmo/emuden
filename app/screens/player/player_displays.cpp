@@ -285,11 +285,22 @@ void PlayerScreen::DrawOverlays(ui::Context& ctx, const gfx::Rect& area, const p
 void PlayerScreen::DrawGameLayer(ui::Context& ctx, const gfx::Rect& area, bool menu_here) {
     Services& svc = Svc();
     gfx::Canvas& canvas = *ctx.canvas;
+    const player::Snapshot snapshot = svc.player->GetSnapshot();
+    const Services::SafePadding safe = SafeMargins();
+    if (snapshot.external && snapshot.engine_loading && !menu_here) {
+        const gfx::Rect safe_room{
+            area.x + safe.left,
+            area.y + safe.top,
+            std::max(100.0f, area.w - safe.left - safe.right),
+            std::max(100.0f, area.h - safe.top - safe.bottom),
+        };
+        engine_loading_.Draw(ctx, area, safe_room);
+        return;
+    }
     const bool transparent_overlay = pal::engine_apps::OverlayDrawing();
     if (!transparent_overlay) {
         canvas.FillRect(area, gfx::Color::Rgb(0x000000));
     }
-    const player::Snapshot snapshot = svc.player->GetSnapshot();
     // The picture pages leave the game as it is, beside the menu: it is what is being chosen.
     const bool choosing = menu_here && (view_ == View::Picture || view_ == View::PictureAdjust);
     const bool portrait_deck = touch_.PortraitActive(area) && !choosing;
@@ -306,7 +317,9 @@ void PlayerScreen::DrawGameLayer(ui::Context& ctx, const gfx::Rect& area, bool m
             // Each screen at its own size; what the second display shows is drawn by its own frame.
             const bool integer = size_ == ScreenSize::PixelPerfect ||
                                  svc.settings->GetBool("player.integer_scale", false);
-            dual_.DrawMain(ctx, room, integer, view_ == View::Closed && !touch_.Visible(), black);
+            const std::vector<gfx::Rect> no_explicit;
+            dual_.DrawMain(ctx, room, integer, view_ == View::Closed && !touch_.Visible(), black,
+                           portrait_deck ? touch_.SkinScreens() : no_explicit);
         } else if (!black) {
             const Placement placement = Place(size_, room, snapshot.frame_width, snapshot.frame_height,
                                               snapshot.aspect, canvas.Scale());
@@ -317,7 +330,6 @@ void PlayerScreen::DrawGameLayer(ui::Context& ctx, const gfx::Rect& area, bool m
             svc.player->Draw(canvas, placement.area);
         }
     }
-    const Services::SafePadding safe = SafeMargins();
     const float room_bottom = portrait_deck ? touch_.GameRoom().Bottom() - area.y : area.h;
     const gfx::Rect overlay_room{
         area.x + safe.left,
@@ -361,6 +373,14 @@ void PlayerScreen::HandlePlayTouch(const input::Event& event, float menu_corner)
     }
     if (action.swap_screens) {
         dual_.Swap();
+        return;
+    }
+    if (action.quick_save) {
+        RunShortcut(player::Shortcut::SaveState);
+        return;
+    }
+    if (action.quick_load) {
+        RunShortcut(player::Shortcut::LoadState);
         return;
     }
     if (action.consumed) {

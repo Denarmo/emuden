@@ -100,6 +100,30 @@ void SetFullscreen(bool on) {
     g_services.settings->SetBool("window.fullscreen", on);
 }
 
+void TrimMemory(bool aggressive) {
+    Services& svc = g_services;
+    const std::size_t before_count = svc.textures ? svc.textures->ReadyCount() : 0;
+    const std::size_t before_bytes = svc.textures ? svc.textures->TextureBytes() : 0;
+    if (svc.textures) {
+        svc.textures->Trim(aggressive);
+    }
+    for (const auto& hook : Registry::Get().Trims()) {
+        hook(aggressive);
+    }
+    if (aggressive && svc.device) {
+        svc.device->Flush();
+    }
+    pal::TrimHeap();
+    const std::size_t after_count = svc.textures ? svc.textures->ReadyCount() : 0;
+    const std::size_t after_bytes = svc.textures ? svc.textures->TextureBytes() : 0;
+    if (before_count != after_count || aggressive) {
+        log::Info("app", "trim ({}): textures {} -> {} ({:.1f} -> {:.1f} MiB)",
+                  aggressive ? "aggressive" : "moderate", before_count, after_count,
+                  static_cast<double>(before_bytes) / (1024.0 * 1024.0),
+                  static_cast<double>(after_bytes) / (1024.0 * 1024.0));
+    }
+}
+
 int Run(int argc, char** argv) {
     if (const Status started = pal::Init(); !started) {
         log::Error("app", "{}", started.error);
@@ -211,6 +235,9 @@ int Run(int argc, char** argv) {
         int fps_frames = 0;
         double quit_since = -1;
         bool quit_again = false;
+        bool was_hidden = false;
+        bool was_engine_running = false;
+        bool was_overlay = false;
         while (true) {
             const double now = pal::NowSeconds();
             if (svc.quit) {
@@ -285,6 +312,17 @@ int Run(int argc, char** argv) {
                 pal::SleepMs(50);
                 continue;
             }
+            const bool engine_running = svc.engine && svc.engine->Running();
+            const pal::TrimLevel pending_trim = pal::TakeTrimRequest();
+            const bool became_hidden = hidden && !was_hidden;
+            const bool launched_engine = engine_running && !was_engine_running;
+            was_hidden = hidden;
+            was_engine_running = engine_running;
+            if (launched_engine || became_hidden || pending_trim != pal::TrimLevel::None) {
+                TrimMemory(launched_engine || became_hidden || pending_trim == pal::TrimLevel::Aggressive);
+            }
+            const bool overlay_ready = hidden && pal::engine_apps::OverlayReady();
+            textures.SetSuspended(hidden && !overlay_ready && !pal::GetSecondDisplay().Ready());
             textures.Pump();
             for (const auto& hook : registry.Frame()) {
                 hook();
@@ -355,6 +393,14 @@ int Run(int argc, char** argv) {
                 svc.window->Swap();
             } else if (!pal::GetSecondDisplay().Ready()) {
                 pal::SleepMs(svc.engine->Running() ? 16 : 100); // nothing shown: wait, or poll fast during engine run
+            }
+            if (was_overlay && !overlay && hidden) {
+                TrimMemory(true);
+            }
+            was_overlay = overlay;
+            if (svc.engine && svc.engine->Running() && !was_engine_running) {
+                was_engine_running = true;
+                TrimMemory(true);
             }
             // Without vsync (a hidden or occluded window) the loop must not spin.
             if (pal::NowSeconds() - now < 0.002) {

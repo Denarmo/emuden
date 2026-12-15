@@ -24,6 +24,7 @@ struct GameObject {
     std::string label_edge; // "none", "paper" or "foil": the sticker's border round the cover
     bool smoke = false;          // see-through tinted shell (its colour's alpha), PCB/tray inside
     bool photo = false;          // real cartridge front photograph projected onto the 3D mould
+    bool drawn_face = false;     // `photo` without a photograph: its front drawn (no cart scan found)
     bool has_back_photo = false; // real cartridge back photograph present (skip sculpted rear panel)
     bool metallic_shell = false; // metallic gold/anodized plastic shell (Zelda gold carts)
     bool glossy_shell = false;   // glossy translucent polycarbonate finish on photo-mapped shells

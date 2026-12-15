@@ -142,9 +142,11 @@ CoreInfo RealHost::DescribeEngineApp(const Loaded& loaded, const SystemDef& syst
     info.engine.level = spec.level;
     info.engine.capabilities = spec.capabilities;
     info.engine.needs = spec.needs;
+    info.engine.args = spec.args;
     info.engine.package = spec.package;
     info.engine.cert_sha256 = spec.cert_sha256;
     info.engine.store_url = spec.store_url;
+    info.games = core.games;
     const bool android = IsAndroidKey(deps_.platform_key);
     info.engine.downloadable = android ? spec.apk.has_value() : core.DownloadFor(deps_.platform_key) != nullptr;
     info.installed = EngineAppGood(loaded, core);
@@ -153,8 +155,10 @@ CoreInfo RealHost::DescribeEngineApp(const Loaded& loaded, const SystemDef& syst
         info.library = EngineDir(key) / PathFromUtf8(engines_.at(key).executable);
         info.engine.executable = info.library;
     }
-    // The widescreen row works through the engine's standard setting.
-    info.widescreen_options = {{"video.widescreen_patches", "true"}};
+    // The widescreen row works through the engine's standard setting (ECP levels 1+).
+    if (spec.level >= 1) {
+        info.widescreen_options = {{"video.widescreen_patches", "true"}};
+    }
     AddLanguageHint(core, info);
     AddSettingHints(loaded, system, core, info);
     return info;

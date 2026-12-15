@@ -151,6 +151,12 @@ void BuildCase(Built& b, const GameObject& o) {
     // Outer crystal-clear protective vinyl pocket over the insert.
     gfx::AddSlab(b.clear, RoundedOutline(sw + 0.0015f, sh + 0.0015f, r * 0.42f, r * 0.42f, 0, 4), d + 0.006f,
                  std::min(0.006f, d * 0.12f), All(Part::Clear), 0, sx, 0, 2);
+    if (o.style == "pcstream") {
+        // Sleek cyan top accent rail distinguishing PC streaming cases on the shelf.
+        const std::size_t from = b.solid.size();
+        gfx::AddBox(b.solid, a * 0.88f, 0.006f, d * 0.84f, Part::Paint, 0, 0.5f - rim_y * 0.45f, 0, 0.96f);
+        PaintFrom(b.solid, from, gfx::Color{38, 174, 214, 255});
+    }
 }
 
 void BuildJewel(Built& b, const GameObject& o) {
@@ -233,6 +239,34 @@ void BuildJewel(Built& b, const GameObject& o) {
     for (const float side : {-1.0f, 1.0f}) {
         gfx::AddSlab(b.clear, RoundedOutline(0.014f, 0.056f, 0.005f, 0.005f, 0, 3), d * 0.88f, 0.003f,
                      All(rim_acrylic), 0, -a * 0.5f - 0.004f, side * 0.37f, 2);
+    }
+}
+
+void BuildManualBooklet(std::vector<gfx::MeshVertex>& out, float aspect, float depth) {
+    const float a = std::clamp(aspect, 0.48f, 1.35f);
+    const float d = std::clamp(depth, 0.018f, 0.075f);
+    const float r = 0.008f;
+
+    // Main booklet block: printed satin front cover, back cover, folded spine, and matte paper edges.
+    SlabParts parts;
+    parts.front = Part::Print;
+    parts.back = Part::CartonBack;
+    parts.spine = Part::CartonSpine;
+    parts.side = Part::Paper;
+    parts.top_bottom = Part::Paper;
+    parts.bevel = Part::Paper;
+    parts.ao_front = 1.0f;
+    parts.ao_back = 0.96f;
+    parts.ao_wall = 0.88f;
+    gfx::AddSlab(out, RoundedOutline(a, 1.0f, r, r, 0, 4), d, 0.0045f, parts, 0, 0, 0, 3);
+
+    // Subtle folded spine crease along the front cover hinge.
+    const float crease_x = -a * 0.5f + 0.022f;
+    gfx::AddBox(out, 0.005f, 0.985f, 0.002f, Part::Dark, crease_x, 0.0f, d * 0.5f + 0.0005f, 0.58f);
+
+    // Two gleaming brushed-steel saddle-stitch spine staples along the left (-x) fold.
+    for (const float sy : {-0.24f, 0.24f}) {
+        gfx::AddBox(out, 0.0045f, 0.068f, 0.006f, Part::Steel, -a * 0.5f - 0.0015f, sy, 0.0f, 0.92f);
     }
 }
 

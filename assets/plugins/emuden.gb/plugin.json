@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "emuden.gb",
   "name": "Game Boy",
-  "version": "1.1.2",
+  "version": "1.2.1",
   "kind": "console",
   "engine": "libretro",
   "publisher": "EmuDEN",

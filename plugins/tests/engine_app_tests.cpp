@@ -332,3 +332,168 @@ TEST_CASE("on Android the built-in engine is an engine app", "[plugins][engine-a
     CHECK(core->engine.level == 2);
     CHECK_FALSE(core->installed);
 }
+
+TEST_CASE("a level-0 engine app carries launch args and matches games by ASCII or hex header",
+          "[plugins][engine-app]") {
+    ScratchDir scratch;
+    Jobs jobs(1);
+    FakeWeb web;
+    const std::string zip = StoredZipOf({{"App/app.exe", EXE}});
+    const std::string core_zip = StoredZipOf({{"testcore_libretro.dll", "core"}});
+    web.files["https://example.org/app.zip"] = zip;
+    web.files["https://example.org/core.zip"] = core_zip;
+    const std::string manifest_text = R"({"manifest_version":1,"id":"emuden.test3ds","name":"Test 3DS",
+      "version":"1.0.0","kind":"console","engine":"libretro","publisher":"EmuDEN","api":1,"needs":["engine.libretro"],
+      "systems":[{"id":"test3ds","name":"Test 3DS","cores":["testcore","fulldex"],"default_core":"testcore"}],
+      "components":[
+        {"id":"testcore","type":"libretro-core","name":"Test Core",
+         "downloads":{"test-plat":{"url":"https://example.org/core.zip","sha256":")" + HashOf(core_zip) +
+        R"(","size":)" + std::to_string(core_zip.size()) + R"(,"archive":"zip","entry":"testcore_libretro.dll"}}},
+        {"id":"fulldex","type":"engine-app","name":"Pokemon FullDex","version":"1.9.2",
+         "ecp":{"id":"io.github.mamesj.pokemonds","level":0},
+         "args":["--rom","{content}"],
+         "games":{"offset":264,"length":8,"encoding":"hex","codes":["005D050000000400","nothex","005D"]},
+         "executable":{"test-plat":"App/app.exe"},
+         "downloads":{"test-plat":{"url":"https://example.org/app.zip","sha256":")" + HashOf(zip) +
+        R"(","size":)" + std::to_string(zip.size()) + R"(,"archive":"zip","entry":"App/"}}}]})";
+    scratch.Write("plugins/emuden.test3ds/plugin.json", manifest_text);
+
+    store::Settings settings(scratch.dir / "settings.json");
+    Config config;
+    config.data_dir = scratch.dir;
+    config.jobs = &jobs;
+    config.settings = &settings;
+    HostDeps deps;
+    deps.http = web.Getter();
+    deps.source = "github:tester/plugins@main";
+    deps.platform_key = "test-plat";
+    deps.bundled = false;
+    auto host = CreateHostWith(config, std::move(deps));
+
+    const auto cores = host->CoresFor("test3ds");
+    REQUIRE(cores.size() == 2);
+    const CoreInfo& fulldex = cores[1];
+    CHECK(fulldex.id == "fulldex");
+    CHECK(fulldex.runner == Runner::Engine);
+    CHECK(fulldex.engine.level == 0);
+    CHECK(fulldex.engine.args == std::vector<std::string>{"--rom", "{content}"});
+    CHECK(fulldex.widescreen_options.empty());
+    CHECK(fulldex.games.offset == 264);
+    CHECK(fulldex.games.length == 8);
+    REQUIRE(fulldex.games.codes.size() == 1);
+    const std::string expected_id("\x00\x5d\x05\x00\x00\x00\x04\x00", 8);
+    CHECK(fulldex.games.codes[0] == expected_id);
+
+    std::string matching_rom(300, '\x11');
+    matching_rom.replace(264, 8, expected_id);
+    scratch.Write("roms/x.3ds", matching_rom);
+    scratch.Write("roms/other.3ds", std::string(300, '\x22'));
+    scratch.Write("roms/short.3ds", "short");
+    CHECK(fulldex.games.MatchesFile(scratch.dir / "roms" / "x.3ds"));
+    CHECK_FALSE(fulldex.games.MatchesFile(scratch.dir / "roms" / "other.3ds"));
+    CHECK_FALSE(fulldex.games.MatchesFile(scratch.dir / "roms" / "short.3ds"));
+}
+
+TEST_CASE("companion game-matched cores and installed engine apps detect and install updates",
+          "[plugins][engine-app]") {
+    ScratchDir scratch;
+    Jobs jobs(1);
+    FakeWeb web;
+    const std::string main_zip = StoredZipOf({{"mgba_libretro.dll", "mgba"}});
+    const std::string comp_v1 = StoredZipOf({{"gbads_libretro.dll", "gbads-v1"}});
+    const std::string comp_v2 = StoredZipOf({{"gbads_libretro.dll", "gbads-v2-updated"}});
+    const std::string eng_v1 = StoredZipOf({{"FullDex/fulldex.exe", "fulldex-v1"}});
+    const std::string eng_v2 = StoredZipOf({{"FullDex/fulldex.exe", "fulldex-v2-updated"}});
+    web.files["https://example.org/mgba.zip"] = main_zip;
+    web.files["https://example.org/gbads1.zip"] = comp_v1;
+    web.files["https://example.org/gbads2.zip"] = comp_v2;
+    web.files["https://example.org/fd1.zip"] = eng_v1;
+    web.files["https://example.org/fd2.zip"] = eng_v2;
+
+    const auto write_manifest = [&](const std::string& gbads_url, const std::string& gbads_zip,
+                                    const std::string& fd_url, const std::string& fd_zip) {
+        scratch.Write("plugins/emuden.testgba/plugin.json",
+                      R"({"manifest_version":1,"id":"emuden.testgba","name":"Test GBA","version":"1.0.0",
+                        "kind":"console","engine":"libretro","publisher":"EmuDEN","api":1,"needs":["engine.libretro"],
+                        "systems":[{"id":"testgba","name":"Test GBA","cores":["mgba","fulldex","gbads"],
+                                    "default_core":"mgba"}],
+                        "components":[
+                          {"id":"mgba","type":"libretro-core","name":"mGBA",
+                           "downloads":{"test-plat":{"url":"https://example.org/mgba.zip","sha256":")" +
+                          HashOf(main_zip) + R"(","size":)" + std::to_string(main_zip.size()) +
+                          R"(,"archive":"zip","entry":"mgba_libretro.dll"}}},
+                          {"id":"gbads","type":"libretro-core","name":"GBA DS",
+                           "games":{"offset":172,"length":4,"codes":["BPEE"]},
+                           "downloads":{"test-plat":{"url":")" + gbads_url + R"(","sha256":")" +
+                          HashOf(gbads_zip) + R"(","size":)" + std::to_string(gbads_zip.size()) +
+                          R"(,"archive":"zip","entry":"gbads_libretro.dll"}}},
+                          {"id":"fulldex","type":"engine-app","name":"Pokemon FullDex",
+                           "ecp":{"id":"io.github.mamesj.pokemonds","level":0},
+                           "args":["--rom","{content}"],
+                           "games":{"offset":172,"length":4,"codes":["BPEE"]},
+                           "executable":{"test-plat":"FullDex/fulldex.exe"},
+                           "downloads":{"test-plat":{"url":")" + fd_url + R"(","sha256":")" +
+                          HashOf(fd_zip) + R"(","size":)" + std::to_string(fd_zip.size()) +
+                          R"(,"archive":"zip","entry":"FullDex/"}}}]})");
+    };
+    const auto open_host = [&]() {
+        auto settings = std::make_unique<store::Settings>(scratch.dir / "settings.json");
+        Config config;
+        config.data_dir = scratch.dir;
+        config.jobs = &jobs;
+        config.settings = settings.get();
+        HostDeps deps;
+        deps.http = web.Getter();
+        deps.source = "github:tester/plugins@main";
+        deps.platform_key = "test-plat";
+        deps.bundled = false;
+        return std::make_pair(std::move(settings), CreateHostWith(config, std::move(deps)));
+    };
+
+    write_manifest("https://example.org/gbads1.zip", comp_v1, "https://example.org/fd1.zip", eng_v1);
+    {
+        auto [settings, host] = open_host();
+        const JobPtr job = host->Install("testgba");
+        jobs.Wait(job);
+        REQUIRE(job->State() == JobState::Done);
+        // Companion libretro core installs automatically; game-matched engine-app stays on-demand.
+        const auto cores = host->CoresFor("testgba");
+        REQUIRE(cores.size() == 3);
+        CHECK(cores[0].installed);        // mgba
+        CHECK_FALSE(cores[1].installed);  // fulldex
+        CHECK(cores[2].installed);        // gbads
+        CHECK_FALSE(host->FindConsole("testgba")->update_available);
+    }
+
+    // Companion libretro core updates to v2 -> update_available flips true and Install updates it.
+    write_manifest("https://example.org/gbads2.zip", comp_v2, "https://example.org/fd1.zip", eng_v1);
+    {
+        auto [settings, host] = open_host();
+        REQUIRE(host->FindConsole("testgba")->update_available);
+        const JobPtr job = host->Install("testgba");
+        jobs.Wait(job);
+        REQUIRE(job->State() == JobState::Done);
+        CHECK_FALSE(host->FindConsole("testgba")->update_available);
+        CHECK(ReadTextFile(scratch.dir / "cores" / "gbads_libretro.dll").value_or("") == "gbads-v2-updated");
+
+        // Installing the game-matched engine-app explicitly works on demand.
+        const JobPtr fd_job = host->InstallCore("testgba", "fulldex");
+        jobs.Wait(fd_job);
+        REQUIRE(fd_job->State() == JobState::Done);
+        CHECK(host->CoresFor("testgba")[1].installed);
+        CHECK_FALSE(host->FindConsole("testgba")->update_available);
+    }
+
+    // Once installed, a newer engine-app download also flags update_available and updates via Install.
+    write_manifest("https://example.org/gbads2.zip", comp_v2, "https://example.org/fd2.zip", eng_v2);
+    {
+        auto [settings, host] = open_host();
+        REQUIRE(host->FindConsole("testgba")->update_available);
+        const JobPtr job = host->Install("testgba");
+        jobs.Wait(job);
+        REQUIRE(job->State() == JobState::Done);
+        CHECK_FALSE(host->FindConsole("testgba")->update_available);
+        CHECK(ReadTextFile(scratch.dir / "engines" / "fulldex" / "FullDex" / "fulldex.exe").value_or("") ==
+              "fulldex-v2-updated");
+    }
+}

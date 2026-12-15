@@ -139,6 +139,7 @@ private:
                 guard.live = false;
             }
         } closed{*guard};
+        auto op_cancel = std::make_shared<std::atomic<bool>>(false);
         host_->Invoke(
             id_, {"provider", function}, std::move(args),
             [waiting](Values values) {
@@ -151,11 +152,13 @@ private:
                 if (guard->live && guard->progress) {
                     guard->progress(done, total);
                 }
-            });
+            },
+            op_cancel);
         std::unique_lock lock(waiting->mutex);
         const auto until = std::chrono::steady_clock::now() + CALL_LIMIT;
         while (!waiting->result) {
             if ((cancel_ != nullptr && cancel_->load()) || std::chrono::steady_clock::now() >= until) {
+                op_cancel->store(true);
                 return Status::Fail("cancelled");
             }
             waiting->done.wait_for(lock, std::chrono::milliseconds(200));

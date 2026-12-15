@@ -136,7 +136,10 @@ TEST_CASE("every bundled manifest is read") {
             REQUIRE(cores.size() == 4);
             CHECK(cores[0]->id == "mgba");
             CHECK(cores[0]->DownloadFor("windows-x86_64")->entry == "mgba_libretro.dll");
+            CHECK(manifest->FindComponent("fulldex") == nullptr);
             CHECK(manifest->CoresFor(manifest->systems.front(), "android-arm64").size() == 4);
+        } else if (manifest->id == "emuden.gbc") {
+            CHECK(manifest->FindComponent("fulldex") == nullptr);
         } else if (manifest->id == "emuden.psx") {
             saw_psx = true;
             CHECK(console.scan.index_extensions == std::vector<std::string>{"m3u", "cue"});
@@ -156,12 +159,38 @@ TEST_CASE("every bundled manifest is read") {
             REQUIRE(console.bios.size() == 1);
             CHECK(console.bios[0].cores == std::vector<std::string>{"psx2-ecp"});
         } else if (manifest->id == "emuden.gba") {
-            // GBA DS is chosen by ROM code for the games it has a second screen for.
+            // GBA DS is suggested by ROM code for the games it has a second screen for; Pokemon
+            // FullDex is a unified DS+GBA libretro core matched for Gen 3 Pokemon games.
             const Component* gbads = manifest->FindComponent("gbads");
             REQUIRE(gbads != nullptr);
             CHECK(gbads->games.offset == 0xAC);
+            CHECK(gbads->games.codes.size() >= 300);
             CHECK(std::find(gbads->games.codes.begin(), gbads->games.codes.end(), "A2CP") != gbads->games.codes.end());
+            CHECK(std::find(gbads->games.codes.begin(), gbads->games.codes.end(), "BPEE") != gbads->games.codes.end());
+            const Component* fulldex = manifest->FindComponent("fulldex");
+            REQUIRE(fulldex != nullptr);
+            CHECK(fulldex->type == "libretro-core");
+            CHECK(fulldex->options_name == "Pokemon FullDex");
+            CHECK(fulldex->games.offset == 0xAC);
+            CHECK(fulldex->games.codes.size() == 29);
+            CHECK(fulldex->OffersPlatform("windows-x86_64"));
+            CHECK(fulldex->OffersPlatform("android-arm64"));
+            CHECK(fulldex->DownloadFor("windows-x86_64")->entry == "fulldex_libretro.dll");
+            CHECK(fulldex->DownloadFor("android-arm64")->entry == "fulldex_libretro_android.so");
             CHECK(manifest->systems.front().cores.front() == "mgba");
+        } else if (manifest->id == "emuden.nds") {
+            const Component* fulldex = manifest->FindComponent("fulldex");
+            REQUIRE(fulldex != nullptr);
+            CHECK(fulldex->type == "libretro-core");
+            CHECK(fulldex->options_name == "Pokemon FullDex");
+            CHECK(fulldex->games.offset == 0x0C);
+            CHECK(fulldex->games.codes.size() == 58);
+            CHECK(fulldex->OffersPlatform("windows-x86_64"));
+            CHECK(fulldex->OffersPlatform("android-arm64"));
+            CHECK(fulldex->DownloadFor("windows-x86_64")->entry == "fulldex_libretro.dll");
+            CHECK(fulldex->DownloadFor("android-arm64")->entry == "fulldex_libretro_android.so");
+        } else if (manifest->id == "emuden.n3ds") {
+            CHECK(manifest->FindComponent("fulldex") == nullptr);
         } else if (manifest->id == "emuden.msx") {
             // blueMSX runs on the free C-BIOS, which comes as system files.
             CHECK(console.bios.empty());

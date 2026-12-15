@@ -95,6 +95,9 @@ struct GameFaces {
     std::string cart;      // the cartridge's front, the whole cartridge on a clear ground
     std::string cart_back; // the cartridge's back
     std::string disc;      // the disc's printed side, round on a clear ground
+    /// The box's front, for a game whose own picture is not one (a Switch game's square icon);
+    /// empty when its cover is the box's front already.
+    std::string front;
     /// The faces are the game a ROM hack was made from: its cartridge and box, not its disc.
     /// Its own cover belongs on the label.
     bool base_game = false;
@@ -123,6 +126,12 @@ public:
     virtual std::vector<Folder> Folders() const = 0;
     virtual Status AddFolder(const std::string& path, const std::string& system = {}) = 0;
     virtual Status RemoveFolder(const std::string& path) = 0;
+    /// Permanently deletes the game's file(s) from disk and drops the entry from the library.
+    /// Never deletes PC/store/streaming entries. Saves, states, and play records stay untouched.
+    virtual Status DeleteGame(const std::string& id) {
+        (void)id;
+        return Status::Fail("Deleting games is not supported");
+    }
 
     /// Rescans every folder as a job with progress and cancel; artwork follows in the same
     /// job. The entries change while it runs, in steps.
@@ -229,6 +238,12 @@ public:
     /// Games shown with a drawn placeholder ask for their box again with the next scan (a
     /// hack's base game may be found now), instead of waiting out the week a miss is kept.
     virtual void RetryCovers() {}
+
+    /// Looks up or resolves a cover image for a game by `system` and `name` (such as a remote
+    /// game not yet on this device). Checks existing indexed entries first, then runs the
+    /// artwork cache/online/placeholder resolver. Blocking: call from a job.
+    virtual std::string ResolveCoverForName(const std::string& system, const std::string& name,
+                                            const std::function<bool()>& stopping = {});
 };
 
 /// An answer to a GET: status 0 when the request never got one.

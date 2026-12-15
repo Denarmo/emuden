@@ -179,6 +179,35 @@ Services::SafePadding SafeMargins() {
     return Svc().safe;
 }
 
+ui::Node* AddBottomRailBar(ui::Node& parent, const std::string& current_route,
+                           const ui::Theme& theme, const Services::SafePadding& safe) {
+    const auto& entries = Registry::Get().Rail();
+    ui::Node* rail = parent.Add(ui::MakeBox(ui::Axis::Row, 4));
+    rail->id = "rail";
+    rail->chrome = true;
+    rail->height = BOTTOM_RAIL_HEIGHT + safe.bottom;
+    rail->background = theme.panel;
+    rail->align = ui::Align::Center;
+    rail->pad_left = 8.0f + safe.left;
+    rail->pad_right = 8.0f + safe.right;
+    rail->pad_top = 4.0f;
+    rail->pad_bottom = 4.0f + safe.bottom;
+    if (entries.size() > 6) {
+        rail->scrollable = true;
+    }
+    for (const RailEntry& entry : entries) {
+        auto* icon = rail->Emplace<RailIcon>(entry.route, entry.label, true);
+        icon->selected = entry.route == current_route;
+        if (entries.size() > 6) {
+            icon->grow = 0;
+            icon->width = 66;
+        }
+        icon->id = "rail." + entry.route;
+        icon->on_activate = GoTo(entry.route, current_route);
+    }
+    return rail;
+}
+
 ui::Node* BuildRailFrame(ui::Page& page, const std::string& title) {
     const ui::Theme& theme = *Svc().theme;
     const float width = PageWidth();
@@ -196,6 +225,7 @@ ui::Node* BuildRailFrame(ui::Page& page, const std::string& title) {
         content->id = "content";
         content->grow = 1;
         content->pad_left = theme.margin + (bottom ? safe.left : 0.0f);
+        content->pad_right = bottom ? (theme.margin + safe.right) : 0.0f;
         content->pad_top = std::max(slim || bottom ? 20.0f : 28.0f, safe.top + 8.0f);
         if (!title.empty()) {
             content->Emplace<ui::Label>(title, slim || bottom ? theme.text_title - 4 : theme.text_title,
@@ -207,13 +237,9 @@ ui::Node* BuildRailFrame(ui::Page& page, const std::string& title) {
         const auto& entries = Registry::Get().Rail();
         for (const RailEntry& entry : entries) {
             ui::Node* item = nullptr;
-            if (bottom || slim) {
-                auto* icon = rail->Emplace<RailIcon>(entry.route, entry.label, bottom);
+            if (slim) {
+                auto* icon = rail->Emplace<RailIcon>(entry.route, entry.label, false);
                 icon->selected = entry.route == page.Route();
-                if (bottom && entries.size() > 7) {
-                    icon->grow = 0;
-                    icon->width = 68;
-                }
                 item = icon;
             } else {
                 auto* button = rail->Emplace<ui::Button>(entry.label);
@@ -228,20 +254,7 @@ ui::Node* BuildRailFrame(ui::Page& page, const std::string& title) {
 
     if (bottom) {
         add_content();
-        ui::Node* rail = root.Add(ui::MakeBox(ui::Axis::Row, 4));
-        rail->id = "rail";
-        rail->chrome = true;
-        rail->height = BOTTOM_RAIL_HEIGHT + safe.bottom;
-        rail->background = theme.panel;
-        rail->align = ui::Align::Center;
-        rail->pad_left = 8.0f + safe.left;
-        rail->pad_right = 8.0f + safe.right;
-        rail->pad_top = 4.0f;
-        rail->pad_bottom = 4.0f + safe.bottom;
-        if (Registry::Get().Rail().size() > 7) {
-            rail->scrollable = true;
-        }
-        add_rail_entries(rail);
+        AddBottomRailBar(root, page.Route(), theme, safe);
         return content;
     }
 

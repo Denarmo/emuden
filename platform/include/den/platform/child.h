@@ -47,6 +47,9 @@ public:
     virtual bool ConfirmClose() = 0;
     /// Ends it and everything it started, now.
     virtual void Kill() = 0;
+    /// Grants the child process permission to activate its window in the foreground (Windows
+    /// foreground lock handoff). No-op where the platform needs nothing.
+    virtual void AllowForeground() {}
     /// Its standard input and output, when started with ChildDesc::channel. Owned by the child.
     virtual Stream* Channel() {
         return nullptr;

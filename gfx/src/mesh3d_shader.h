@@ -399,10 +399,19 @@ inline constexpr const char* FRAGMENT_TAIL = R"(
         cc_rough = mix(plast_cc_r, 0.13, in_lbl);
         vec2 s = (v_uv - u_sticker.xy) / max(u_sticker.zw, vec2(0.0001));
         if (u_has_tex == 1 && u_sticker.z > 0.0 && all(greaterThanEqual(s, vec2(0.0))) && all(lessThanEqual(s, vec2(1.0)))) {
-            base_srgb = texture(u_tex, u_label.xy + s * u_label.zw).rgb;
-            roughness = 0.28;
-            metallic = 0.0;
-            clearcoat = 0.45;
+            // A cover laid on the label (a drawn front): the same laminated finish as a photographed label.
+            float cover_mask = 1.0;
+            if (u_photo_label.z > 0.01 && u_sticker.z >= u_photo_label.z - 0.01) {
+                vec2 q = abs(s - 0.5) - vec2(0.5 - 0.045);
+                float sd = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - 0.045;
+                cover_mask = 1.0 - smoothstep(-0.008, 0.004, sd);
+            }
+            vec3 tex_c = texture(u_tex, u_label.xy + s * u_label.zw).rgb;
+            base_srgb = mix(base_srgb, tex_c, cover_mask);
+            roughness = mix(roughness, 0.26, cover_mask);
+            metallic = mix(metallic, 0.0, cover_mask);
+            clearcoat = mix(clearcoat, 0.48, cover_mask);
+            cc_rough = mix(cc_rough, 0.13, cover_mask);
         }
     } else if (part == 15) {
         base_srgb = vec3(0.04, 0.05, 0.045);

@@ -107,9 +107,16 @@ LoadedFaces Load(const std::string& id, Job& job) {
             out.cart_is_label = reading.label_only;
         }
     }
-    if (const std::optional<library::Entry> entry = library.Find(id); entry && !entry->placeholder_cover) {
+    if (const std::optional<library::Entry> entry = library.Find(id); entry) {
+        // The box's front: the database's when the game's own picture is not one (a Switch
+        // game's square icon), else its cover.
         gfx::ImageData cover;
-        out.cover = Cleaned(entry->cover, FaceKind::Cover, &cover);
+        if (!f.front.empty()) {
+            out.cover = Cleaned(f.front, FaceKind::Cover, &cover);
+        }
+        if (out.cover.empty() && !entry->placeholder_cover) {
+            out.cover = Cleaned(entry->cover, FaceKind::Cover, &cover);
+        }
         if (!out.cover.empty()) {
             out.cover_aspect = static_cast<float>(cover.width) / static_cast<float>(cover.height);
             double sum[3] = {0, 0, 0};

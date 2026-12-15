@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "den/app/app.h"
+#include "den/app/engine_loading_view.h"
 #include "den/app/player.h"
 #include "den/app/player_hooks.h"
 #include "den/player/buttons.h"
@@ -177,6 +178,9 @@ private:
     DualScreens dual_;               // a console with two screens
     TouchPad touch_;                 // console-authentic on-screen touch controller
     BlackFrames bfi_;
+    EngineLoadingView engine_loading_;
+    bool engine_cancelling_ = false;
+    bool loading_nav_pads_ = false;
     ScreenSize size_ = ScreenSize::Fit;
     float aspect_sent_ = 0;
     int fps_mode_ = 0;

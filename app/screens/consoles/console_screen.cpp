@@ -14,11 +14,15 @@
 #include "den/app/bios_import.h"
 #include "den/app/console_state.h"
 #include "den/app/app.h"
+#include "den/app/engine_setup.h"
 #include "den/app/gpu_driver_ui.h"
 #include "den/app/frame.h"
 #include "den/app/pages.h"
 #include "den/app/registry.h"
+#include "delta_skin.h"
 #include "den/base/files.h"
+#include "den/platform/pal.h"
+#include "den/player/session.h"
 
 namespace den::app {
 
@@ -128,12 +132,36 @@ public:
         } else {
             CoreRows(*console, rows);
         }
+        AppendEngineSettingsRow(*console, rows);
         if (auto gpu_row = ScopedGpuDriverRow(
                 "console.gpu_driver." + console->id, system::Scope::Console(console->id))) {
             rows.push_back(std::move(*gpu_row));
         }
+        {
+            const std::string sys_id = console->id;
+            ui::RowSpec skin_row = ValueRow(
+                "console.touch_skin." + sys_id, "Touch controller skin",
+                [sys_id] {
+                    const std::string cur = Svc().settings->GetString(TouchSkinSettingKey(sys_id), "auto");
+                    if (cur == "procedural") {
+                        return std::string("Classic procedural");
+                    }
+                    if (const auto active = ResolveActiveDeltaSkin(Svc().data_dir, sys_id, cur)) {
+                        return active->name;
+                    }
+                    return std::string("Classic procedural");
+                },
+                [sys_id] { Svc().stage->Push("touch_skins", {{"system", sys_id}}); });
+            skin_row.description = "Choose a .deltaskin overlay, import a file, or browse online providers";
+            rows.push_back(std::move(skin_row));
+        }
         AddRows(list, std::move(rows));
 
+        const bool has_engine_settings =
+            console->runner == plugins::Runner::Engine && !ResolveEngineCoreId(*console).empty();
+        if (has_engine_settings) {
+            return;
+        }
         const std::vector<plugins::SettingSpec> settings = svc.plugins->SettingsFor(system);
         // One heading per section, in the order the manifest first names them.
         std::vector<std::string> sections;
@@ -382,6 +410,78 @@ private:
                                "and saves and settings stay in that emulator";
             rows.push_back(std::move(note));
             RemoveRow(console, rows);
+        }
+    }
+
+    static std::string ResolveEngineCoreId(const plugins::Console& console) {
+        Services& svc = Svc();
+        if (const auto chosen = svc.plugins->CoreFor(console.id)) {
+            if (chosen->runner == plugins::Runner::Engine && chosen->engine.level >= 1) {
+                return chosen->id;
+            }
+        }
+        if (console.runner == plugins::Runner::Engine) {
+            if (const auto found = FoundEngineCore(console.id)) {
+                return found->id;
+            }
+            return player::FindManifestEngineCoreId(svc.data_dir, pal::AssetsDir(), console.id,
+                                                    pal::GetCaps().platform_key);
+        }
+        return {};
+    }
+
+    static void AppendEngineSettingsRow(const plugins::Console& console, std::vector<ui::RowSpec>& rows) {
+        Services& svc = Svc();
+        const std::string system = console.id;
+        const std::string engine_core_id = ResolveEngineCoreId(console);
+        if (!engine_core_id.empty()) {
+            ui::RowSpec row = ValueRow(
+                "console.engine_settings", "Engine Settings",
+                [engine_core_id] {
+                    const std::size_t count = player::ReadEngineOptions(*Svc().settings, engine_core_id).size();
+                    if (count == 0) {
+                        return std::string("Default");
+                    }
+                    return count == 1 ? std::string("1 customized") : std::format("{} customized", count);
+                },
+                [system] { Svc().stage->Push("engine_settings", {{"system", system}}); });
+            row.description = "Change engine settings (resolution, FSR, HDR and more) before opening a game";
+            rows.push_back(std::move(row));
+            return;
+        }
+        if (const auto chosen = svc.plugins->CoreFor(system)) {
+            const std::vector<KnownOption> opts = KnownOptionsFor(*chosen);
+            if (!opts.empty()) {
+                const std::size_t total = opts.size();
+                ui::RowSpec row = ValueRow(
+                    "console.engine_settings", "Engine Settings",
+                    [total] { return total == 1 ? std::string("1 option") : std::format("{} options", total); },
+                    [system] { Svc().stage->Push("engine_settings", {{"system", system}}); });
+                row.description = "Change core options for this console before opening a game";
+                rows.push_back(std::move(row));
+            }
+        }
+        // Installed specialized cores (e.g. Pokemon FullDex, GBA DS) also get direct Engine Settings rows.
+        const auto default_core = svc.plugins->CoreFor(system);
+        for (const plugins::CoreInfo& other : svc.plugins->CoresFor(system)) {
+            if ((default_core && other.id == default_core->id) || !other.Ready() ||
+                other.runner != plugins::Runner::Core) {
+                continue;
+            }
+            const std::vector<KnownOption> opts = KnownOptionsFor(other);
+            if (opts.empty()) {
+                continue;
+            }
+            const std::string cname = other.name.empty() ? other.id : other.name;
+            const std::size_t total = opts.size();
+            ui::RowSpec row = ValueRow(
+                "console.engine_settings." + other.id, cname + " Settings",
+                [total] { return total == 1 ? std::string("1 option") : std::format("{} options", total); },
+                [system, cid = other.id] {
+                    Svc().stage->Push("engine_settings", {{"system", system}, {"core", cid}});
+                });
+            row.description = "Configure " + cname + " options before opening a game";
+            rows.push_back(std::move(row));
         }
     }
 

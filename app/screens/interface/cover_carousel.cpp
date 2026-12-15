@@ -85,10 +85,11 @@ gfx::Rect CoverCarousel::LaunchRect() const {
 }
 
 float CoverCarousel::CoverHeight() const {
+    const bool portrait = rect.h > rect.w * 1.05f;
     // Room for the mirror image under the cover, and for the floating.
-    const float by_height = rect.h * spec_->cover_height;
-    const float by_width = rect.w * 0.42f / aspect_;
-    return std::max(40.0f, std::min(by_height, by_width));
+    const float by_height = rect.h * (portrait ? std::max(spec_->cover_height, 0.62f) : spec_->cover_height);
+    const float by_width = rect.w * (portrait ? 0.68f : 0.42f) / aspect_;
+    return std::max(portrait ? 96.0f : 40.0f, std::min(by_height, by_width));
 }
 
 float CoverCarousel::Step() const {
@@ -96,17 +97,21 @@ float CoverCarousel::Step() const {
 }
 
 CoverCarousel::Slot CoverCarousel::SlotAt(float offset) const {
+    const bool portrait = rect.h > rect.w * 1.05f;
     const float h_main = CoverHeight();
     const float w_main = h_main * aspect_;
     const float w_side = w_main * spec_->side_scale;
-    const float near = w_main * 0.5f + spec_->spacing + w_side * 0.5f;
+    const float item_gap = portrait ? std::min(spec_->spacing, 18.0f) : spec_->spacing;
+    const float near = w_main * 0.5f + item_gap + w_side * 0.5f;
     const float a = std::fabs(offset);
     const float weight = std::max(0.0f, 1.0f - a);
-    const float distance = a <= 1 ? a * near : near + (a - 1) * (w_side + spec_->spacing);
+    const float distance = a <= 1 ? a * near : near + (a - 1) * (w_side + item_gap);
     const float cx = rect.CenterX() + (offset < 0 ? -distance : distance);
     const float scale = spec_->side_scale + (1 - spec_->side_scale) * weight;
     const float h = h_main * scale, w = w_main * scale;
-    const float baseline = rect.y + spec_->bob + 10 + h_main;
+    const float baseline = portrait
+                               ? rect.y + (rect.h - h_main * (1.0f + REFLECTION_SHARE * 0.45f)) * 0.5f + h_main
+                               : rect.y + spec_->bob + 10 + h_main;
     return Slot{gfx::Rect{cx - w * 0.5f, baseline - h, w, h}, weight};
 }
 
@@ -138,6 +143,11 @@ bool CoverCarousel::OnNav(input::Nav nav) {
 bool CoverCarousel::WantsDrag(float x, float y) const {
     // A tap on the selected cover starts it; anywhere else on the row picks or swipes.
     return !games_.empty() && rect.Contains(x, y) && !FocusRect().Contains(x, y);
+}
+
+bool CoverCarousel::WantsSwipe(float x, float y) const {
+    // Horizontal thumb swipe works starting anywhere on the cover carousel.
+    return !games_.empty() && rect.Contains(x, y);
 }
 
 void CoverCarousel::DragTo(float x, float y) {

@@ -287,6 +287,86 @@ TEST_CASE("a game file naming an id gets its cover by that id") {
     CHECK(asked.size() == 2);
 }
 
+TEST_CASE("deleting a game removes its files and drops it from the library") {
+    const fs::path dir = FreshDir("delete");
+    const fs::path roms = dir / "roms";
+    const fs::path gba_file = roms / "gba" / "Golden Sun (USA).gba";
+    const fs::path keep_file = roms / "gba" / "Advance Wars (USA).gba";
+    const fs::path cue_file = roms / "psx" / "Racer (USA).cue";
+    const fs::path bin_file = roms / "psx" / "Racer (USA) (Track 1).bin";
+    const fs::path keep_psx = roms / "psx" / "Other.cue";
+    const fs::path steam_file = roms / "steam" / "App.steam";
+    Put(gba_file, "gba-rom");
+    Put(keep_file, "keep-gba");
+    Put(cue_file, "FILE \"Racer (USA) (Track 1).bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n");
+    Put(bin_file, "bin-data");
+    Put(keep_psx, "FILE \"Missing.bin\" BINARY\n");
+    Put(steam_file, "620");
+
+    Jobs jobs(2);
+    Config config;
+    config.data_dir = dir / "data";
+    config.jobs = &jobs;
+    config.offline = true;
+    auto lib = CreateLibrary(config);
+    lib->SetSystems(ParseSystems(R"([
+        {"id":"gba","name":"Game Boy Advance","content":{"extensions":["gba"]}},
+        {"id":"psx","name":"PlayStation","content":{"extensions":["cue"]}},
+        {"id":"steam","name":"Steam","content":{"extensions":["steam"]}}
+    ])"));
+    REQUIRE(lib->AddFolder(PathToUtf8(roms / "gba"), "gba"));
+    REQUIRE(lib->AddFolder(PathToUtf8(roms / "psx"), "psx"));
+    REQUIRE(lib->AddFolder(PathToUtf8(roms / "steam"), "steam"));
+    jobs.Wait(lib->Scan());
+
+    const auto find_by_name = [&](const std::string& needle) -> std::optional<Entry> {
+        for (const Entry& e : lib->Entries()) {
+            if (e.name.find(needle) != std::string::npos) {
+                return e;
+            }
+        }
+        return std::nullopt;
+    };
+    const auto gba = find_by_name("Golden Sun");
+    const auto cue = find_by_name("Racer");
+    const auto steam = find_by_name("App");
+    REQUIRE(gba.has_value());
+    REQUIRE(cue.has_value());
+    REQUIRE(steam.has_value());
+
+    // Delete single-file ROM: file is removed, entry disappears, revision bumps, keep_file remains.
+    const std::uint64_t rev_before = lib->Revision();
+    CHECK(lib->DeleteGame(gba->id).ok);
+    CHECK(lib->Revision() > rev_before);
+    CHECK_FALSE(fs::exists(gba_file));
+    CHECK(fs::exists(keep_file));
+    CHECK_FALSE(lib->Find(gba->id).has_value());
+
+    // Delete .cue index game: removes both .cue and referenced .bin track, keeps unrelated ROMs.
+    CHECK(lib->DeleteGame(cue->id).ok);
+    CHECK_FALSE(fs::exists(cue_file));
+    CHECK_FALSE(fs::exists(bin_file));
+    CHECK(fs::exists(keep_psx));
+    CHECK_FALSE(lib->Find(cue->id).has_value());
+
+    // Refuse missing id and refuse protected PC/Steam entry.
+    CHECK_FALSE(lib->DeleteGame("missing:id").ok);
+    CHECK_FALSE(lib->DeleteGame(steam->id).ok);
+    CHECK(fs::exists(steam_file));
+    CHECK(lib->Find(steam->id).has_value());
+
+    // Persist removal across reopening the library cache.
+    lib.reset();
+    auto reopened = CreateLibrary(config);
+    reopened->SetSystems(ParseSystems(R"([
+        {"id":"gba","name":"Game Boy Advance","content":{"extensions":["gba"]}},
+        {"id":"psx","name":"PlayStation","content":{"extensions":["cue"]}},
+        {"id":"steam","name":"Steam","content":{"extensions":["steam"]}}
+    ])"));
+    CHECK_FALSE(reopened->Find(gba->id).has_value());
+    CHECK_FALSE(reopened->Find(cue->id).has_value());
+}
+
 // Prints what the library finds in real folders: den_library_tests "[.live]".
 // EMUDEN_TEST_ROMS names the folder (D:/ROMS otherwise), EMUDEN_TEST_DATA the data folder.
 TEST_CASE("live scan", "[.live]") {

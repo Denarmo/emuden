@@ -1,0 +1,113 @@
+{
+  "manifest_version": 1,
+  "id": "emuden.switch2.mods",
+  "name": "Switch 2 Mod Browser",
+  "version": "1.0.0",
+  "kind": "feature",
+  "publisher": "EmuDEN",
+  "license": "GPL-3.0-or-later",
+  "summary": "Browse, search, and install Switch 2 and Switch mods from GameBanana with selective sub-mod bundle picking, instant enable/disable toggles, and Change mods support.",
+  "api": 1,
+  "needs": [
+    "kind.feature",
+    "feature.lua.1",
+    "feature.mods.1",
+    "feature.tr.1"
+  ],
+  "platforms": [
+    "any"
+  ],
+  "feature": {
+    "entry": "main.lua",
+    "icon": "icon.png",
+    "permissions": [
+      "http",
+      "download",
+      "library.read",
+      "game.files"
+    ],
+    "http": {
+      "hosts": [
+        "gamebanana.com",
+        "files.gamebanana.com",
+        "images.gamebanana.com",
+        "api.github.com",
+        "raw.githubusercontent.com"
+      ],
+      "min_interval_ms": 500
+    },
+    "systems": [
+      "switch2",
+      "switch"
+    ],
+    "limits": {
+      "memory_mb": 32,
+      "storage_mb": 2048
+    }
+  },
+  "translations": {
+    "es": {
+      "Browse, search, and install Switch 2 and Switch mods from GameBanana with selective sub-mod bundle picking, instant enable/disable toggles, and Change mods support.": "Explora, busca e instala mods de Switch 2 y Switch desde GameBanana con selección de sub-mods, activación o desactivación instantánea y opción de cambiar mods.",
+      "Switch 2 Mod Browser": "Explorador de mods Switch 2",
+      "Browse and install mods from GameBanana": "Explora e instala mods de GameBanana",
+      "Filter games or search GameBanana": "Filtrar juegos o buscar en GameBanana",
+      "My Games": "Mis juegos",
+      "With Mods": "Con mods",
+      "No Switch 2 or Switch games found": "No se encontraron juegos de Switch 2 o Switch",
+      "Add Switch 2 or Switch games to your library to browse and install mods for them.": "Añade juegos de Switch 2 o Switch a tu biblioteca para explorar e instalar mods.",
+      "No games with installed mods": "No hay juegos con mods instalados",
+      "Open a game to browse and install mods from GameBanana.": "Abre un juego para explorar e instalar mods desde GameBanana.",
+      "Popular": "Populares",
+      "Newest": "Nuevos",
+      "Updated": "Actualizados",
+      "Installed": "Instalados",
+      "Installed ({})": "Instalados ({})",
+      "{} active": "{} activos",
+      "{} installed": "{} instalados",
+      "Browse": "Explorar",
+      "Search mods": "Buscar mods",
+      "Change GameBanana game": "Cambiar juego de GameBanana",
+      "Which GameBanana game is {}?": "¿Qué juego de GameBanana es {}?",
+      "Search GameBanana games": "Buscar juegos en GameBanana",
+      "No matching games on GameBanana": "No hay juegos coincidentes en GameBanana",
+      "Loading mods": "Cargando mods",
+      "No mods found": "No se encontraron mods",
+      "Try another search or switch the matched GameBanana game.": "Prueba otra búsqueda o cambia el juego vinculado en GameBanana.",
+      "Load more": "Cargar más",
+      "Enabled": "Activado",
+      "Disabled": "Desactivado",
+      "Enable": "Activar",
+      "Disable": "Desactivar",
+      "Change mods": "Cambiar mods",
+      "Uninstall": "Desinstalar",
+      "Author": "Autor",
+      "Version": "Versión",
+      "Category": "Categoría",
+      "Likes": "Me gusta",
+      "Status": "Estado",
+      "Downloads": "Descargas",
+      "Sub-mods": "Sub-mods",
+      "Not installed": "No instalado",
+      "Download & Install": "Descargar e instalar",
+      "Select sub-mods to install": "Selecciona sub-mods para instalar",
+      "Change mods for {}": "Cambiar mods de {}",
+      "Select all": "Seleccionar todo",
+      "Install selected ({})": "Instalar seleccionados ({})",
+      "Save changes ({})": "Guardar cambios ({})",
+      "Select at least one sub-mod.": "Selecciona al menos un sub-mod.",
+      "Downloading {}": "Descargando {}",
+      "Inspecting archive": "Inspeccionando archivo",
+      "Installing {}": "Instalando {}",
+      "Installed {}": "Instalado {}",
+      "Updated sub-mods for {}": "Sub-mods actualizados para {}",
+      "Enabled {}": "Activado {}",
+      "Disabled {}": "Desactivado {}",
+      "Uninstalled {}": "Desinstalado {}",
+      "No installed mods for this game yet.": "Todavía no hay mods instalados para este juego.",
+      "RAR archives are not supported; choose a .zip or .7z file.": "Los archivos RAR no son compatibles; elige un archivo .zip o .7z.",
+      "GameBanana rate limit reached; try again in a few minutes.": "Límite de GameBanana alcanzado; inténtalo en unos minutos.",
+      "Search mods directly": "Buscar mods directamente",
+      "All Games": "Todos los juegos"
+    }
+  }
+}

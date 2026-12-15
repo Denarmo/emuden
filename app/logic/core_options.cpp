@@ -29,10 +29,26 @@ std::string WriteKnownOptions(const std::vector<KnownOption>& options) {
         for (const std::string& value : option.values) {
             values.items.push_back(JsonString(value));
         }
-        list.items.push_back(JsonObject({{"key", JsonString(option.key)},
-                                         {"label", JsonString(option.label)},
-                                         {"value", JsonString(option.fallback)},
-                                         {"values", std::move(values)}}));
+        std::vector<std::pair<std::string, JsonValue>> fields = {
+            {"key", JsonString(option.key)},
+            {"label", JsonString(option.label)},
+            {"value", JsonString(option.fallback)},
+            {"values", std::move(values)},
+        };
+        if (!option.category.empty()) {
+            fields.emplace_back("category", JsonString(option.category));
+        }
+        if (!option.help.empty()) {
+            fields.emplace_back("help", JsonString(option.help));
+        }
+        if (option.value_labels.size() == option.values.size() && !option.value_labels.empty()) {
+            JsonValue labels = JsonArray();
+            for (const std::string& label : option.value_labels) {
+                labels.items.push_back(JsonString(label));
+            }
+            fields.emplace_back("value_labels", std::move(labels));
+        }
+        list.items.push_back(JsonObject(std::move(fields)));
     }
     return WriteJson(list);
 }
@@ -44,11 +60,24 @@ std::vector<KnownOption> ParseKnownOptions(std::string_view text) {
         return out;
     }
     for (const JsonValue& item : parsed->items) {
-        KnownOption option{item.String("key"), item.String("label"), item.String("value"), {}};
+        KnownOption option;
+        option.key = item.String("key");
+        option.label = item.String("label");
+        option.fallback = item.String("value");
+        option.category = item.String("category");
+        option.help = item.String("help");
         if (const JsonValue* values = item.Find("values")) {
             for (const JsonValue& value : values->items) {
                 option.values.push_back(value.string);
             }
+        }
+        if (const JsonValue* labels = item.Find("value_labels")) {
+            for (const JsonValue& label : labels->items) {
+                option.value_labels.push_back(label.string);
+            }
+        }
+        if (option.value_labels.size() != option.values.size()) {
+            option.value_labels.clear();
         }
         if (!option.key.empty() && !option.values.empty()) {
             out.push_back(std::move(option));

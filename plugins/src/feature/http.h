@@ -26,8 +26,8 @@ namespace den::plugins::feature {
 
 inline constexpr std::uint64_t MAX_HTTP_BODY = 8ull << 20;
 inline constexpr std::uint64_t MAX_DOWNLOAD = 256ull << 20;
-/// For a plugin with game.files (den.mods): the releases it sets up are larger.
-inline constexpr std::uint64_t MAX_MOD_DOWNLOAD = 512ull << 20;
+/// For a plugin with game.files (den.mods): Switch 2 / PC mod releases can be large.
+inline constexpr std::uint64_t MAX_MOD_DOWNLOAD = 1536ull << 20;
 inline constexpr int BLOCKED_AFTER_429_SECONDS = 15 * 60;
 
 struct UrlParts {
@@ -87,7 +87,8 @@ public:
     /// Blocking. The request as the script made it (url, method, headers, body); the policy
     /// adds the user agent and limits. `max_file` bounds `to_file`.
     HttpAnswer Request(pal::HttpRequest request, std::uint64_t max_file,
-                       const std::function<void(float)>& progress);
+                       const std::function<void(std::uint64_t received, std::uint64_t total)>& progress,
+                       const std::atomic<bool>* call_cancel = nullptr);
 
     /// Blocking. Streams to `destination`; `progress` gets 0..1 (negative: size unknown).
     Status Download(const std::string& url, const std::filesystem::path& destination,
@@ -95,13 +96,14 @@ public:
 
 private:
     // Waits for a free slot and the host's pause. Fails when cancelled or the host is blocked.
-    Status Enter(const std::string& host, int interval_ms);
+    Status Enter(const std::string& host, int interval_ms, const std::atomic<bool>* call_cancel = nullptr);
     void Leave(const std::string& host, int status, int interval_ms);
     std::vector<std::pair<std::string, std::string>> Headers(
         const std::vector<std::pair<std::string, std::string>>& extra,
         bool authorization = false) const;
-    bool Cancelled() const {
-        return settings_.cancel != nullptr && settings_.cancel->load();
+    bool Cancelled(const std::atomic<bool>* call_cancel = nullptr) const {
+        return (settings_.cancel != nullptr && settings_.cancel->load()) ||
+               (call_cancel != nullptr && call_cancel->load());
     }
 
     HttpSettings settings_;

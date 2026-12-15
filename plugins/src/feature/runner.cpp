@@ -247,16 +247,17 @@ void Runner::Call(std::vector<std::string> path, std::vector<JsonValue> args) {
 }
 
 void Runner::Invoke(std::vector<std::string> path, std::vector<JsonValue> args, InvokeDone done,
-                    InvokeProgress progress) {
+                    InvokeProgress progress, std::shared_ptr<std::atomic<bool>> call_cancel) {
     ++invoking_;
     Post([this, path = std::move(path), args = std::move(args), done = std::move(done),
-          progress = std::move(progress)]() mutable {
-        StartCall(path, args, std::move(done), std::move(progress));
+          progress = std::move(progress), call_cancel = std::move(call_cancel)]() mutable {
+        StartCall(path, args, std::move(done), std::move(progress), std::move(call_cancel));
     });
 }
 
 void Runner::StartCall(const std::vector<std::string>& path, const std::vector<JsonValue>& args,
-                       InvokeDone done, InvokeProgress progress) {
+                       InvokeDone done, InvokeProgress progress,
+                       std::shared_ptr<std::atomic<bool>> call_cancel) {
     if (plugin_ref_ == 0 || Stopped()) {
         if (done) {
             const std::string error = Error();
@@ -298,6 +299,7 @@ void Runner::StartCall(const std::vector<std::string>& path, const std::vector<J
     call.thread = lua_newthread(L);
     call.ref = luaL_ref(L, LUA_REGISTRYINDEX);
     call.done = std::move(done);
+    call.call_cancel = std::move(call_cancel);
     lua_xmove(L, call.thread, 1);
     const std::uint64_t id = call.id;
     lua_State* thread = call.thread;
@@ -320,8 +322,8 @@ void Runner::StartCall(const std::vector<std::string>& path, const std::vector<J
     Resume(id, count);
 }
 
-void Runner::CallProgress(int ref, float fraction) {
-    Post([this, ref, fraction] {
+void Runner::CallProgress(int ref, float fraction, std::uint64_t received, std::uint64_t total) {
+    Post([this, ref, fraction, received, total] {
         if (Stopped()) {
             return;
         }
@@ -341,9 +343,20 @@ void Runner::CallProgress(int ref, float fraction) {
         lua_xmove(L, call.thread, 1);
         const std::uint64_t id = call.id;
         lua_pushnumber(call.thread, fraction);
+        int arg_count = 1;
+        if (received > 0 || total > 0) {
+            lua_pushnumber(call.thread, static_cast<lua_Number>(received));
+            lua_pushnumber(call.thread, static_cast<lua_Number>(total));
+            arg_count = 3;
+        }
         coroutines_.emplace(id, std::move(call));
-        Resume(id, 1);
+        Resume(id, arg_count);
     });
+}
+
+std::shared_ptr<std::atomic<bool>> Runner::CurrentCancel(lua_State* L) {
+    Coroutine* co = Current(L);
+    return co != nullptr ? co->call_cancel : nullptr;
 }
 
 void Runner::ReleaseRef(int ref) {

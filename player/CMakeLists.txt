@@ -15,7 +15,8 @@ if(TARGET den_player_tests)
     add_dependencies(den_player_tests den_player_testcore)
     target_compile_definitions(den_player_tests PRIVATE
         DEN_TESTCORE_PATH="$<TARGET_FILE:den_player_testcore>"
-        DEN_SHADER_DIR="${CMAKE_SOURCE_DIR}/assets/shaders")
+        DEN_SHADER_DIR="${CMAKE_SOURCE_DIR}/assets/shaders"
+        DEN_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
 endif()
 
 # A window that plays one game, to try the player without the app (tools/play.cpp).

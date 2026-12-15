@@ -21,6 +21,11 @@ Services::SafePadding SafeMargins();
 /// page is built again when its width calls for the other rail.
 ui::Node* BuildRailFrame(ui::Page& page, const std::string& title);
 
+/// Adds the portrait bottom navigation bar (icons + captions, safe-area inset) to `parent`,
+/// shared by standard top-level screens and every interface theme (Shelf, Hero, Grid, etc.).
+ui::Node* AddBottomRailBar(ui::Node& parent, const std::string& current_route,
+                           const ui::Theme& theme, const Services::SafePadding& safe);
+
 /// A content column with a title and no rail, for pages reached from another page.
 ui::Node* BuildPlainFrame(ui::Page& page, const std::string& title);
 

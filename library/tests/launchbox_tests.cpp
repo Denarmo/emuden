@@ -222,3 +222,45 @@ TEST_CASE("a game's details come from its detail file and are kept") {
     CHECK_FALSE(again.Details(other, &gba, {}).found);
     CHECK(requests == missed);
 }
+
+TEST_CASE("a Switch game's box front comes from the database, its own icon being no box") {
+    const fs::path dir = FreshDir("switch_front");
+    std::map<std::string, std::string> data{
+        {DATA + "manifest.json",
+         R"({"format":1,"version":"2026-11-14","images":"https://images.example/","face_kinds":["spine"],"detail_kinds":["overview"],
+             "platforms":{"Nintendo Switch 2":{"dir":"nintendo-switch-2","games":1,"buckets":["l"],"faces":["l"]}}})"},
+        {DATA + "covers/nintendo-switch-2/l.json",
+         R"({"legendofzeldaocarinaoftime":[[77,"The Legend of Zelda: Ocarina of Time",[["North America","oot.jpg"]]]]})"},
+        {DATA + "faces/nintendo-switch-2/l.json", R"({"77":{"spine":[["North America","oot-spine.png"]]}})"},
+        {"https://images.example/oot.jpg", "\xFF\xD8\xFF" "front"},
+        {"https://images.example/oot-spine.png", "\x89PNG\r\n\x1A\n" "spine"},
+    };
+    int requests = 0;
+    Artwork art(dir / "cache", [&](const std::string& url) -> HttpAnswer {
+        ++requests;
+        const auto found = data.find(url);
+        return found == data.end() ? HttpAnswer{404, {}} : HttpAnswer{200, found->second};
+    });
+    SystemDef switch2;
+    switch2.id = "switch2";
+    switch2.launchbox = "Nintendo Switch 2";
+    switch2.scanner = "switch2";
+    Entry entry;
+    entry.id = "switch2:0400486024DEC000";
+    entry.system = "switch2";
+    entry.name = "The Legend of Zelda: Ocarina of Time";
+    entry.original_name = "The Legend of Zelda Ocarina of Time [0400486024DEC000][v0]";
+    entry.cover = PathToUtf8(dir / "icon.jpg"); // the package's square icon
+    const GameFaces faces = art.Faces(entry, &switch2, {});
+    CHECK(ReadTextFile(PathFromUtf8(faces.front)).value_or("").ends_with("front"));
+    CHECK(ReadTextFile(PathFromUtf8(faces.spine)).value_or("").ends_with("spine"));
+    // Kept: asked again, nothing is fetched.
+    const int after = requests;
+    CHECK(art.Faces(entry, &switch2, {}).front == faces.front);
+    CHECK(requests == after);
+
+    // Other consoles' covers are their boxes' fronts already.
+    SystemDef rom_console = switch2;
+    rom_console.scanner.clear();
+    CHECK(art.Faces(entry, &rom_console, {}).front.empty());
+}

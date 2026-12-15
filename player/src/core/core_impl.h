@@ -88,6 +88,9 @@ struct LibretroCore::Impl {
     std::optional<retro_game_geometry> geometry;
     std::optional<retro_system_timing> timing;
     bool av_changed = false;
+    bool video_views_available = false;
+    bool video_views_set = false;
+    std::vector<VideoView> video_views;
     // Hardware rendering: what the core asked for, and whether its context is set up.
     HwRenderHost* hw_host = nullptr;
     retro_hw_render_callback hw{};

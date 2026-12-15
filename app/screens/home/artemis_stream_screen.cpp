@@ -1,0 +1,967 @@
+// SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Full-screen live PC streaming screen (route "artemis_stream"):
+// Renders decoded NV12/I420 video frames via GPU YUV->RGB shader, routes touch via
+// TouchInputRouter (defaulting to Trackpad Natural), forwards gamepad input, shows an
+// optional Performance HUD, and provides a translucent overlay menu to switch touch modes
+// or disconnect cleanly via /cancel (restoring Apollo's physical monitors).
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "den/app/app.h"
+#include "den/app/frame.h"
+#include "den/app/glyphs.h"
+#include "den/app/pages.h"
+#include "den/app/registry.h"
+#include "den/base/log.h"
+#include "den/gfx/canvas.h"
+#include "den/gfx/device.h"
+#include "den/gfx/gl.h"
+#include "den/platform/lifecycle.h"
+#include "den/platform/media_decode.h"
+#include "den/platform/pal.h"
+#include "den/platform/refresh.h"
+#include "den/streaming/moonlight_protocol.h"
+#include "den/streaming/stream_session.h"
+#include "den/streaming/types.h"
+
+namespace den::app {
+
+namespace artemis {
+std::filesystem::path StreamingDir();
+streaming::ClientCapabilities LocalClientCaps();
+streaming::StreamSettings ReadConsoleStreamSettings();
+std::optional<streaming::HostProfile> FindPairedHost(const std::string& host_id);
+} // namespace artemis
+
+namespace {
+
+constexpr double SELECT_HOLD = 0.8;
+constexpr float MENU_CORNER = 64.0f;
+constexpr gl::Enum GL_RG8_FMT = 0x822Bu;
+constexpr gl::Enum GL_RG_FMT = 0x8227u;
+
+constexpr const char* kYuvVertexShader = R"(
+in vec2 a_pos;
+in vec2 a_uv;
+uniform vec2 u_view;
+out vec2 v_uv;
+void main() {
+    v_uv = a_uv;
+    gl_Position = vec4(a_pos.x / u_view.x * 2.0 - 1.0, 1.0 - a_pos.y / u_view.y * 2.0, 0.0, 1.0);
+}
+)";
+
+constexpr const char* kYuvFragmentShader = R"(
+in vec2 v_uv;
+uniform sampler2D u_tex_y;
+uniform sampler2D u_tex_uv;
+uniform sampler2D u_tex_u;
+uniform sampler2D u_tex_v;
+uniform int u_is_nv12;
+out vec4 o_color;
+void main() {
+    float y = (texture(u_tex_y, v_uv).r - 0.062745) * 1.164384;
+    vec2 uv;
+    if (u_is_nv12 != 0) {
+        uv = texture(u_tex_uv, v_uv).rg - vec2(0.501961);
+    } else {
+        uv = vec2(texture(u_tex_u, v_uv).r, texture(u_tex_v, v_uv).r) - vec2(0.501961);
+    }
+    float r = y + 1.792741 * uv.y;
+    float g = y - 0.213249 * uv.x - 0.532909 * uv.y;
+    float b = y + 2.112402 * uv.x;
+    o_color = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+}
+)";
+
+std::uint32_t MapPadButtonsToMoonlight(const input::PadState& pad) {
+    using B = input::PadButton;
+    std::uint32_t mask = 0;
+    if (pad.Down(B::DpadUp)) mask |= 0x0001u;
+    if (pad.Down(B::DpadDown)) mask |= 0x0002u;
+    if (pad.Down(B::DpadLeft)) mask |= 0x0004u;
+    if (pad.Down(B::DpadRight)) mask |= 0x0008u;
+    if (pad.Down(B::Start)) mask |= 0x0010u;
+    if (pad.Down(B::Select)) mask |= 0x0020u;
+    if (pad.Down(B::L3)) mask |= 0x0040u;
+    if (pad.Down(B::R3)) mask |= 0x0080u;
+    if (pad.Down(B::L1)) mask |= 0x0100u;
+    if (pad.Down(B::R1)) mask |= 0x0200u;
+    if (pad.Down(B::South)) mask |= 0x1000u;
+    if (pad.Down(B::East)) mask |= 0x2000u;
+    if (pad.Down(B::West)) mask |= 0x4000u;
+    if (pad.Down(B::North)) mask |= 0x8000u;
+    return mask;
+}
+
+std::int16_t AxisToInt16(float v) {
+    const float clamped = std::clamp(v, -1.0f, 1.0f);
+    return static_cast<std::int16_t>(std::lround(clamped * 32767.0f));
+}
+
+std::uint8_t TriggerToUint8(float v) {
+    const float clamped = std::clamp(v, 0.0f, 1.0f);
+    return static_cast<std::uint8_t>(std::lround(clamped * 255.0f));
+}
+
+int TouchModeToIndex(streaming::TrackpadMode m) {
+    switch (m) {
+    case streaming::TrackpadMode::Natural:
+        return 0;
+    case streaming::TrackpadMode::Direct:
+        return 1;
+    case streaming::TrackpadMode::Off:
+        return 2;
+    }
+    return 0;
+}
+
+streaming::TrackpadMode IndexToTouchMode(int idx) {
+    if (idx == 1) {
+        return streaming::TrackpadMode::Direct;
+    }
+    if (idx == 2) {
+        return streaming::TrackpadMode::Off;
+    }
+    return streaming::TrackpadMode::Natural;
+}
+
+class ArtemisStreamScreen;
+
+ArtemisStreamScreen*& LiveStreamScreen() {
+    static ArtemisStreamScreen* instance = nullptr;
+    return instance;
+}
+
+class ArtemisStreamScreen final : public ui::Page {
+public:
+    ArtemisStreamScreen() {
+        LiveStreamScreen() = this;
+    }
+
+    ~ArtemisStreamScreen() override {
+        if (LiveStreamScreen() == this) {
+            LiveStreamScreen() = nullptr;
+        }
+        session_.Stop();
+        if (Svc().window) {
+            pal::RequestMainRefresh(*Svc().window, 0.0f);
+        }
+        if (Svc().input) {
+            Svc().input->SetNavFromPads(true);
+        }
+        DestroyGlResources();
+    }
+
+    void StopForExit() {
+        leaving_ = true;
+        session_.Stop();
+        if (Svc().window) {
+            pal::RequestMainRefresh(*Svc().window, 0.0f);
+        }
+        if (Svc().input) {
+            Svc().input->SetNavFromPads(true);
+        }
+    }
+
+    bool Immersive() const override {
+        return true;
+    }
+
+    std::vector<ui::Hint> Hints() const override {
+        return {};
+    }
+
+    void Build() override {
+        if (!started_) {
+            BeginStream();
+        }
+
+        Root().axis = ui::Axis::Row;
+        Root().align = ui::Align::Center;
+        Root().justify = ui::Align::Center;
+
+        if (!menu_open_) {
+            return;
+        }
+
+        const ui::Theme& theme = *Svc().theme;
+        ui::Node* panel = Root().Add(ui::MakeBox(ui::Axis::Column, 10));
+        panel->id = "artemis_stream.menu";
+        panel->width = std::min(520.0f, std::max(320.0f, PageWidth() - 48.0f));
+        panel->background = gfx::Color{theme.dialog.r, theme.dialog.g, theme.dialog.b, 232};
+        panel->radius = theme.radius;
+        panel->SetPadding(24, 24);
+
+        panel->Emplace<ui::Label>(app_title_.empty() ? "PC Stream" : app_title_,
+                                  theme.text_heading, gfx::FONT_BOLD);
+        const auto stats = session_.Stats();
+        std::string subtitle = host_name_;
+        if (!stats.status_text.empty()) {
+            subtitle += "  \xC2\xB7  " + stats.status_text;
+        }
+        if (stats.virtual_display_active) {
+            subtitle += "  \xC2\xB7  Virtual Display";
+        }
+        auto* sub = panel->Emplace<ui::Label>(subtitle, theme.text_small);
+        sub->tone = ui::Tone::Dim;
+        sub->pad_bottom = 6;
+
+        // Non-scrollable column so centered AUTO-height panel preserves full row heights.
+        ui::Node* list = panel->Add(ui::MakeBox(ui::Axis::Column, 8));
+        list->id = "artemis_stream.menu_list";
+
+        std::vector<ui::RowSpec> rows;
+        rows.push_back(ActionRow("artemis_stream.resume", "Resume Stream", [this] { SetMenuOpen(false); }));
+
+        rows.push_back(ChoiceRow(
+            "artemis_stream.touch_mode", "Touch Mode",
+            {"Trackpad (Natural)", "Trackpad (Direct)", "Direct Touch"},
+            [this] { return TouchModeToIndex(touch_router_.Mode()); },
+            [this](int idx) {
+                const auto mode = IndexToTouchMode(idx);
+                touch_router_.SetMode(mode);
+                if (Svc().settings) {
+                    Svc().settings->SetString("console.pcstream.trackpad_mode",
+                                              streaming::ToString(mode));
+                }
+            }));
+
+        rows.push_back(ToggleRow(
+            "artemis_stream.perf_hud", "Performance HUD",
+            [this] { return show_perf_hud_; },
+            [this](bool on) { show_perf_hud_ = on; }));
+
+        rows.push_back(ActionRow(
+            "artemis_stream.disconnect", "Quit Stream & Remove Virtual Display",
+            [this] { DisconnectAndLeave(); },
+            "Ends the stream and triggers Apollo /cancel to restore physical monitors"));
+
+        AddRows(list, std::move(rows));
+
+        auto* note = panel->Emplace<ui::Label>(
+            "Monitor isolation: run tools/configure_apollo_virtual_display.ps1 on PC",
+            theme.text_small);
+        note->tone = ui::Tone::Dim;
+        note->pad_top = 4;
+
+        if (Svc().input && !Svc().input->TouchOnly()) {
+            auto* hints = panel->Emplace<HintLine>(
+                Svc().input->ActiveFamily(),
+                std::vector<HintLine::Item>{{input::Nav::Confirm, "Select"}, {input::Nav::Back, "Resume"}});
+            hints->pad_top = 6;
+        }
+    }
+
+    void OnHide() override {
+        session_.Stop();
+        if (Svc().window) {
+            pal::RequestMainRefresh(*Svc().window, 0.0f);
+        }
+        if (Svc().input) {
+            Svc().input->SetNavFromPads(true);
+        }
+    }
+
+    void Update(ui::Context&) override {
+        if (leaving_) {
+            return;
+        }
+        if (!focus_after_build_.empty()) {
+            if (ui::Node* node = Root().FindById(focus_after_build_)) {
+                SetFocus(node, false);
+            }
+            focus_after_build_.clear();
+        }
+        const auto stats = session_.Stats();
+        if (stats.state == streaming::StreamState::Failed) {
+            const std::string msg = stats.error.empty() ? "PC stream failed." : stats.error;
+            DisconnectAndLeave(msg);
+            return;
+        }
+        if (stats.state == streaming::StreamState::Disconnected && had_stream_) {
+            DisconnectAndLeave("PC stream ended.");
+            return;
+        }
+        if (stats.state == streaming::StreamState::Streaming) {
+            had_stream_ = true;
+        }
+
+        if (!menu_open_ && stats.state == streaming::StreamState::Streaming) {
+            FeedGamepad();
+        }
+    }
+
+    bool OnEvent(const input::Event& event) override {
+        using Type = input::Event::Type;
+        if (event.type == Type::Nav && !event.repeat &&
+            (event.nav == input::Nav::Back || event.nav == input::Nav::Menu ||
+             event.nav == input::Nav::Home)) {
+            if (!menu_open_ &&
+                session_.State() == streaming::StreamState::Connecting &&
+                !had_stream_ && !has_first_frame_) {
+                DisconnectAndLeave();
+                return true;
+            }
+            SetMenuOpen(!menu_open_);
+            return true;
+        }
+
+        if (menu_open_) {
+            return false; // Let ui::Page handle overlay menu navigation & clicks.
+        }
+
+        // Route multi-touch fingers and desktop mouse events to TouchInputRouter.
+        const double now = pal::NowSeconds();
+        if (event.type == Type::FingerDown || event.type == Type::FingerMove ||
+            event.type == Type::FingerUp) {
+            const float scale = Svc().canvas ? Svc().canvas->Scale() : 1.0f;
+            const float lx = event.x / std::max(0.1f, scale);
+            const float ly = event.y / std::max(0.1f, scale);
+            const int pid = static_cast<int>(event.finger & 0x7FFFFFFFu);
+
+            if (event.type == Type::FingerDown) {
+                if (active_fingers_.empty()) {
+                    touch_gesture_start_ = now;
+                    touch_max_fingers_ = 1;
+                    touch_max_travel_ = 0.0;
+                }
+                active_fingers_[pid] = {lx, ly, lx, ly};
+                touch_max_fingers_ = std::max(touch_max_fingers_, static_cast<int>(active_fingers_.size()));
+            } else if (event.type == Type::FingerMove) {
+                if (auto it = active_fingers_.find(pid); it != active_fingers_.end()) {
+                    it->second.last_x = lx;
+                    it->second.last_y = ly;
+                    touch_max_travel_ = std::max(
+                        touch_max_travel_,
+                        static_cast<double>(std::hypot(lx - it->second.start_x, ly - it->second.start_y)));
+                }
+            } else {
+                bool open_touch_menu = false;
+                if (auto it = active_fingers_.find(pid); it != active_fingers_.end()) {
+                    touch_max_travel_ = std::max(
+                        touch_max_travel_,
+                        static_cast<double>(std::hypot(lx - it->second.start_x, ly - it->second.start_y)));
+                    const bool corner_start =
+                        it->second.start_x >= 0.0f && it->second.start_x < MENU_CORNER &&
+                        it->second.start_y >= 0.0f && it->second.start_y < MENU_CORNER;
+                    active_fingers_.erase(it);
+                    if (active_fingers_.empty()) {
+                        const double dur = now - touch_gesture_start_;
+                        const bool three_finger_tap =
+                            touch_max_fingers_ >= 3 && dur <= 0.45 && touch_max_travel_ <= 32.0;
+                        const bool corner_tap =
+                            touch_max_fingers_ == 1 && dur <= 0.25 && touch_max_travel_ <= 12.0 &&
+                            corner_start && lx >= 0.0f && lx < MENU_CORNER &&
+                            ly >= 0.0f && ly < MENU_CORNER;
+                        open_touch_menu = three_finger_tap || corner_tap;
+                    }
+                }
+                if (open_touch_menu) {
+                    if (touch_router_.Mode() == streaming::TrackpadMode::Off) {
+                        const auto [rx, ry] = ToRefCoords(event.x, event.y);
+                        DispatchTouchActions(touch_router_.OnTouchUp(pid, rx, ry, now));
+                    } else {
+                        touch_router_.Reset();
+                    }
+                    SetMenuOpen(true);
+                    return true;
+                }
+            }
+
+            const auto [rx, ry] = ToRefCoords(event.x, event.y);
+            std::vector<streaming::RoutedInputAction> actions;
+            if (event.type == Type::FingerDown) {
+                actions = touch_router_.OnTouchDown(pid, rx, ry, now);
+            } else if (event.type == Type::FingerMove) {
+                actions = touch_router_.OnTouchMove(pid, rx, ry, now);
+            } else {
+                actions = touch_router_.OnTouchUp(pid, rx, ry, now);
+            }
+            DispatchTouchActions(actions);
+            return true;
+        }
+
+        if (!event.touch_synthetic &&
+            (event.type == Type::PointerDown || event.type == Type::PointerMove ||
+             event.type == Type::PointerUp)) {
+            const auto [rx, ry] = ToRefCoords(event.x, event.y);
+            std::vector<streaming::RoutedInputAction> actions;
+            if (event.type == Type::PointerDown) {
+                actions = touch_router_.OnTouchDown(0, rx, ry, now);
+            } else if (event.type == Type::PointerMove) {
+                actions = touch_router_.OnTouchMove(0, rx, ry, now);
+            } else {
+                actions = touch_router_.OnTouchUp(0, rx, ry, now);
+            }
+            DispatchTouchActions(actions);
+            return true;
+        }
+
+        if (event.type == Type::Wheel && std::abs(event.dy) > 0.01f) {
+            const auto clicks = static_cast<std::int16_t>(std::lround(event.dy * 120.0f));
+            const auto pkt = streaming::EncodeMouseScrollPacket(clicks);
+            session_.SendInputPacket(pkt);
+            return true;
+        }
+
+        return true;
+    }
+
+    void Draw(ui::Context& ctx, const gfx::Rect& area) override {
+        last_area_ = area;
+        gfx::Canvas& canvas = *ctx.canvas;
+        canvas.FillRect(area, gfx::Color::Rgb(0x000000));
+
+        // Fetch newest decoded frame if available.
+        if (session_.TakeLatestFrame(uploaded_seq_, current_frame_)) {
+            frame_dirty_ = true;
+            touch_router_.SetReferenceSize(current_frame_.width, current_frame_.height);
+        }
+
+        if (!current_frame_.y_plane.empty() && current_frame_.width > 0 && current_frame_.height > 0) {
+            has_first_frame_ = true;
+            const gfx::Rect dst = gfx::FitRect(current_frame_.width, current_frame_.height, area);
+            last_video_rect_ = dst;
+            DrawVideoFrame(canvas, dst);
+        } else {
+            last_video_rect_ = area;
+            DrawConnectingCard(ctx, area);
+        }
+
+        if (show_perf_hud_) {
+            DrawPerfHud(ctx, area);
+        }
+
+        if (menu_open_) {
+            canvas.FillRect(area, gfx::Color{6, 10, 18, 175});
+            Page::Draw(ctx, area);
+        }
+    }
+
+private:
+    void BeginStream() {
+        started_ = true;
+        const std::string host_id = Param("host_id");
+        const int app_id = std::atoi(Param("app_id").c_str());
+        app_title_ = Param("app_title");
+        if (app_title_.empty()) {
+            app_title_ = "Desktop";
+        }
+
+        const auto host = artemis::FindPairedHost(host_id);
+        if (!host) {
+            Svc().stage->Toast("Paired PC not found.", 3.5f);
+            leaving_ = true;
+            GetStage().Pop();
+            return;
+        }
+        host_name_ = host->name;
+
+        const streaming::StreamSettings cfg_settings = artemis::ReadConsoleStreamSettings();
+        touch_router_.SetMode(cfg_settings.trackpad_mode);
+        if (Svc().input) {
+            Svc().input->SetNavFromPads(false);
+        }
+        wait_release_ = true;
+        select_since_ = -1.0;
+
+        streaming::StreamSessionConfig cfg;
+        cfg.host = *host;
+        cfg.app_id = app_id;
+        cfg.app_title = app_title_;
+        cfg.streaming_dir = artemis::StreamingDir();
+        cfg.client_caps = artemis::LocalClientCaps();
+        cfg.settings = cfg_settings;
+        if (Svc().window && cfg.client_caps.display_refresh_hz > 0) {
+            pal::RequestMainRefresh(*Svc().window, static_cast<float>(cfg.client_caps.display_refresh_hz));
+        }
+        session_.Start(cfg);
+    }
+
+    void ReleaseHostGamepad() {
+        if (!has_last_gp_ || last_gp_.button_flags == 0) {
+            return;
+        }
+        streaming::GamepadInputState neutral = last_gp_;
+        neutral.button_flags = 0;
+        neutral.left_trigger = 0;
+        neutral.right_trigger = 0;
+        neutral.left_stick_x = 0;
+        neutral.left_stick_y = 0;
+        neutral.right_stick_x = 0;
+        neutral.right_stick_y = 0;
+        last_gp_ = neutral;
+        session_.SendGamepad(neutral);
+    }
+
+    void SetMenuOpen(bool open) {
+        if (menu_open_ == open) {
+            return;
+        }
+        menu_open_ = open;
+        if (Svc().input) {
+            Svc().input->SetNavFromPads(open);
+        }
+        if (open) {
+            ReleaseHostGamepad();
+            select_since_ = -1.0;
+            focus_after_build_ = "artemis_stream.resume";
+            active_fingers_.clear();
+            touch_router_.Reset();
+        } else {
+            focus_after_build_.clear();
+            wait_release_ = true;
+            select_since_ = -1.0;
+        }
+        Rebuild();
+    }
+
+public:
+    void DisconnectAndLeave(const std::string& toast = {}) {
+        if (leaving_) {
+            return;
+        }
+        leaving_ = true;
+        session_.Stop();
+        if (Svc().window) {
+            pal::RequestMainRefresh(*Svc().window, 0.0f);
+        }
+        if (Svc().input) {
+            Svc().input->SetNavFromPads(true);
+        }
+        if (!toast.empty()) {
+            Svc().stage->Toast(toast, 4.0f);
+        }
+        if (GetStage().Depth() > 1) {
+            GetStage().Pop();
+        } else {
+            GetStage().Replace("home");
+        }
+    }
+
+private:
+    std::pair<double, double> ToRefCoords(float px, float py) const {
+        const float scale = Svc().canvas ? Svc().canvas->Scale() : 1.0f;
+        const float lx = px / std::max(0.1f, scale);
+        const float ly = py / std::max(0.1f, scale);
+        if (touch_router_.Mode() == streaming::TrackpadMode::Off &&
+            last_video_rect_.w > 1.0f && last_video_rect_.h > 1.0f &&
+            current_frame_.width > 0 && current_frame_.height > 0) {
+            const double nx = (lx - last_video_rect_.x) / last_video_rect_.w;
+            const double ny = (ly - last_video_rect_.y) / last_video_rect_.h;
+            return {std::clamp(nx, 0.0, 1.0) * current_frame_.width,
+                    std::clamp(ny, 0.0, 1.0) * current_frame_.height};
+        }
+        return {static_cast<double>(lx), static_cast<double>(ly)};
+    }
+
+    void DispatchTouchActions(const std::vector<streaming::RoutedInputAction>& actions) {
+        for (const auto& a : actions) {
+            if (!a.packet.empty()) {
+                session_.SendInputPacket(a.packet);
+            }
+        }
+    }
+
+    void FeedGamepad() {
+        const input::System& input = *Svc().input;
+        input::PadState merged = input.KeyboardPad();
+        const input::PadState& p0 = input.Pad(0);
+        if (p0.connected) {
+            merged.buttons |= p0.buttons;
+            merged.lx = std::abs(p0.lx) > std::abs(merged.lx) ? p0.lx : merged.lx;
+            merged.ly = std::abs(p0.ly) > std::abs(merged.ly) ? p0.ly : merged.ly;
+            merged.rx = std::abs(p0.rx) > std::abs(merged.rx) ? p0.rx : merged.rx;
+            merged.ry = std::abs(p0.ry) > std::abs(merged.ry) ? p0.ry : merged.ry;
+            merged.lt = std::max(merged.lt, p0.lt);
+            merged.rt = std::max(merged.rt, p0.rt);
+        }
+
+        constexpr std::uint32_t kSelectBit = 1u << static_cast<std::uint32_t>(input::PadButton::Select);
+        constexpr std::uint32_t kGuideBit = 1u << static_cast<std::uint32_t>(input::PadButton::Guide);
+
+        const bool chord = merged.Down(input::PadButton::Start) && merged.Down(input::PadButton::Select);
+        const bool guide = merged.Down(input::PadButton::Guide);
+        const bool select_alone = (merged.buttons & ~kGuideBit) == kSelectBit;
+
+        const double now = pal::NowSeconds();
+        const bool chord_pressed = chord && !prev_chord_;
+        const bool guide_pressed = guide && !prev_guide_;
+        prev_chord_ = chord;
+        prev_guide_ = guide;
+
+        if (!select_alone) {
+            select_since_ = -1.0;
+        } else if (select_since_ < 0.0) {
+            select_since_ = now;
+        }
+        const bool select_held = select_since_ >= 0.0 && (now - select_since_) >= SELECT_HOLD;
+
+        if (!wait_release_ && (chord_pressed || guide_pressed || select_held)) {
+            SetMenuOpen(true);
+            return;
+        }
+
+        if (wait_release_) {
+            if ((merged.buttons & ~kGuideBit) != 0) {
+                merged.buttons = 0;
+            } else {
+                wait_release_ = false;
+            }
+        }
+        merged.buttons &= ~kGuideBit;
+
+        streaming::GamepadInputState gp;
+        gp.controller_number = 0;
+        gp.active_gamepad_mask = 1;
+        gp.button_flags = MapPadButtonsToMoonlight(merged);
+        gp.left_trigger = TriggerToUint8(merged.lt);
+        gp.right_trigger = TriggerToUint8(merged.rt);
+        gp.left_stick_x = AxisToInt16(merged.lx);
+        gp.left_stick_y = AxisToInt16(-merged.ly);
+        gp.right_stick_x = AxisToInt16(merged.rx);
+        gp.right_stick_y = AxisToInt16(-merged.ry);
+
+        const bool changed = !has_last_gp_ ||
+                             gp.button_flags != last_gp_.button_flags ||
+                             gp.left_trigger != last_gp_.left_trigger ||
+                             gp.right_trigger != last_gp_.right_trigger ||
+                             gp.left_stick_x != last_gp_.left_stick_x ||
+                             gp.left_stick_y != last_gp_.left_stick_y ||
+                             gp.right_stick_x != last_gp_.right_stick_x ||
+                             gp.right_stick_y != last_gp_.right_stick_y;
+        if (changed) {
+            last_gp_ = gp;
+            has_last_gp_ = true;
+            session_.SendGamepad(gp);
+        }
+    }
+
+    bool EnsureGlReady(gfx::Device& device) {
+        if (program_ != 0) {
+            return true;
+        }
+        program_ = device.CreateProgram(kYuvVertexShader, kYuvFragmentShader, {"a_pos", "a_uv"});
+        if (!program_) {
+            return false;
+        }
+        u_view_ = gl::GetUniformLocation(program_, "u_view");
+        u_tex_y_ = gl::GetUniformLocation(program_, "u_tex_y");
+        u_tex_uv_ = gl::GetUniformLocation(program_, "u_tex_uv");
+        u_tex_u_ = gl::GetUniformLocation(program_, "u_tex_u");
+        u_tex_v_ = gl::GetUniformLocation(program_, "u_tex_v");
+        u_is_nv12_ = gl::GetUniformLocation(program_, "u_is_nv12");
+
+        gl::GenVertexArrays(1, &vao_);
+        gl::GenBuffers(1, &vbo_);
+        gl::BindVertexArray(vao_);
+        gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
+        gl::EnableVertexAttribArray(0);
+        gl::VertexAttribPointer(0, 2, gl::FLOAT, gl::FALSE_, 4 * sizeof(float), nullptr);
+        gl::EnableVertexAttribArray(1);
+        gl::VertexAttribPointer(1, 2, gl::FLOAT, gl::FALSE_, 4 * sizeof(float),
+                                reinterpret_cast<const void*>(2 * sizeof(float)));
+        gl::BindVertexArray(0);
+
+        gl::GenTextures(1, &tex_y_);
+        gl::GenTextures(1, &tex_uv_);
+        gl::GenTextures(1, &tex_u_);
+        gl::GenTextures(1, &tex_v_);
+        auto setup_tex = [](gl::UInt tid) {
+            gl::BindTexture(gl::TEXTURE_2D, tid);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, static_cast<gl::Int>(gl::LINEAR));
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, static_cast<gl::Int>(gl::LINEAR));
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, static_cast<gl::Int>(gl::CLAMP_TO_EDGE));
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, static_cast<gl::Int>(gl::CLAMP_TO_EDGE));
+        };
+        setup_tex(tex_y_);
+        setup_tex(tex_uv_);
+        setup_tex(tex_u_);
+        setup_tex(tex_v_);
+        return true;
+    }
+
+    void DestroyGlResources() {
+        if (!Svc().device) {
+            return;
+        }
+        if (tex_y_) gl::DeleteTextures(1, &tex_y_);
+        if (tex_uv_) gl::DeleteTextures(1, &tex_uv_);
+        if (tex_u_) gl::DeleteTextures(1, &tex_u_);
+        if (tex_v_) gl::DeleteTextures(1, &tex_v_);
+        if (vbo_) gl::DeleteBuffers(1, &vbo_);
+        if (vao_) gl::DeleteVertexArrays(1, &vao_);
+        if (program_) gl::DeleteProgram(program_);
+        tex_y_ = tex_uv_ = tex_u_ = tex_v_ = vbo_ = vao_ = program_ = 0;
+    }
+
+    void UploadPlanesIfDirty() {
+        if (!frame_dirty_) {
+            return;
+        }
+        frame_dirty_ = false;
+        const int w = current_frame_.width;
+        const int h = current_frame_.height;
+        const int half_w = std::max(1, w / 2);
+        const int half_h = std::max(1, h / 2);
+        const bool realloc = (tex_w_ != w || tex_h_ != h || tex_fmt_ != current_frame_.format);
+
+        gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
+
+        // Y plane
+        gl::BindTexture(gl::TEXTURE_2D, tex_y_);
+        if (current_frame_.y_stride > w) {
+            gl::PixelStorei(gl::UNPACK_ROW_LENGTH, current_frame_.y_stride);
+        }
+        if (realloc) {
+            gl::TexImage2D(gl::TEXTURE_2D, 0, static_cast<gl::Int>(gl::R8), w, h, 0,
+                           gl::RED, gl::UNSIGNED_BYTE, current_frame_.y_plane.data());
+        } else {
+            gl::TexSubImage2D(gl::TEXTURE_2D, 0, 0, 0, w, h, gl::RED, gl::UNSIGNED_BYTE,
+                              current_frame_.y_plane.data());
+        }
+        gl::PixelStorei(gl::UNPACK_ROW_LENGTH, 0);
+
+        if (current_frame_.format == pal::media::VideoPixelFormat::Nv12) {
+            gl::BindTexture(gl::TEXTURE_2D, tex_uv_);
+            if (current_frame_.uv_stride > w && (current_frame_.uv_stride % 2) == 0) {
+                gl::PixelStorei(gl::UNPACK_ROW_LENGTH, current_frame_.uv_stride / 2);
+            }
+            if (realloc) {
+                gl::TexImage2D(gl::TEXTURE_2D, 0, static_cast<gl::Int>(GL_RG8_FMT), half_w, half_h,
+                               0, GL_RG_FMT, gl::UNSIGNED_BYTE, current_frame_.uv_plane.data());
+            } else {
+                gl::TexSubImage2D(gl::TEXTURE_2D, 0, 0, 0, half_w, half_h, GL_RG_FMT,
+                                  gl::UNSIGNED_BYTE, current_frame_.uv_plane.data());
+            }
+            gl::PixelStorei(gl::UNPACK_ROW_LENGTH, 0);
+        } else {
+            auto upload_chroma = [&](gl::UInt tid, const std::vector<std::uint8_t>& plane) {
+                gl::BindTexture(gl::TEXTURE_2D, tid);
+                if (current_frame_.uv_stride > half_w) {
+                    gl::PixelStorei(gl::UNPACK_ROW_LENGTH, current_frame_.uv_stride);
+                }
+                if (realloc) {
+                    gl::TexImage2D(gl::TEXTURE_2D, 0, static_cast<gl::Int>(gl::R8), half_w, half_h,
+                                   0, gl::RED, gl::UNSIGNED_BYTE, plane.data());
+                } else {
+                    gl::TexSubImage2D(gl::TEXTURE_2D, 0, 0, 0, half_w, half_h, gl::RED,
+                                      gl::UNSIGNED_BYTE, plane.data());
+                }
+                gl::PixelStorei(gl::UNPACK_ROW_LENGTH, 0);
+            };
+            upload_chroma(tex_u_, current_frame_.u_plane);
+            upload_chroma(tex_v_, current_frame_.v_plane);
+        }
+
+        tex_w_ = w;
+        tex_h_ = h;
+        tex_fmt_ = current_frame_.format;
+    }
+
+    void DrawVideoFrame(gfx::Canvas& canvas, const gfx::Rect& dst) {
+        canvas.Flush();
+        if (!EnsureGlReady(canvas.GetDevice())) {
+            canvas.RestoreState();
+            return;
+        }
+        UploadPlanesIfDirty();
+
+        const float s = canvas.Scale();
+        const float vw = canvas.Width() * s;
+        const float vh = canvas.Height() * s;
+        const float x0 = dst.x * s, y0 = dst.y * s;
+        const float x1 = dst.Right() * s, y1 = dst.Bottom() * s;
+        const float verts[16] = {
+            x0, y0, 0.0f, 0.0f,
+            x1, y0, 1.0f, 0.0f,
+            x0, y1, 0.0f, 1.0f,
+            x1, y1, 1.0f, 1.0f,
+        };
+
+        gl::Disable(gl::BLEND);
+        gl::Disable(gl::SCISSOR_TEST);
+        gl::UseProgram(program_);
+        gl::Uniform2f(u_view_, vw, vh);
+        gl::Uniform1i(u_tex_y_, 0);
+        gl::Uniform1i(u_tex_uv_, 1);
+        gl::Uniform1i(u_tex_u_, 2);
+        gl::Uniform1i(u_tex_v_, 3);
+        gl::Uniform1i(u_is_nv12_,
+                      current_frame_.format == pal::media::VideoPixelFormat::Nv12 ? 1 : 0);
+
+        gl::ActiveTexture(gl::TEXTURE0);
+        gl::BindTexture(gl::TEXTURE_2D, tex_y_);
+        gl::ActiveTexture(gl::TEXTURE0 + 1);
+        gl::BindTexture(gl::TEXTURE_2D, tex_uv_);
+        gl::ActiveTexture(gl::TEXTURE0 + 2);
+        gl::BindTexture(gl::TEXTURE_2D, tex_u_);
+        gl::ActiveTexture(gl::TEXTURE0 + 3);
+        gl::BindTexture(gl::TEXTURE_2D, tex_v_);
+
+        gl::BindVertexArray(vao_);
+        gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
+        gl::BufferData(gl::ARRAY_BUFFER, sizeof(verts), verts, gl::STREAM_DRAW);
+        gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+
+        gl::ActiveTexture(gl::TEXTURE0);
+        gl::BindVertexArray(0);
+        canvas.RestoreState();
+    }
+
+    void DrawConnectingCard(ui::Context& ctx, const gfx::Rect& area) const {
+        const ui::Theme& theme = *ctx.theme;
+        gfx::Canvas& canvas = *ctx.canvas;
+        canvas.FillRect(area, theme.page);
+
+        const float card_w = std::clamp(area.w - 48.0f, 300.0f, 480.0f);
+        const float card_h = 204.0f;
+        const gfx::Rect card{area.CenterX() - card_w * 0.5f, area.CenterY() - card_h * 0.5f, card_w, card_h};
+        canvas.FillRect(card, theme.dialog, theme.radius);
+        canvas.StrokeRect(card, theme.panel_strong, 1.0f, theme.radius);
+
+        canvas.PushClip(card.Inset(16.0f));
+        const float max_text_w = card.w - 48.0f;
+
+        const std::string title = app_title_.empty() ? "PC Stream" : app_title_;
+        const float title_w = ctx.Text().Measure(title, theme.text_heading, gfx::FONT_BOLD);
+        canvas.DrawText(title, card.CenterX() - std::min(title_w, max_text_w) * 0.5f,
+                        card.y + 26.0f, theme.text_heading, theme.fg, gfx::FONT_BOLD);
+
+        const std::string host_line = host_name_.empty() ? "Artemis PC Streaming" : host_name_;
+        const float host_w = ctx.Text().Measure(host_line, theme.text_small, gfx::FONT_REGULAR);
+        canvas.DrawText(host_line, card.CenterX() - std::min(host_w, max_text_w) * 0.5f,
+                        card.y + 58.0f, theme.text_small, theme.text_dim, gfx::FONT_REGULAR);
+
+        const gfx::Rect track{card.x + 28.0f, card.y + 96.0f, card.w - 56.0f, 6.0f};
+        canvas.FillRect(track, theme.panel_strong, 3.0f);
+        const double phase = std::fmod(std::max(0.0, pal::NowSeconds()) * 0.85, 1.0);
+        const float bar_w = track.w * 0.34f;
+        const float bar_x = track.x - bar_w + static_cast<float>(phase) * (track.w + bar_w);
+        const gfx::Rect bar = track.Intersect(gfx::Rect{bar_x, track.y, bar_w, track.h});
+        if (bar.w > 0.5f) {
+            canvas.FillRect(bar, gfx::Color::Rgb(0x4C9AFF), 3.0f);
+        }
+
+        const auto stats = session_.Stats();
+        const std::string status = stats.status_text.empty() ? "Connecting..." : stats.status_text;
+        float status_sz = theme.text_body;
+        float status_w = ctx.Text().Measure(status, status_sz, gfx::FONT_BOLD);
+        if (status_w > max_text_w) {
+            status_sz = theme.text_small;
+            status_w = ctx.Text().Measure(status, status_sz, gfx::FONT_BOLD);
+        }
+        canvas.DrawText(status, card.CenterX() - std::min(status_w, max_text_w) * 0.5f,
+                        card.y + 120.0f, status_sz, theme.fg, gfx::FONT_BOLD);
+
+        const std::string hint = "Press Back or Esc to cancel";
+        const float hint_w = ctx.Text().Measure(hint, theme.text_small, gfx::FONT_REGULAR);
+        canvas.DrawText(hint, card.CenterX() - std::min(hint_w, max_text_w) * 0.5f,
+                        card.y + 158.0f, theme.text_small, theme.text_dim, gfx::FONT_REGULAR);
+        canvas.PopClip();
+    }
+
+    void DrawPerfHud(ui::Context& ctx, const gfx::Rect& area) const {
+        const auto stats = session_.Stats();
+        const Services::SafePadding safe = SafeMargins();
+        const std::string line1 = std::format(
+            "{} {}x{} @ {:.0f} fps  |  {:.1f} Mbps",
+            streaming::ToString(stats.codec), stats.width, stats.height,
+            stats.presented_fps > 0.0 ? stats.presented_fps : static_cast<double>(stats.target_fps),
+            stats.bitrate_kbps / 1000.0);
+        const std::string line2 = std::format(
+            "RTT {:.1f} ms  |  Dec {:.1f} ms  |  FEC {}% (rec {})",
+            stats.rtt_ms, stats.decode_ms, stats.fec_percentage, stats.packets_recovered_fec);
+
+        const float sz = ctx.theme->text_small;
+        const float w = std::max(ctx.Text().Measure(line1, sz, gfx::FONT_BOLD),
+                                 ctx.Text().Measure(line2, sz, gfx::FONT_REGULAR)) +
+                        24.0f;
+        const gfx::Rect box{area.x + safe.left + 12.0f, area.y + safe.top + 12.0f, w, sz * 2.0f + 22.0f};
+        ctx.canvas->FillRect(box, gfx::Color{12, 16, 24, 185}, 8.0f);
+        ctx.canvas->DrawText(line1, box.x + 12.0f, box.y + 8.0f, sz, gfx::Color::Rgb(0x6FF7D0),
+                             gfx::FONT_BOLD);
+        ctx.canvas->DrawText(line2, box.x + 12.0f, box.y + 12.0f + sz, sz,
+                             gfx::Color::Rgb(0xE0E6F0), gfx::FONT_REGULAR);
+    }
+
+    struct TouchFinger {
+        float start_x = 0.0f;
+        float start_y = 0.0f;
+        float last_x = 0.0f;
+        float last_y = 0.0f;
+    };
+
+    streaming::StreamSession session_;
+    streaming::TouchInputRouter touch_router_;
+    pal::media::DecodedVideoFrame current_frame_;
+    std::uint64_t uploaded_seq_ = 0;
+    bool frame_dirty_ = false;
+    bool started_ = false;
+    bool menu_open_ = false;
+    bool show_perf_hud_ = false;
+    bool had_stream_ = false;
+    bool has_first_frame_ = false;
+    bool leaving_ = false;
+    bool prev_chord_ = false;
+    bool prev_guide_ = false;
+    bool wait_release_ = false;
+    double select_since_ = -1.0;
+    bool has_last_gp_ = false;
+    streaming::GamepadInputState last_gp_{};
+
+    std::map<int, TouchFinger> active_fingers_;
+    double touch_gesture_start_ = 0.0;
+    int touch_max_fingers_ = 0;
+    double touch_max_travel_ = 0.0;
+
+    std::string focus_after_build_;
+    std::string host_name_;
+    std::string app_title_;
+    gfx::Rect last_area_{};
+    gfx::Rect last_video_rect_{};
+
+    gl::UInt program_ = 0, vao_ = 0, vbo_ = 0;
+    gl::UInt tex_y_ = 0, tex_uv_ = 0, tex_u_ = 0, tex_v_ = 0;
+    gl::Int u_view_ = -1, u_tex_y_ = -1, u_tex_uv_ = -1, u_tex_u_ = -1, u_tex_v_ = -1, u_is_nv12_ = -1;
+    int tex_w_ = 0, tex_h_ = 0;
+    pal::media::VideoPixelFormat tex_fmt_ = pal::media::VideoPixelFormat::Nv12;
+};
+
+bool HoldArtemisQuit() {
+    if (ArtemisStreamScreen* screen = LiveStreamScreen()) {
+        screen->StopForExit();
+    }
+    return false;
+}
+
+void OnArtemisTrim(bool aggressive) {
+    if (aggressive && pal::MainWindowHidden()) {
+        if (ArtemisStreamScreen* screen = LiveStreamScreen()) {
+            screen->DisconnectAndLeave();
+        }
+    }
+}
+
+} // namespace
+
+DEN_REGISTER_SCREEN("artemis_stream", ArtemisStreamScreen);
+DEN_REGISTER_QUIT_HOLD(HoldArtemisQuit);
+DEN_REGISTER_TRIM(OnArtemisTrim);
+
+} // namespace den::app

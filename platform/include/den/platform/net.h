@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "den/base/result.h"
@@ -80,6 +81,33 @@ public:
 Result<std::unique_ptr<TcpListener>> ListenTcp(std::uint16_t port);
 /// Starts connecting; Ready() says when it is done, Send and Receive fail when it failed.
 Result<std::unique_ptr<TcpConnection>> ConnectTcp(const Address& to);
+
+/// Blocking-with-timeout / cancellable TCP stream socket (for RTSP and control streams).
+class TcpSocket {
+public:
+    virtual ~TcpSocket() = default;
+    virtual bool IsOpen() const = 0;
+    virtual void SetTimeoutMs(int timeout_ms) = 0;
+    /// Sends all bytes in `data`; returns false on error, close, or timeout.
+    virtual bool Send(std::span<const std::uint8_t> data) = 0;
+    bool SendText(std::string_view text) {
+        return Send(std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    }
+    /// Waits up to the configured timeout and receives up to `out.size()` bytes.
+    /// Returns >0 bytes read, 0 on timeout, or -1 on EOF / error / closed.
+    virtual long Receive(std::span<std::uint8_t> out) = 0;
+    /// Receives exact `out.size()` bytes within the timeout; returns false on EOF / error / timeout.
+    virtual bool ReceiveExact(std::span<std::uint8_t> out) = 0;
+    virtual void Close() = 0;
+    virtual std::string PeerAddress() const = 0;
+    virtual std::uint16_t PeerPort() const = 0;
+};
+
+/// Connects a TCP socket to `address` (IPv4 or hostname) on `port` within `timeout_ms`.
+Result<std::unique_ptr<TcpSocket>> ConnectTcp(const std::string& address,
+                                              std::uint16_t port,
+                                              int timeout_ms = 5000);
 
 struct Interface {
     std::uint32_t ip = 0;        // host order

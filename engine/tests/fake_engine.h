@@ -37,7 +37,11 @@ public:
     int level = 2;
     std::string token_override; // sent instead of the right token when set
     bool answer_launch = true;
+    bool defer_first_frame = false; // test emits loading / first_frame explicitly via SendEvent
     std::string launch_error; // the launch fails with this code when set
+    std::vector<JsonValue> extra_schema; // additional schema entries returned by get_schema
+    std::map<std::string, std::string> setting_applied; // per-key "applied" reply ("now"/"restart")
+    std::set<std::string> fail_settings; // keys for which set_setting replies ok=false
 
     ~FakeEngine() {
         Close();
@@ -178,6 +182,9 @@ private:
                                     {"choices", JsonArray({JsonArray({JsonString("auto"), JsonString("Auto")}),
                                                            JsonArray({JsonString("16:9"), JsonString("16:9")})})},
                                     {"default", JsonString("auto")}}));
+            for (const JsonValue& extra : extra_schema) {
+                settings.push_back(extra);
+            }
             Reply(message, true, {{"settings", JsonArray(std::move(settings))}});
         } else if (type == "launch") {
             if (!answer_launch) {
@@ -188,11 +195,13 @@ private:
                 return;
             }
             Reply(message, true);
-            Emit("loading", {{"progress", JsonNumber(0.5)}});
-            Emit("first_frame");
-            Emit("running");
-            Emit("perf", {{"fps", JsonNumber(59.9)}, {"target_fps", JsonNumber(60)}, {"speed", JsonNumber(1)},
-                           {"frame_ms", JsonNumber(16.7)}});
+            if (!defer_first_frame) {
+                Emit("loading", {{"progress", JsonNumber(0.5)}});
+                Emit("first_frame");
+                Emit("running");
+                Emit("perf", {{"fps", JsonNumber(59.9)}, {"target_fps", JsonNumber(60)}, {"speed", JsonNumber(1)},
+                               {"frame_ms", JsonNumber(16.7)}});
+            }
         } else if (type == "pause") {
             Reply(message, true);
             Emit("paused", {{"reason", JsonString("frontend")}});
@@ -219,7 +228,17 @@ private:
             }
             Reply(message, true, {{"states", JsonArray(std::move(states))}});
         } else if (type == "set_setting") {
-            Reply(message, true, {{"applied", JsonString("now")}});
+            const std::string key = message.String("key");
+            if (fail_settings.count(key) != 0) {
+                Reply(message, false, {}, "protocol");
+                return;
+            }
+            const auto it = setting_applied.find(key);
+            const std::string applied =
+                it != setting_applied.end()
+                    ? it->second
+                    : (key == "video.widescreen_patches" ? std::string("restart") : std::string("now"));
+            Reply(message, true, {{"applied", JsonString(applied)}});
         } else if (type == "stop") {
             Reply(message, true);
             Emit("stopped", {{"reason", JsonString("frontend")}});

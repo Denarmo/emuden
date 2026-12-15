@@ -163,6 +163,27 @@ std::vector<GameScreen> PlayerSession::Screens() const {
         return {};
     }
     const VideoFrame& frame = core_->Frame();
+    if (core_->HasVideoViews()) {
+        const std::vector<VideoView>& views = core_->VideoViews();
+        if (views.empty() || frame.width == 0 || frame.height == 0) {
+            return {};
+        }
+        std::vector<GameScreen> out;
+        out.reserve(views.size());
+        const float fw = static_cast<float>(frame.width);
+        const float fh = static_cast<float>(frame.height);
+        for (std::size_t i = 0; i < views.size(); ++i) {
+            const VideoView& v = views[i];
+            GameScreen screen;
+            screen.part = gfx::Rect{static_cast<float>(v.x) / fw, static_cast<float>(v.y) / fh,
+                                    static_cast<float>(v.width) / fw, static_cast<float>(v.height) / fh};
+            screen.width = static_cast<int>(v.width);
+            screen.height = static_cast<int>(v.height);
+            screen.touch = (i == 1);
+            out.push_back(screen);
+        }
+        return out;
+    }
     return ScreensOf(screen_shapes_, static_cast<int>(frame.width), static_cast<int>(frame.height));
 }
 

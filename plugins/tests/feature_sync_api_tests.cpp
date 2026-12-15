@@ -4,8 +4,12 @@
 // What sync providers use: the sync manifest fields, den.http.request, den.secrets, den.sync
 // and the host calling plugin.provider for its results.
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <map>
 #include <mutex>
+#include <thread>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -345,4 +349,137 @@ TEST_CASE("use_folder takes ~/ under the home and asks the user") {
     CHECK(stage.link->folder == expected.lexically_normal());
     CHECK(fs::is_directory(expected));
     CHECK(Logged(*runner, "bad=nil"));
+}
+
+TEST_CASE("den.http.request forwards byte progress when total is unknown and honours per-call cancel") {
+    ScratchDir scratch;
+    scratch.Write("package/main.lua", R"(
+        local plugin = { provider = {} }
+        function plugin.provider.get(path, local_path, progress)
+          local on_prog = function(fraction, received, total)
+            if received and received > 0 then
+              progress(received, total or 0)
+            elseif fraction and fraction >= 0 then
+              progress(fraction, 0)
+            end
+          end
+          local r, err = den.http.request{url = "https://api.example.org/dl",
+                                          to_file = local_path, on_progress = on_prog}
+          if not r then return nil, err end
+          return true
+        end
+        return plugin)");
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool in_transfer = false;
+    bool allow_finish = false;
+    bool saw_cancel = false;
+
+    std::atomic<bool>* active_cancel = nullptr;
+    auto cancel_flag_1 = std::make_shared<std::atomic<bool>>(false);
+    auto cancel_flag_2 = std::make_shared<std::atomic<bool>>(false);
+
+    RunnerConfig config;
+    config.manifest = ParseFeatureManifest(PROVIDER).take();
+    config.package_dir = scratch.dir / "package";
+    config.data_dir = scratch.dir / "data";
+    config.app_version = "1.2.3";
+    config.platform = "test";
+    config.instruction_limit = 5'000'000;
+    config.http = [&](const pal::HttpRequest& request) {
+        {
+            std::unique_lock lock(mutex);
+            in_transfer = true;
+            cv.notify_all();
+            if (request.progress) {
+                if (!request.progress(1'048'576ULL, 0ULL)) {
+                    saw_cancel = true;
+                    pal::HttpResponse cancelled;
+                    cancelled.error = "cancelled";
+                    return cancelled;
+                }
+            }
+            cv.wait_for(lock, std::chrono::seconds(2),
+                        [&] { return allow_finish || (active_cancel != nullptr && active_cancel->load()); });
+            if (!allow_finish && request.progress && !request.progress(2'097'152ULL, 0ULL)) {
+                saw_cancel = true;
+                pal::HttpResponse cancelled;
+                cancelled.error = "cancelled";
+                return cancelled;
+            }
+        }
+        pal::HttpResponse ok;
+        ok.status = 200;
+        return ok;
+    };
+
+    const fs::path lent_file = scratch.dir / "host" / "dl.nup.part";
+    std::error_code ec;
+    fs::create_directories(lent_file.parent_path(), ec);
+    config.lent = [&](const std::string&) -> std::optional<fs::path> { return lent_file; };
+
+    ScriptRunner runner(std::move(config));
+    runner.Settle();
+
+    // 1. Unknown total forwards live byte counts through ProgressThunk.
+    std::vector<std::pair<double, double>> seen_progress;
+    Result<std::vector<JsonValue>> done_res = Status::Fail("pending");
+    bool finished = false;
+    allow_finish = true;
+    active_cancel = cancel_flag_1.get();
+    runner.Invoke(
+        {"provider", "get"}, {JsonString("games/switch2/Test.nup"), JsonString("sync:1-a")},
+        [&](Result<std::vector<JsonValue>> r) {
+            std::lock_guard lock(mutex);
+            done_res = std::move(r);
+            finished = true;
+            cv.notify_all();
+        },
+        [&](double done, double total) {
+            std::lock_guard lock(mutex);
+            seen_progress.emplace_back(done, total);
+        },
+        cancel_flag_1);
+    runner.Settle();
+    {
+        std::unique_lock lock(mutex);
+        cv.wait_for(lock, std::chrono::seconds(2), [&] { return finished; });
+    }
+    REQUIRE(done_res);
+    REQUIRE_FALSE(seen_progress.empty());
+    CHECK(seen_progress.front().first == 1'048'576.0);
+    CHECK(seen_progress.front().second == 0.0);
+
+    // 2. Cancelling call_cancel aborts the in-flight HTTP request instead of letting it keep running.
+    {
+        std::lock_guard lock(mutex);
+        in_transfer = false;
+        allow_finish = false;
+        saw_cancel = false;
+        finished = false;
+        done_res = Status::Fail("pending");
+        active_cancel = cancel_flag_2.get();
+    }
+    runner.Invoke(
+        {"provider", "get"}, {JsonString("games/switch2/Test2.nup"), JsonString("sync:1-b")},
+        [&](Result<std::vector<JsonValue>> r) {
+            std::lock_guard lock(mutex);
+            done_res = std::move(r);
+            finished = true;
+            cv.notify_all();
+        },
+        [&](double, double) {}, cancel_flag_2);
+    {
+        std::unique_lock lock(mutex);
+        REQUIRE(cv.wait_for(lock, std::chrono::seconds(2), [&] { return in_transfer; }));
+    }
+    cancel_flag_2->store(true);
+    {
+        std::unique_lock lock(mutex);
+        cv.notify_all();
+        REQUIRE(cv.wait_for(lock, std::chrono::seconds(2), [&] { return finished; }));
+    }
+    CHECK_FALSE(done_res);
+    CHECK(saw_cancel);
 }

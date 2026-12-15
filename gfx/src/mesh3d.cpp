@@ -208,6 +208,11 @@ Status Renderer3D::Init(Device& device) {
 
 // Grows the offscreen target to at least this size; it never shrinks, Begin draws in a corner.
 void Renderer3D::Target(int width, int height) {
+    if (fbo_ == 0) {
+        gl::GenFramebuffers(1, &fbo_);
+        gl::GenTextures(1, &color_);
+        gl::GenRenderbuffers(1, &depth_);
+    }
     if (width <= fbo_w_ && height <= fbo_h_) {
         return;
     }
@@ -396,6 +401,25 @@ void Renderer3D::End(Canvas& canvas, float top, float bottom, float blur_px) {
     gl::DrawArrays(gl::TRIANGLES, 0, 6);
     gl::BindVertexArray(0);
     canvas.RestoreState();
+}
+
+void Renderer3D::TrimTargets() {
+    if (fbo_ != 0) {
+        gl::DeleteFramebuffers(1, &fbo_);
+        fbo_ = 0;
+    }
+    if (color_ != 0) {
+        gl::DeleteTextures(1, &color_);
+        color_ = 0;
+    }
+    if (depth_ != 0) {
+        gl::DeleteRenderbuffers(1, &depth_);
+        depth_ = 0;
+    }
+    fbo_w_ = 0;
+    fbo_h_ = 0;
+    draw_w_ = 0;
+    draw_h_ = 0;
 }
 
 } // namespace den::gfx

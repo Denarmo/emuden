@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include "den/base/log.h"
 #include "den/library/content.h"
 #include "den/platform/lifecycle.h"
+#include "den/plugins/title_mods.h"
 #include "den/app/picture_choice.h"
 #include "player_screen.h"
 
@@ -42,6 +44,40 @@ constexpr const char* OLD_FPS_KEY = "player.show_fps"; // on or off, before the 
 
 constexpr std::uint32_t Bit(PadButton button) {
     return 1u << static_cast<std::uint32_t>(button);
+}
+
+std::string ExtractSwitchTitleId(const library::Entry& game) {
+    const auto find_hex16 = [](std::string_view text) -> std::string {
+        std::size_t run = 0;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (std::isxdigit(static_cast<unsigned char>(text[i]))) {
+                ++run;
+                if (run == 16) {
+                    const std::size_t start = i + 1 - 16;
+                    const bool left_ok = start == 0 || !std::isxdigit(static_cast<unsigned char>(text[start - 1]));
+                    const bool right_ok =
+                        i + 1 == text.size() || !std::isxdigit(static_cast<unsigned char>(text[i + 1]));
+                    if (left_ok && right_ok) {
+                        std::string out(text.substr(start, 16));
+                        for (char& ch : out) {
+                            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                        }
+                        return out;
+                    }
+                }
+            } else {
+                run = 0;
+            }
+        }
+        return {};
+    };
+    if (std::string tid = find_hex16(game.id); !tid.empty()) {
+        return tid;
+    }
+    if (std::string tid = find_hex16(game.original_name); !tid.empty()) {
+        return tid;
+    }
+    return find_hex16(game.path);
 }
 
 } // namespace
@@ -178,12 +214,46 @@ void PlayerScreen::Begin(const std::filesystem::path& content, bool resume) {
             request.gpu_driver = driver->zip_path;
             request.gpu_driver_id = driver->id;
         }
+        if (game_.system == "switch2" || game_.system == "switch") {
+            request.mods_dir = svc.data_dir / "mods";
+            if (!core_.engine.package.empty()) {
+                if (const std::string title_id = ExtractSwitchTitleId(game_); !title_id.empty()) {
+                    if (auto staged = plugins::StageActiveSwitch2ModsZip(svc.data_dir, svc.data_dir / "cache",
+                                                                         title_id, game_.system)) {
+                        if (!staged.value().empty()) {
+                            request.mods_zip = staged.take();
+                        }
+                    } else {
+                        log::Warn("player", "could not stage Switch 2 mods for {}: {}", title_id, staged.error());
+                    }
+                }
+            }
+        }
+    }
+    {
+        const std::string mode =
+            system::HasStore() ? system::Store().Resolve("player.dual_screen.mode", system::Scope::Global()).string
+                               : svc.settings->GetString("player.dual_screen.mode", "auto");
+        const bool dual_available = SecondScreenReady() && mode != "single";
+        const std::string theme_key = svc.theme && !svc.theme->key.empty() ? svc.theme->key : std::string("Dark");
+        svc.player->SetHostDisplayInfo(dual_available, theme_key);
     }
     log::Info("player", "open {} with {}", game_.name, core_.id);
     if (const Status opened = svc.player->Open(request); !opened) {
         return Fail(opened.error.empty() ? TrF("{} could not be started.", game_.name) : opened.error);
     }
     phase_ = Phase::Running;
+    engine_cancelling_ = false;
+    loading_nav_pads_ = false;
+    if (core_.runner == plugins::Runner::Engine) {
+        EngineLoadingInfo info;
+        info.title = game_.name;
+        info.console_name = console_.name;
+        info.engine_name = core_.name;
+        info.cover_path = game_.cover;
+        engine_loading_.Reset(std::move(info));
+        loading_nav_pads_ = true;
+    }
     if (BootCovers()) {
         svc.player->SetVolume(0); // the boot screen brings the sound up with the picture
     }
@@ -198,7 +268,7 @@ void PlayerScreen::Begin(const std::filesystem::path& content, bool resume) {
     LoadPicture();
     LoadShortcutMap();
     resume_told_ = false;
-    svc.input->SetNavFromPads(false);
+    svc.input->SetNavFromPads(loading_nav_pads_);
     wait_release_ = true;
     pads_seen_ = svc.input->PadCount();
 }
@@ -467,6 +537,26 @@ void PlayerScreen::Update(ui::Context& ctx) {
     if (snapshot.state == player::State::Failed) {
         return Fail(snapshot.error.empty() ? TrF("{} stopped.", game_.name) : snapshot.error);
     }
+    const bool engine_loading = snapshot.external && snapshot.engine_loading;
+    if (engine_loading) {
+        if (!loading_nav_pads_ && view_ == View::Closed) {
+            loading_nav_pads_ = true;
+            svc.input->SetNavFromPads(true);
+        }
+        engine_loading_.Update(snapshot.loading, engine_cancelling_, ctx.dt);
+        svc.player->Advance(ctx.dt);
+        dual_.Update();
+        PlaceDisplays();
+        ApplyOverlay();
+        return;
+    }
+    if (loading_nav_pads_) {
+        loading_nav_pads_ = false;
+        if (view_ == View::Closed) {
+            svc.input->SetNavFromPads(false);
+            wait_release_ = true;
+        }
+    }
     // The state is taken on the first frame the core runs, not in Open.
     if (!resume_told_ && snapshot.resumed) {
         resume_told_ = true;
@@ -490,6 +580,15 @@ void PlayerScreen::Update(ui::Context& ctx) {
         FeedPads();
     }
     ApplySpeed();
+    // Keep the running core informed of live 1-screen vs 2-screen display status & EmuDEN theme.
+    {
+        const std::string mode =
+            system::HasStore() ? system::Store().Resolve("player.dual_screen.mode", system::Scope::Global()).string
+                               : svc.settings->GetString("player.dual_screen.mode", "auto");
+        const bool dual_available = SecondScreenReady() && mode != "single";
+        const std::string theme_key = svc.theme && !svc.theme->key.empty() ? svc.theme->key : std::string("Dark");
+        svc.player->SetHostDisplayInfo(dual_available, theme_key);
+    }
     // Black frames only on a game nothing is over, on the display drawn in step with vsync.
     bfi_.Update(snapshot, view_ == View::Closed && !held_ && !BootShowing() && !pal::MainWindowHidden(),
                 !swapped_);
@@ -559,6 +658,15 @@ bool PlayerScreen::OnEvent(const input::Event& event) {
         }
     }
     if (view_ == View::Closed) {
+        const player::Snapshot snap = Svc().player->GetSnapshot();
+        if (snap.external && snap.engine_loading) {
+            if (!BootShowing() &&
+                engine_loading_.HandleEvent(event, Svc().canvas->Scale()) == LoadingAction::CancelRequested) {
+                engine_cancelling_ = true;
+                Leave();
+            }
+            return true;
+        }
         // The game has the input: only the way into the menu is left.
         const bool menu = event.type == Type::Nav && !event.repeat &&
                           (event.nav == Nav::Back || event.nav == Nav::Menu || event.nav == Nav::Home);

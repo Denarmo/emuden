@@ -40,6 +40,7 @@ public:
     void SetAspectOverride(float aspect) override {
         aspect_override_ = aspect;
     }
+    void SetHostDisplayInfo(bool dual_available, std::string theme_key) override;
     std::vector<GameScreen> Screens() const override;
     void DrawScreen(gfx::Canvas& canvas, int screen, const gfx::Rect& target) override;
     void SetScreenPointer(int screen, float u, float v, bool pressed) override;
@@ -215,6 +216,8 @@ private:
     float preview_w_ = 0, preview_h_ = 0; // the size it was shown at
     bool preview_stale_ = true;          // the next preview keeps a new frame
     float aspect_override_ = 0.0f;
+    bool host_dual_available_ = false;
+    std::string host_theme_key_ = "dark";
     // The picture preset: its passes are compiled when it is first drawn.
     std::string picture_ = "plain";
     const PresetData* preset_ = nullptr;   // null for "plain"

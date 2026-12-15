@@ -27,6 +27,8 @@ public:
     /// Called now and then after RequestStop: answers a "really close?" the engine raised.
     virtual void ConfirmStop() {}
     virtual void Kill() = 0;
+    /// Grants the child process foreground activation permission before handing focus over.
+    virtual void AllowForeground() {}
     /// Session events beyond start and exit (none at level 0).
     virtual std::vector<Event> Drain() {
         return {};
@@ -43,8 +45,9 @@ public:
 
 /// What a link may need from the app around it.
 struct LinkContext {
-    std::filesystem::path log_dir; // the engine's standard error goes here
-    pal::Window* window = nullptr; // raised for the menu, hidden while the game runs
+    std::filesystem::path data_dir; // app data root (mods live under data_dir / "mods")
+    std::filesystem::path log_dir;  // the engine's standard error goes here
+    pal::Window* window = nullptr;  // raised for the menu, hidden while the game runs
     std::string app_version;
 };
 

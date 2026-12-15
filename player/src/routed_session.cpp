@@ -64,6 +64,12 @@ public:
     void SetAspectOverride(float aspect) override {
         active_->SetAspectOverride(aspect);
     }
+    void SetHostDisplayInfo(bool dual_available, std::string theme_key) override {
+        core_->SetHostDisplayInfo(dual_available, theme_key);
+        if (engine_) {
+            engine_->SetHostDisplayInfo(dual_available, theme_key);
+        }
+    }
     Status SaveState(int slot) override {
         return active_->SaveState(slot);
     }
@@ -99,6 +105,9 @@ public:
     }
     void SetOption(const std::string& key, const std::string& value, OptionScope scope) override {
         active_->SetOption(key, value, scope);
+    }
+    Result<std::string> ApplyOption(const std::string& key, const std::string& value, OptionScope scope) override {
+        return active_->ApplyOption(key, value, scope);
     }
     void ClearGameOptions() override {
         active_->ClearGameOptions();

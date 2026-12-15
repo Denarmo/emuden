@@ -1,0 +1,470 @@
+{
+  "manifest_version": 1,
+  "id": "emuden.artemis",
+  "name": "PC Streaming (Artemis)",
+  "version": "1.0.0",
+  "kind": "console",
+  "engine": "libretro",
+  "publisher": "EmuDEN",
+  "license": "GPL-3.0-or-later",
+  "homepage": "https://github.com/Denarmo/emuden",
+  "summary": "Stream games and desktop from your PC using Artemis/Apollo/Sunshine with Warp ultra-low-latency frame pacing and automatic internet-quality tuning.",
+  "api": 1,
+  "needs": [
+    "engine.libretro",
+    "core.engine-app.1",
+    "settings.v1",
+    "presentation.buttons"
+  ],
+  "platforms": [
+    "windows-x86_64",
+    "linux-x86_64",
+    "android-arm64"
+  ],
+  "systems": [
+    {
+      "id": "pcstream",
+      "name": "PC Streaming",
+      "short_name": "Artemis",
+      "group": "pc",
+      "order": 1960,
+      "platforms": [
+        "windows-x86_64",
+        "linux-x86_64",
+        "android-arm64"
+      ],
+      "content": {
+        "extensions": [
+          "artemis",
+          "moonlight",
+          "pcstream"
+        ],
+        "folder_aliases": [
+          "artemis",
+          "pcstream",
+          "moonlight",
+          "streaming"
+        ],
+        "zip": "no",
+        "sync": false
+      },
+      "presentation": {
+        "cover_aspect": 0.71,
+        "handheld": false,
+        "right_stick_holds": false,
+        "layout": "other",
+        "digital_only": false,
+        "media": {
+          "shape": "case",
+          "aspect": 0.71
+        },
+        "buttons": [
+          {
+            "pad": "b",
+            "label": "A"
+          },
+          {
+            "pad": "a",
+            "label": "B"
+          },
+          {
+            "pad": "y",
+            "label": "X"
+          },
+          {
+            "pad": "x",
+            "label": "Y"
+          },
+          {
+            "pad": "l",
+            "label": "LB"
+          },
+          {
+            "pad": "r",
+            "label": "RB"
+          },
+          {
+            "pad": "l2",
+            "label": "LT"
+          },
+          {
+            "pad": "r2",
+            "label": "RT"
+          },
+          {
+            "pad": "l3",
+            "label": "LS"
+          },
+          {
+            "pad": "r3",
+            "label": "RS"
+          }
+        ]
+      },
+      "cores": [
+        "artemis"
+      ],
+      "default_core": "artemis"
+    }
+  ],
+  "components": [
+    {
+      "id": "artemis",
+      "type": "engine-app",
+      "name": "Artemis (EmuDEN)",
+      "license": "GPL-3.0-or-later",
+      "homepage": "https://github.com/Denarmo/emuden",
+      "version": "1.0.0",
+      "ecp": {
+        "id": "io.github.denarmo.artemis",
+        "level": 2,
+        "capabilities": [
+          "pause",
+          "menu",
+          "settings",
+          "perf",
+          "volume",
+          "configure"
+        ]
+      },
+      "executable": {
+        "windows-x86_64": "artemis/emuden-artemis.exe",
+        "linux-x86_64": "artemis/emuden-artemis"
+      }
+    }
+  ],
+  "capabilities": {
+    "save_states": false,
+    "rewind": false,
+    "fast_forward": false,
+    "cheats": false,
+    "netplay": false,
+    "achievements": false
+  },
+  "sync": {
+    "saves": false,
+    "states": false,
+    "settings": false
+  },
+  "settings": [
+    {
+      "key": "auto_quality",
+      "label": "Automatic quality (adapt to network)",
+      "help": "Probes latency, jitter, loss and throughput before streaming and dynamically tunes bitrate and FEC during play.",
+      "section": "Stream",
+      "type": "toggle",
+      "default": true,
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "stream.auto_quality"
+      }
+    },
+    {
+      "key": "quality_preset",
+      "label": "Quality preset",
+      "help": "Target streaming profile. Automatic picks the best profile for your current network.",
+      "section": "Stream",
+      "type": "choice",
+      "choices": [
+        {
+          "value": "auto",
+          "label": "Automatic (network-tuned)"
+        },
+        {
+          "value": "ultra_lan",
+          "label": "Ultra LAN (max fidelity)"
+        },
+        {
+          "value": "balanced",
+          "label": "Balanced (Wi-Fi / WAN)"
+        },
+        {
+          "value": "low_latency",
+          "label": "Low Latency (esports)"
+        },
+        {
+          "value": "cellular",
+          "label": "Cellular / Constrained"
+        }
+      ],
+      "default": "auto",
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "stream.quality_preset"
+      }
+    },
+    {
+      "key": "resolution",
+      "label": "Stream resolution",
+      "help": "Target video resolution requested from the host PC.",
+      "section": "Stream",
+      "type": "choice",
+      "choices": [
+        {
+          "value": "auto",
+          "label": "Automatic"
+        },
+        {
+          "value": "native",
+          "label": "Display native"
+        },
+        {
+          "value": "2160p",
+          "label": "4K (2160p)"
+        },
+        {
+          "value": "1440p",
+          "label": "1440p"
+        },
+        {
+          "value": "1080p",
+          "label": "1080p"
+        },
+        {
+          "value": "720p",
+          "label": "720p"
+        }
+      ],
+      "default": "auto",
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "video.resolution"
+      }
+    },
+    {
+      "key": "fps",
+      "label": "Frame rate",
+      "help": "Target frames per second requested from the host PC.",
+      "section": "Stream",
+      "type": "choice",
+      "choices": [
+        {
+          "value": "auto",
+          "label": "Automatic"
+        },
+        {
+          "value": "120",
+          "label": "120 FPS"
+        },
+        {
+          "value": "90",
+          "label": "90 FPS"
+        },
+        {
+          "value": "60",
+          "label": "60 FPS"
+        },
+        {
+          "value": "30",
+          "label": "30 FPS"
+        }
+      ],
+      "default": "auto",
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "video.fps"
+      }
+    },
+    {
+      "key": "codec",
+      "label": "Video codec",
+      "help": "Hardware video codec negotiated with Sunshine or Apollo. Automatic prefers AV1, then HEVC, then H.264.",
+      "section": "Stream",
+      "type": "choice",
+      "choices": [
+        {
+          "value": "auto",
+          "label": "Automatic (AV1 / HEVC / H.264)"
+        },
+        {
+          "value": "av1",
+          "label": "AV1"
+        },
+        {
+          "value": "hevc",
+          "label": "HEVC (H.265)"
+        },
+        {
+          "value": "h264",
+          "label": "H.264"
+        }
+      ],
+      "default": "auto",
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "video.codec"
+      }
+    },
+    {
+      "key": "hdr",
+      "label": "HDR10 streaming",
+      "help": "Requests a 10-bit HDR10 stream when supported by both the host PC and this display.",
+      "section": "Stream",
+      "type": "toggle",
+      "default": false,
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "video.hdr"
+      }
+    },
+    {
+      "key": "bitrate",
+      "label": "Bitrate (0 = Automatic)",
+      "help": "Maximum video bitrate in kbps, or 0 to let the adaptive network controller choose automatically.",
+      "section": "Stream",
+      "type": "range",
+      "min": 0,
+      "max": 150000,
+      "step": 1000,
+      "suffix": " kbps",
+      "default": 0,
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "video.bitrate"
+      }
+    },
+    {
+      "key": "virtual_display",
+      "label": "Apollo dynamic virtual display",
+      "help": "Creates a virtual display on Apollo hosts matching this device's exact resolution and refresh rate.",
+      "section": "Stream",
+      "type": "toggle",
+      "default": true,
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "apollo.virtual_display"
+      }
+    },
+    {
+      "key": "audio_mode",
+      "label": "Audio channels",
+      "help": "Audio channel layout streamed from the host PC.",
+      "section": "Stream",
+      "type": "choice",
+      "choices": [
+        {
+          "value": "stereo",
+          "label": "Stereo (2.0)"
+        },
+        {
+          "value": "surround51",
+          "label": "Surround 5.1"
+        },
+        {
+          "value": "surround71",
+          "label": "Surround 7.1"
+        }
+      ],
+      "default": "stereo",
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "audio.mode"
+      }
+    },
+    {
+      "key": "frame_pacing",
+      "label": "Frame pacing",
+      "help": "Warp Low-Latency presents decoded frames immediately and drops stale frames for minimal input lag.",
+      "section": "Latency",
+      "type": "choice",
+      "choices": [
+        {
+          "value": "warp_low_latency",
+          "label": "Warp Low-Latency"
+        },
+        {
+          "value": "balanced",
+          "label": "Balanced (micro-smooth)"
+        },
+        {
+          "value": "smooth",
+          "label": "Smooth (VSync aligned)"
+        }
+      ],
+      "default": "warp_low_latency",
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "latency.frame_pacing"
+      }
+    },
+    {
+      "key": "trackpad_mode",
+      "label": "Touch / trackpad mode",
+      "help": "Defaults to trackpad mode (relative cursor with tap-to-click, two-finger right-click and scroll). Choose Direct Touch for absolute tapping.",
+      "section": "Latency",
+      "type": "choice",
+      "choices": [
+        {
+          "value": "natural",
+          "label": "Trackpad (Natural)"
+        },
+        {
+          "value": "direct",
+          "label": "Trackpad (Direct)"
+        },
+        {
+          "value": "off",
+          "label": "Direct Touch"
+        }
+      ],
+      "default": "natural",
+      "scope": "console",
+      "when_core": "artemis",
+      "apply": {
+        "core_option": "input.trackpad_mode"
+      }
+    }
+  ],
+  "translations": {
+    "es": {
+      "Apollo dynamic virtual display": "Pantalla virtual dinámica de Apollo",
+      "Audio channels": "Canales de audio",
+      "Automatic": "Automático",
+      "Automatic (AV1 / HEVC / H.264)": "Automático (AV1 / HEVC / H.264)",
+      "Automatic (network-tuned)": "Automático (ajustado a la red)",
+      "Automatic quality (adapt to network)": "Calidad automática (adaptar a la red)",
+      "Balanced (Wi-Fi / WAN)": "Equilibrado (Wi-Fi / WAN)",
+      "Balanced (micro-smooth)": "Equilibrado (microsuavizado)",
+      "Bitrate (0 = Automatic)": "Tasa de bits (0 = Automática)",
+      "Cellular / Constrained": "Móvil / Limitada",
+      "Creates a virtual display on Apollo hosts matching this device's exact resolution and refresh rate.": "Crea una pantalla virtual en hosts Apollo con la resolución y frecuencia exactas de este dispositivo.",
+      "Defaults to trackpad mode (relative cursor with tap-to-click, two-finger right-click and scroll). Choose Direct Touch for absolute tapping.": "Usa modo panel táctil por defecto (cursor relativo con toque para clic, clic derecho y desplazamiento con dos dedos). Elige Táctil directo para toques absolutos.",
+      "Direct Touch": "Táctil directo",
+      "Display native": "Nativa de la pantalla",
+      "Frame pacing": "Cadencia de fotogramas",
+      "Frame rate": "Tasa de fotogramas",
+      "HDR10 streaming": "Retransmisión HDR10",
+      "Hardware video codec negotiated with Sunshine or Apollo. Automatic prefers AV1, then HEVC, then H.264.": "Códec de vídeo por hardware negociado con Sunshine o Apollo. Automático prefiere AV1, luego HEVC y luego H.264.",
+      "Latency": "Latencia",
+      "Low Latency (esports)": "Baja latencia (competitivo)",
+      "Maximum video bitrate in kbps, or 0 to let the adaptive network controller choose automatically.": "Tasa de bits máxima en kbps, o 0 para que el controlador adaptativo la elija automáticamente.",
+      "Probes latency, jitter, loss and throughput before streaming and dynamically tunes bitrate and FEC during play.": "Mide latencia, jitter, pérdida y ancho de banda antes de retransmitir y ajusta la tasa de bits y FEC dinámicamente.",
+      "Quality preset": "Perfil de calidad",
+      "Requests a 10-bit HDR10 stream when supported by both the host PC and this display.": "Solicita retransmisión HDR10 de 10 bits cuando el PC host y esta pantalla lo admiten.",
+      "Smooth (VSync aligned)": "Suave (alineado con VSync)",
+      "Stream": "Retransmisión",
+      "Stream games and desktop from your PC using Artemis/Apollo/Sunshine with Warp ultra-low-latency frame pacing and automatic internet-quality tuning.": "Retransmite juegos y escritorio desde tu PC con Artemis/Apollo/Sunshine, cadencia Warp de latencia ultrabaja y ajuste automático según tu red.",
+      "Stream resolution": "Resolución de retransmisión",
+      "Target frames per second requested from the host PC.": "Fotogramas por segundo solicitados al PC host.",
+      "Target streaming profile. Automatic picks the best profile for your current network.": "Perfil objetivo de retransmisión. Automático elige el mejor para tu red actual.",
+      "Target video resolution requested from the host PC.": "Resolución de vídeo solicitada al PC host.",
+      "Touch / trackpad mode": "Modo táctil / panel táctil",
+      "Trackpad (Direct)": "Panel táctil (Directo)",
+      "Trackpad (Natural)": "Panel táctil (Natural)",
+      "Ultra LAN (max fidelity)": "Ultra LAN (máxima fidelidad)",
+      "Video codec": "Códec de vídeo",
+      "Warp Low-Latency": "Warp baja latencia",
+      "Warp Low-Latency presents decoded frames immediately and drops stale frames for minimal input lag.": "Warp baja latencia presenta los fotogramas decodificados al instante y descarta los antiguos para minimizar el retardo."
+    }
+  }
+}

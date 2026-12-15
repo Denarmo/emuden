@@ -137,6 +137,15 @@ public:
     /// A note that stays at the top until it is set again or cleared (empty text), with a bar
     /// for `fraction` (0..1; negative: none), for work that goes on behind the pages.
     void SetNote(std::string text, float fraction = -1.0f);
+    /// One button in Stage::Choose.
+    struct Choice {
+        std::string label;
+        std::function<void()> action;
+    };
+
+    /// A modal question with two or more choices. Two choices sit side by side; three or more
+    /// stack vertically. Backing out closes the dialog without running any choice.
+    void Choose(std::string title, std::string message, std::vector<Choice> choices, int initial = 0);
     /// A modal question. `on_yes` runs when the confirm button is chosen. The selection starts
     /// on the cancel button unless `yes_first` (for questions whose yes loses nothing). `on_no`
     /// runs when the no button is chosen, not when the question is backed out of.

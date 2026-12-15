@@ -168,8 +168,9 @@ struct SettingSpec {
     std::string section; // the heading it is shown under; empty: "Settings"
 };
 
-/// The games a core is chosen for without asking: those whose ROM holds one of `codes` at
-/// `offset` (a GBA game's code at 0xAC). Empty: none.
+/// The games a core is chosen for without asking: those whose ROM holds one of `codes`
+/// (raw bytes of length `length`, parsed from ASCII text or hex) at `offset` (e.g. a GBA
+/// game's code at 0xAC, a DS game's at 0x0C, or a 3DS title ID at 0x108). Empty: none.
 struct GameMatch {
     std::uint64_t offset = 0;
     std::uint32_t length = 0;
@@ -177,6 +178,8 @@ struct GameMatch {
     bool Empty() const {
         return length == 0 || codes.empty();
     }
+    /// True when the file at `path` holds one of `codes` at `offset`.
+    bool MatchesFile(const std::filesystem::path& path) const;
 };
 
 /// How a core plays a game with another device (a component's netplay).
@@ -200,6 +203,7 @@ struct EngineAppInfo {
     std::vector<std::string> capabilities; // from the manifest; the engine's hello decides
     std::vector<std::string> needs;        // bios, keys, firmware: set up inside the engine
     std::filesystem::path executable;      // desktop, once installed
+    std::vector<std::string> args;         // desktop (level 0): launch argument template
     std::string package;                   // Android
     std::string cert_sha256;               // Android: the pinned signing certificate
     std::string store_url;                 // Android: where to get it when there is no APK

@@ -26,18 +26,28 @@ constexpr float WIDE_COLUMNS = 600; // a list this wide shows the last-played an
 
 ListView::Geometry ListView::Measure() const {
     const ui::Theme& theme = Theme();
+    const bool portrait = rect.h > rect.w * 1.05f;
     Geometry g;
     g.list = rect;
-    if (spec_->list.art && rect.w >= rect.h * 1.1f && rect.w >= 600) {
-        const float w = std::clamp(rect.w * 0.36f, 240.0f, 520.0f);
-        g.art = gfx::Rect{spec_->list.art_left ? rect.x : rect.Right() - w, rect.y + EDGE, w, rect.h - EDGE * 2};
-        g.list.w -= w + 28;
-        g.list.x = spec_->list.art_left ? rect.x + w + 28 : rect.x;
+    if (spec_->list.art) {
+        if (rect.w >= rect.h * 1.1f && rect.w >= 600) {
+            const float w = std::clamp(rect.w * 0.36f, 240.0f, 520.0f);
+            g.art = gfx::Rect{spec_->list.art_left ? rect.x : rect.Right() - w, rect.y + EDGE, w, rect.h - EDGE * 2};
+            g.list.w -= w + 28;
+            g.list.x = spec_->list.art_left ? rect.x + w + 28 : rect.x;
+        } else if (portrait && rect.h >= 300.0f) {
+            // Vertical phone: compact featured cover card at the top, touch list underneath.
+            const float card_h = std::clamp(rect.h * 0.25f, 110.0f, 162.0f);
+            g.art = gfx::Rect{rect.x + EDGE, rect.y + 4.0f, std::max(40.0f, rect.w - EDGE * 2), card_h};
+            g.art_above = true;
+            g.list.y = g.art.Bottom() + 8.0f;
+            g.list.h = std::max(60.0f, rect.Bottom() - g.list.y);
+        }
     }
     g.list.x += EDGE;
     g.list.w = std::max(40.0f, g.list.w - EDGE * 2);
-    const float row = std::max(theme.text_body * 1.3f + theme.text_small * 1.3f + 14,
-                               (rect.h - EDGE * 2) / static_cast<float>(spec_->list.rows) - ROW_GAP);
+    const float min_row = portrait ? 56.0f : (theme.text_body * 1.3f + theme.text_small * 1.3f + 14.0f);
+    const float row = std::max(min_row, (g.list.h - EDGE * 2) / static_cast<float>(spec_->list.rows) - ROW_GAP);
     g.rows = layout::Rows{games_.size(), row, ROW_GAP};
     return g;
 }
@@ -47,11 +57,13 @@ gfx::Rect ListView::Row(const Geometry& g, std::size_t index) const {
 }
 
 float ListView::Extent() const {
-    return Measure().rows.Extent() + EDGE * 2;
+    const Geometry g = Measure();
+    return g.rows.Extent() + EDGE * 2 + (rect.h - g.list.h);
 }
 
 float ListView::Reveal(float from) const {
-    return Measure().rows.Reveal(index_, from, rect.h - EDGE * 2, REVEAL_MARGIN);
+    const Geometry g = Measure();
+    return g.rows.Reveal(index_, from, g.list.h - EDGE * 2, REVEAL_MARGIN);
 }
 
 gfx::Rect ListView::SelectedRect() const {
@@ -63,7 +75,7 @@ std::optional<std::size_t> ListView::GameAt(float x, float y) const {
     if (g.art.w > 0 && g.art.Contains(x, y)) {
         return index_;
     }
-    if (x < g.list.x || x > g.list.Right()) {
+    if (!g.list.Contains(x, y)) {
         return std::nullopt;
     }
     return g.rows.At(y - g.list.y - EDGE + Scroll());
@@ -148,24 +160,34 @@ void ListView::DrawContent(ui::Context& ctx) {
     gfx::Canvas& canvas = *ctx.canvas;
     const ui::Theme& theme = *ctx.theme;
     if (g.art.w > 0) {
-        const float details = theme.text_heading * 2.8f + theme.text_body * 1.4f + theme.text_small * 1.4f + 16;
-        const gfx::Rect art{g.art.x, g.art.y, g.art.w, std::max(60.0f, g.art.h - details)};
-        DrawFeature(ctx, art, true);
-        DrawDetails(ctx, gfx::Rect{g.art.x, art.Bottom() + 14, g.art.w, details}, true, 2, theme.text_heading);
+        if (g.art_above) {
+            canvas.FillRect(g.art, theme.panel, theme.radius);
+            const gfx::Rect inner = g.art.Inset(10.0f);
+            const float art_w = std::min(inner.w * 0.36f, inner.h * std::max(aspect_, 0.72f));
+            DrawFeature(ctx, gfx::Rect{inner.x, inner.y, art_w, inner.h}, true);
+            const gfx::Rect text_r{inner.x + art_w + 14.0f, inner.y + 4.0f,
+                                   std::max(40.0f, inner.w - art_w - 14.0f), inner.h};
+            DrawDetails(ctx, text_r, false, 2, std::max(17.0f, theme.text_heading - 2.0f));
+        } else {
+            const float details = theme.text_heading * 2.8f + theme.text_body * 1.4f + theme.text_small * 1.4f + 16;
+            const gfx::Rect art{g.art.x, g.art.y, g.art.w, std::max(60.0f, g.art.h - details)};
+            DrawFeature(ctx, art, true);
+            DrawDetails(ctx, gfx::Rect{g.art.x, art.Bottom() + 14, g.art.w, details}, true, 2, theme.text_heading);
+        }
     }
-    const float top = rect.y + (Scroll() < 1 ? 0 : EDGE);
-    canvas.PushClip(gfx::Rect{0, top, canvas.Width(), rect.Bottom() - top});
-    const layout::Span span = g.rows.Visible(Scroll() - EDGE, rect.h, 1);
+    const float top = g.list.y + (Scroll() < 1 ? 0 : EDGE);
+    canvas.PushClip(gfx::Rect{0, top, canvas.Width(), std::max(1.0f, g.list.Bottom() - top)});
+    const layout::Span span = g.rows.Visible(Scroll() - EDGE, g.list.h, 1);
     for (std::size_t i = span.first; i < span.last; ++i) {
         DrawRow(ctx, g, i);
     }
     canvas.PopClip();
     // Where the window is in a long list.
-    const float extent = Extent();
-    if (extent > rect.h + 1) {
-        const float track = rect.h - EDGE * 2;
-        const float h = std::max(24.0f, track * rect.h / extent);
-        const float y = rect.y + EDGE + (track - h) * std::clamp(Scroll() / std::max(1.0f, scroller.Max()), 0.0f, 1.0f);
+    const float extent = g.rows.Extent() + EDGE * 2;
+    if (extent > g.list.h + 1) {
+        const float track = g.list.h - EDGE * 2;
+        const float h = std::max(24.0f, track * g.list.h / extent);
+        const float y = g.list.y + EDGE + (track - h) * std::clamp(Scroll() / std::max(1.0f, scroller.Max()), 0.0f, 1.0f);
         canvas.FillRect(gfx::Rect{g.list.Right() + 3, y, 3, h}, theme.text_dim.WithAlpha(0.5f), 1.5f);
     }
 }

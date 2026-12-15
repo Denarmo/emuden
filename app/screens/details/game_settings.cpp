@@ -126,7 +126,7 @@ private:
                 ids.push_back(core.id);
                 labels.push_back(core.installed ? name(core) : TrF("details.core_missing", name(core)));
             }
-            // The console's core is not a stored value, so it is named in the first entry here.
+            // Index 0 always inherits the console's current default core cleanly.
             ui::RowSpec row = InheritRow("game_settings.core", Tr("game_settings.core"), GAME_CORE_KEY.name(),
                                          scope, Strings(ids), labels);
             if (current) {
@@ -141,6 +141,15 @@ private:
             rows.push_back(ValueRow("game_settings.core", Tr("game_settings.core"),
                                     [text = name(*current)] { return text; }));
         }
+        if (const auto chosen = CoreForGame(game); chosen && !chosen->Ready()) {
+            const std::string cname = name(*chosen);
+            rows.push_back(ActionRow(
+                "game_settings.install_core", TrF("Install {}", cname),
+                [system = game.system, core_id = chosen->id] {
+                    Svc().stage->Push("install", {{"system", system}, {"core", core_id}});
+                },
+                TrF("Downloads {} so this game can run with it", cname)));
+        }
         std::vector<JsonValue> sizes;
         for (std::size_t i = 0; i < ScreenSizeNames().size(); ++i) {
             sizes.push_back(JsonNumber(static_cast<double>(i)));
@@ -154,23 +163,50 @@ private:
     }
 
     static void OptionRows(ui::Node* list, const library::Entry& game, const system::Scope& scope) {
-        auto heading = ui::MakeHeading(Tr("game_settings.options"));
-        heading->pad_top = 14;
-        heading->pad_bottom = 4;
-        list->Add(std::move(heading));
         const auto core = CoreForGame(game);
-        const std::vector<KnownOption> options = core ? KnownOptions(core->id) : std::vector<KnownOption>{};
+        if (core && core->runner == plugins::Runner::Engine && core->engine.level == 0) {
+            return;
+        }
+        const std::vector<KnownOption> options = core ? KnownOptionsFor(*core) : std::vector<KnownOption>{};
         if (options.empty()) {
+            auto heading = ui::MakeHeading(Tr("game_settings.options"));
+            heading->pad_top = 14;
+            heading->pad_bottom = 4;
+            list->Add(std::move(heading));
             list->Emplace<ui::Label>(Tr("game_settings.options_unknown"))->tone = ui::Tone::Dim;
             return;
         }
-        std::vector<ui::RowSpec> rows;
+        const std::string fallback_group = Tr("game_settings.options");
+        std::vector<std::string> groups;
         for (const KnownOption& option : options) {
-            rows.push_back(InheritRow("game_settings.option." + option.key,
-                                      option.label.empty() ? option.key : option.label,
-                                      OptionKey(core->id, option.key), scope, Strings(option.values), option.values));
+            const std::string g = option.category.empty() ? fallback_group : option.category;
+            if (std::find(groups.begin(), groups.end(), g) == groups.end()) {
+                groups.push_back(g);
+            }
         }
-        AddRows(list, std::move(rows));
+        for (const std::string& group : groups) {
+            auto heading = ui::MakeHeading(group);
+            heading->pad_top = 14;
+            heading->pad_bottom = 4;
+            list->Add(std::move(heading));
+            std::vector<ui::RowSpec> rows;
+            for (const KnownOption& option : options) {
+                const std::string g = option.category.empty() ? fallback_group : option.category;
+                if (g != group || option.values.empty()) {
+                    continue;
+                }
+                const std::vector<std::string>& display =
+                    option.value_labels.size() == option.values.size() ? option.value_labels : option.values;
+                ui::RowSpec row = InheritRow("game_settings.option." + option.key,
+                                             option.label.empty() ? option.key : option.label,
+                                             OptionKey(core->id, option.key), scope, Strings(option.values), display);
+                if (!option.help.empty()) {
+                    row.description = option.help;
+                }
+                rows.push_back(std::move(row));
+            }
+            AddRows(list, std::move(rows));
+        }
     }
 };
 

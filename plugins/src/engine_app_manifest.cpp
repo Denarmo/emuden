@@ -109,6 +109,17 @@ Result<EngineAppSpec> ParseEngineApp(const JsonValue& component) {
     if (Status status = ParseExecutables(component, spec); !status.ok) {
         return status;
     }
+    if (const JsonValue* args = component.Find("args")) {
+        if (args->kind != JsonValue::Kind::Array || args->items.size() > 32) {
+            return Status::Fail("an engine app's \"args\" must be an array of at most 32 strings");
+        }
+        for (const JsonValue& item : args->items) {
+            if (item.kind != JsonValue::Kind::String || item.string.size() > 256) {
+                return Status::Fail("an engine app's \"args\" entries must be strings");
+            }
+            spec.args.push_back(item.string);
+        }
+    }
     if (Status status = ParseAndroidApp(component, spec); !status.ok) {
         return status;
     }

@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -90,6 +91,10 @@ struct OpenRequest {
     std::filesystem::path cover;
     std::filesystem::path gpu_driver;
     std::string gpu_driver_id;
+    /// Desktop: root mods directory passed as EMUDEN_MODS_DIR to child engine processes.
+    std::filesystem::path mods_dir;
+    /// Android: staged active-mods zip archive shared via MODS_URI when launching an engine app.
+    std::filesystem::path mods_zip;
     /// RetroAchievements hardcore: no state is loaded (the resume state neither), no rewind
     /// and no cheats.
     bool hardcore = false;
@@ -164,6 +169,10 @@ struct Snapshot {
     bool audio_capturing = false;   // a capture asked for with StartAudioCapture still runs
     /// An engine app outside the app runs the game; the rows below say what it can do.
     bool external = false;
+    /// True while an external engine is starting or precompiling before its first frame.
+    bool engine_loading = false;
+    /// Latest precompilation / loading state reported by the external engine.
+    engine::LoadingState loading;
     bool can_pause = true;
     bool can_fast_forward = true;
     bool can_reset = true;
@@ -200,9 +209,17 @@ struct BfiRequest {
 struct CoreOption {
     std::string key;
     std::string label;
+    std::string category;
     std::string value;
     std::string default_value;
     std::vector<std::string> values;
+    /// Optional human-readable labels matching `values` (e.g. "0.5x (50%)" for "0.5x").
+    std::vector<std::string> value_labels;
+    /// Engine setting type ("toggle", "choice", "range") when known; empty for libretro options.
+    std::string type;
+    /// When the setting takes effect ("now", "restart"); empty when immediate.
+    std::string applies;
+    std::string help;
     bool for_game = false; // the value is this game's own, not the console's
 };
 
@@ -316,6 +333,14 @@ public:
     /// `touch` reaches the game; anything else counts as lifted.
     virtual void SetScreenPointer(int /*screen*/, float /*u*/, float /*v*/, bool /*pressed*/) {}
 
+    /// Informs the running core whether a second display is available (for automatic 1-screen
+    /// vs 2-screen layout via GET_VIDEO_VIEWS_STATUS / fulldex_host_displays) and the active
+    /// EmuDEN UI theme key (fulldex_host_theme).
+    virtual void SetHostDisplayInfo(bool dual_available, std::string theme_key) {
+        (void)dual_available;
+        (void)theme_key;
+    }
+
     /// Forces the picture's width / height in Draw (the screen size choice); 0 returns to the
     /// core's own aspect ratio.
     virtual void SetAspectOverride(float /*aspect*/) {}
@@ -342,6 +367,12 @@ public:
     virtual void SetOption(const std::string& key, const std::string& value, OptionScope scope) {
         (void)scope;
         SetOption(key, value);
+    }
+    /// Sets an option and returns how it applied ("now", "restart", or failure).
+    virtual Result<std::string> ApplyOption(const std::string& key, const std::string& value,
+                                            OptionScope scope = OptionScope::Console) {
+        SetOption(key, value, scope);
+        return std::string("now");
     }
     /// Forgets this game's own option values; the console's apply again.
     virtual void ClearGameOptions() {}
@@ -456,6 +487,13 @@ struct Config {
 
 std::unique_ptr<Session> CreateSession(const Config& config);
 
+/// Loads an installed libretro core briefly to read its declared options (including v2
+/// categories, descriptions and choice labels), then unloads it. Returns empty if another
+/// core is currently loaded or the library cannot be opened.
+std::vector<CoreOption> ProbeCoreOptions(const std::filesystem::path& core_path,
+                                         const std::filesystem::path& system_dir = {},
+                                         const std::filesystem::path& save_dir = {});
+
 /// The battery save file of a game under the player's data folder (it may not exist).
 std::filesystem::path BatterySaveFile(const std::filesystem::path& data_dir, const std::string& system,
                                       const std::string& game_id);
@@ -464,6 +502,45 @@ std::filesystem::path BatterySaveFile(const std::filesystem::path& data_dir, con
 /// protocol. Option values are kept as "key=value" lists under engine_options.<core> for the
 /// console and engine_game_options.<system>.<game> for one game, and sent with every launch.
 std::unique_ptr<Session> CreateEngineSession(const Config& config, engine::Host& host);
+
+/// Where a core's cached ECP settings schema lives (<data>/engine_schemas/<core_id>.json).
+std::filesystem::path EngineSchemaPath(const std::filesystem::path& data_dir, const std::string& core_id);
+/// Serializes and parses cached ECP engine setting schemas (accepts {"settings":[...]} or [...]).
+std::string WriteEngineSchema(const std::vector<engine::SettingDef>& schema);
+std::vector<engine::SettingDef> ParseEngineSchema(std::string_view text);
+/// Saves and loads a core's cached ECP settings schema atomically under <data>/engine_schemas/.
+bool SaveEngineSchema(const std::filesystem::path& data_dir, const std::string& core_id,
+                      const std::vector<engine::SettingDef>& schema);
+std::vector<engine::SettingDef> LoadEngineSchema(const std::filesystem::path& data_dir, const std::string& core_id);
+
+/// Parses `apply.native_setting` / `apply.engine_setting` entries from a console plugin's
+/// `plugin.json`, supplying sensible choices/toggles/defaults until a live ECP schema is cached.
+std::vector<engine::SettingDef> ParseManifestEngineSettings(std::string_view manifest_json,
+                                                            std::string_view system = {});
+/// Finds a console's plugin.json across <data>/plugins-{dev,local}, <data>/plugins and
+/// <assets>/plugins and returns its engine-bound manifest settings.
+std::vector<engine::SettingDef> LoadManifestEngineSettings(const std::filesystem::path& data_dir,
+                                                           const std::filesystem::path& assets_dir,
+                                                           const std::string& system);
+/// Resolves the engine core id for `system` from its plugin.json (matching EngineSession's
+/// core_id on the given platform even before the engine has been downloaded).
+std::string FindManifestEngineCoreId(const std::filesystem::path& data_dir, const std::filesystem::path& assets_dir,
+                                     const std::string& system, std::string_view platform_key);
+/// Merges a cached live ECP schema with manifest-declared engine settings without duplicates.
+/// Cached schema entries win on live choices/defaults/labels and inherit missing group/help text.
+std::vector<engine::SettingDef> MergeEngineSchemas(const std::vector<engine::SettingDef>& cached_schema,
+                                                   const std::vector<engine::SettingDef>& manifest_settings);
+
+/// Settings list key ("engine_options.<core_id>") and key=value helpers shared with Console Settings.
+std::string EngineOptionsKey(const std::string& core_id);
+std::vector<std::pair<std::string, std::string>> ReadEngineOptions(const store::Settings& settings,
+                                                                   const std::string& core_id);
+std::optional<std::string> GetEngineOption(const store::Settings& settings, const std::string& core_id,
+                                           const std::string& key);
+void SetEngineOption(store::Settings& settings, const std::string& core_id, const std::string& key,
+                     const std::string& value);
+void ClearEngineOption(store::Settings& settings, const std::string& core_id, const std::string& key);
+void ClearAllEngineOptions(store::Settings& settings, const std::string& core_id);
 
 /// One session for the app: Open goes to `engine` for a request with an engine and to
 /// `core` otherwise, and everything else to whichever was opened last.

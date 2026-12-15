@@ -227,6 +227,15 @@
       }
     },
     {
+      "key": "hdr",
+      "section": "Graphics",
+      "type": "toggle",
+      "scope": "game",
+      "apply": {
+        "native_setting": "renderer.hdr"
+      }
+    },
+    {
       "key": "docked",
       "section": "System",
       "type": "toggle",

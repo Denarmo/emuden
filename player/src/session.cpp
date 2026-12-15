@@ -88,6 +88,10 @@ Status PlayerSession::Start(const OpenRequest& request) {
     for (const auto& [key, value] : request.option_hints) {
         params.options[key] = value;
     }
+    params.options["fulldex_host_displays"] = host_dual_available_ ? "2" : "1";
+    if (!host_theme_key_.empty()) {
+        params.options["fulldex_host_theme"] = host_theme_key_;
+    }
     if (config_.device) {
         hw_ = std::make_unique<HwHost>(config_.device->Gles());
         params.hw_host = hw_.get();
@@ -97,6 +101,7 @@ Status PlayerSession::Start(const OpenRequest& request) {
     if (!core_) {
         return Fail(error);
     }
+    core_->SetVideoViewsAvailable(host_dual_available_);
     snapshot_.core_name = core_->Info().name;
     system_ = request.system;
     screen_shapes_ = request.screens.empty() ? BuiltinScreens(request.system) : request.screens;
@@ -233,6 +238,20 @@ void PlayerSession::SaveResumeState() {
             log::Warn("player", "no resume state: {}", status.error);
         } else {
             WriteThumbnail(paths_.ResumePicture()); // Home's Continue shows it, on every device
+        }
+    }
+}
+
+void PlayerSession::SetHostDisplayInfo(bool dual_available, std::string theme_key) {
+    host_dual_available_ = dual_available;
+    if (!theme_key.empty()) {
+        host_theme_key_ = std::move(theme_key);
+    }
+    if (core_) {
+        core_->SetVideoViewsAvailable(host_dual_available_);
+        core_->SetOption("fulldex_host_displays", host_dual_available_ ? "2" : "1");
+        if (!host_theme_key_.empty()) {
+            core_->SetOption("fulldex_host_theme", host_theme_key_);
         }
     }
 }

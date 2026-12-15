@@ -5,15 +5,15 @@ three loads in the others: the `states` module reads it into a neutral machine
 (`states/src/gba_machine.h`) and writes that out in the target core's format. Battery saves
 (`.srm`) are made to read the same on all four.
 
-Versions studied (from the shipped DLLs): mGBA 0.11-212-7a12d6d (libretro/mgba), GBA DS 1.5.2
-(Denarmo/gba-ds 9a7dce1, libmgba 143adf5), gpSP v1.1.0-5819380 (libretro/gpsp), VBA Next v1.0.2
-(libretro/vba-next 788192f).
+Versions studied (from the shipped DLLs): mGBA 0.11-212-7a12d6d (libretro/mgba), GBA DS 1.9.2
+(Denarmo/gba-ds / kyannon/gba-ds v1.9.2, libmgba 143adf5; earlier 1.5.2 at 9a7dce1), gpSP v1.1.0-5819380
+(libretro/gpsp), VBA Next v1.0.2 (libretro/vba-next 788192f).
 
 ## The formats
 
 | | mGBA | GBA DS | gpSP | VBA Next |
 |---|---|---|---|---|
-| Container | `GBASerializedState` v11, magic `0x0100000B`, 0x61000 bytes, then extdata (save chip, RTC) | the same struct, no extdata | one BSON document, 416 KiB, magic `0x06BAC0DE`, version `0x10004` | flat `utilWriteState` fields, no magic |
+| Container | `GBASerializedState` v11, magic `0x0100000B`, 0x61000 bytes, then extdata (save chip, RTC) | the same struct, then extdata (save chip, RTC, `EXTDATA_GBADS`) | one BSON document, 416 KiB, magic `0x06BAC0DE`, version `0x10004` | flat `utilWriteState` fields, no magic |
 | r15 | next instruction + 4 (ARM) / + 2 (Thumb), prefetch words stored | as mGBA | next instruction | next instruction + pipeline |
 | Banks | `bankedRegisters[6][7]`, `bankedSPSRs[6]` | as mGBA | `regmod[49]` rows by `mode & 0xF`, `spsr[6]` | `reg[45]` |
 | Times | relative to now (video, timers, DMA, audio events) | as mGBA | absolute counters (`video-count`, `exec-cycles`, timer counts) | absolute counters |

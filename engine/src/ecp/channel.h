@@ -107,6 +107,7 @@ public:
     bool Playing() const override;
     bool Paused() const override;
     Perf GetPerf() const override;
+    LoadingState GetLoading() const override;
     std::vector<SettingDef> Schema() const override;
     std::vector<std::pair<std::string, std::string>> Values() const override;
     void Pause() override;
@@ -116,7 +117,7 @@ public:
     void SetRewind(bool on) override;
     void SetVolume(int percent, bool mute) override;
     void SetCheats(const std::vector<CheatCode>& cheats) override;
-    void SetSetting(const std::string& key, const std::string& value) override;
+    Result<std::string> SetSetting(const std::string& key, const std::string& value) override;
     Result<StateInfo> SaveState(int slot) override;
     Status LoadState(int slot) override;
     Result<std::vector<StateInfo>> ListStates() override;
@@ -124,6 +125,7 @@ public:
 
     /// How long a waiting request waits for its answer.
     static constexpr double CALL_SECONDS = 8.0;
+    static constexpr double SETTING_CALL_SECONDS = 2.0;
 
 private:
     void Run();
@@ -131,7 +133,8 @@ private:
     bool Handshake();
     void Fail(std::string message, std::string detail);
     std::int64_t Send(const std::string& type, std::vector<std::pair<std::string, JsonValue>> fields);
-    std::optional<JsonValue> Call(const std::string& type, std::vector<std::pair<std::string, JsonValue>> fields);
+    std::optional<JsonValue> Call(const std::string& type, std::vector<std::pair<std::string, JsonValue>> fields,
+                                  double timeout_seconds = CALL_SECONDS);
     bool WriteNow(const JsonValue& message);
     void Handle(const JsonValue& message, std::vector<Event>& out, const std::string& game_id);
     const SettingDef* FindSetting(const std::string& key) const;
@@ -143,6 +146,7 @@ private:
     std::atomic<pal::Stream*> stream_{nullptr};
 
     mutable std::mutex mutex_;
+    std::mutex write_mutex_;
     std::condition_variable answered_;
     std::deque<JsonValue> events_;             // reader -> main thread
     std::map<std::int64_t, JsonValue> results_; // answers of waiting requests
@@ -164,6 +168,7 @@ private:
     std::string stop_error_;
     double first_frame_at_ = 0;
     Perf perf_;
+    LoadingState loading_;
     std::optional<Picture> menu_;
     std::thread reader_;
 };

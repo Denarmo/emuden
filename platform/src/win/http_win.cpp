@@ -6,14 +6,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <system_error>
 
+#include "den/base/files.h"
 #include "den/platform/pal.h"
 
 namespace den::pal {
 
 namespace {
+
+constexpr int MAX_REDIRECTS = 10;
 
 std::wstring Widen(const std::string& text) {
     if (text.empty()) {
@@ -35,6 +39,109 @@ std::string Narrow(const std::wstring& text) {
     WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size, nullptr,
                         nullptr);
     return out;
+}
+
+std::string LowerAscii(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return text;
+}
+
+std::string TrimAscii(std::string_view text) {
+    while (!text.empty() && static_cast<unsigned char>(text.front()) <= 0x20) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && static_cast<unsigned char>(text.back()) <= 0x20) {
+        text.remove_suffix(1);
+    }
+    return std::string(text);
+}
+
+struct CrackedUrl {
+    bool valid = false;
+    bool https = false;
+    INTERNET_PORT port = 0;
+    std::wstring host;
+    std::wstring path;
+};
+
+CrackedUrl Crack(const std::string& url) {
+    CrackedUrl out;
+    const std::wstring wide = Widen(url);
+    URL_COMPONENTS parts{};
+    parts.dwStructSize = sizeof(parts);
+    wchar_t host[256];
+    wchar_t path[4096];
+    parts.lpszHostName = host;
+    parts.dwHostNameLength = 256;
+    parts.lpszUrlPath = path;
+    parts.dwUrlPathLength = 4096;
+    if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts)) {
+        return out;
+    }
+    out.valid = parts.nScheme == INTERNET_SCHEME_HTTPS || parts.nScheme == INTERNET_SCHEME_HTTP;
+    out.https = parts.nScheme == INTERNET_SCHEME_HTTPS;
+    out.port = parts.nPort;
+    out.host.assign(parts.lpszHostName, parts.dwHostNameLength);
+    out.path.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
+    if (out.path.empty()) {
+        out.path = L"/";
+    }
+    return out;
+}
+
+std::string OriginOf(const CrackedUrl& parts) {
+    if (!parts.valid) {
+        return {};
+    }
+    const std::string scheme = parts.https ? "https" : "http";
+    const INTERNET_PORT default_port = parts.https ? 443 : 80;
+    std::string origin = scheme + "://" + Narrow(parts.host);
+    if (parts.port != 0 && parts.port != default_port) {
+        origin += ":" + std::to_string(parts.port);
+    }
+    return origin;
+}
+
+bool SameOrigin(const CrackedUrl& a, const CrackedUrl& b) {
+    return a.valid && b.valid && a.https == b.https && a.port == b.port &&
+           LowerAscii(Narrow(a.host)) == LowerAscii(Narrow(b.host));
+}
+
+std::string ResolveRedirectUrl(const std::string& base, const CrackedUrl& base_parts, const std::string& location) {
+    const std::string trimmed = TrimAscii(location);
+    if (trimmed.empty()) {
+        return {};
+    }
+    const std::string lower = LowerAscii(trimmed);
+    if (lower.starts_with("https://") || lower.starts_with("http://")) {
+        return trimmed;
+    }
+    if (!base_parts.valid) {
+        return {};
+    }
+    const std::string scheme = base_parts.https ? "https" : "http";
+    if (trimmed.starts_with("//")) {
+        return scheme + ":" + trimmed;
+    }
+    const std::string origin = OriginOf(base_parts);
+    if (trimmed.starts_with("/")) {
+        return origin + trimmed;
+    }
+    // Relative to current path directory.
+    const std::size_t q = base.find_first_of("?#");
+    const std::string no_query = q == std::string::npos ? base : base.substr(0, q);
+    const std::size_t scheme_sep = no_query.find("://");
+    const std::size_t authority_end =
+        scheme_sep == std::string::npos ? no_query.size() : no_query.find('/', scheme_sep + 3);
+    if (authority_end == std::string::npos) {
+        return origin + "/" + trimmed;
+    }
+    const std::size_t last_slash = no_query.rfind('/');
+    if (last_slash == std::string::npos || last_slash < authority_end) {
+        return origin + "/" + trimmed;
+    }
+    return no_query.substr(0, last_slash + 1) + trimmed;
 }
 
 struct Handle {
@@ -76,9 +183,7 @@ void ReadHeaders(HINTERNET call, HttpResponse& response) {
         if (colon == std::string::npos || colon == 0) {
             continue;
         }
-        std::string name = line.substr(0, colon);
-        std::transform(name.begin(), name.end(), name.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::string name = LowerAscii(line.substr(0, colon));
         std::string value = line.substr(colon + 1);
         const std::size_t first = value.find_first_not_of(' ');
         value = first == std::string::npos ? std::string() : value.substr(first);
@@ -94,7 +199,7 @@ bool Send(HINTERNET call, const HttpRequest& request, std::wstring headers, Http
         file.open(request.body_file, std::ios::binary);
         file.seekg(static_cast<std::streamoff>(request.body_offset));
         if (!file) {
-            response.error = "could not read " + request.body_file.string();
+            response.error = "could not read " + PathToUtf8(request.body_file);
             return false;
         }
     }
@@ -139,20 +244,6 @@ bool Send(HINTERNET call, const HttpRequest& request, std::wstring headers, Http
 } // namespace
 
 HttpResponse HttpGet(const HttpRequest& request) {
-    const std::wstring url = Widen(request.url);
-    URL_COMPONENTS parts{};
-    parts.dwStructSize = sizeof(parts);
-    wchar_t host[256];
-    wchar_t path[4096];
-    parts.lpszHostName = host;
-    parts.dwHostNameLength = 256;
-    parts.lpszUrlPath = path;
-    parts.dwUrlPathLength = 4096;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts)) {
-        return Fail("parsing the address");
-    }
-    const bool https = parts.nScheme == INTERNET_SCHEME_HTTPS;
-
     Handle session;
     session.h = WinHttpOpen(L"EmuDEN", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                             WINHTTP_NO_PROXY_BYPASS, 0);
@@ -161,105 +252,148 @@ HttpResponse HttpGet(const HttpRequest& request) {
     }
     const int ms = request.timeout_seconds * 1000;
     WinHttpSetTimeouts(session.h, ms, ms, ms, ms);
-    Handle connect;
-    connect.h = WinHttpConnect(session.h, host, parts.nPort, 0);
-    if (!connect.h) {
-        return Fail("connecting");
-    }
-    const std::wstring method = Widen(request.method.empty() ? "GET" : request.method);
-    Handle call;
-    call.h = WinHttpOpenRequest(connect.h, method.c_str(), path, nullptr, WINHTTP_NO_REFERER,
-                                WINHTTP_DEFAULT_ACCEPT_TYPES, https ? WINHTTP_FLAG_SECURE : 0);
-    if (!call.h) {
-        return Fail("opening the request");
-    }
-    DWORD redirect = request.follow_redirects ? WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS
-                                              : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(call.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
-    if (https && request.loopback_any_certificate && IsLoopbackUrl(request.url)) {
-        DWORD flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                      SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-        WinHttpSetOption(call.h, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
-    }
-    DWORD decompress = WINHTTP_DECOMPRESSION_FLAG_ALL;
-    WinHttpSetOption(call.h, WINHTTP_OPTION_DECOMPRESSION, &decompress, sizeof(decompress));
 
-    std::wstring headers;
-    for (const auto& [name, value] : request.headers) {
-        headers += Widen(name) + L": " + Widen(value) + L"\r\n";
-    }
-    HttpResponse response;
-    if (!Send(call.h, request, std::move(headers), response)) {
-        return response;
+    HttpRequest current = request;
+    if (current.method.empty()) {
+        current.method = "GET";
     }
 
-    DWORD status = 0;
-    DWORD size = sizeof(status);
-    WinHttpQueryHeaders(call.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
-    response.status = static_cast<int>(status);
-    ReadHeaders(call.h, response);
-    std::uint64_t total = 0;
-    wchar_t length[32];
-    size = sizeof(length);
-    if (WinHttpQueryHeaders(call.h, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
-                            length, &size, WINHTTP_NO_HEADER_INDEX)) {
-        total = _wcstoui64(length, nullptr, 10);
-    }
+    for (int hop = 0; ; ++hop) {
+        const CrackedUrl parts = Crack(current.url);
+        if (!parts.valid) {
+            return Fail("parsing the address");
+        }
 
-    const bool to_file = !request.to_file.empty() && response.status >= 200 && response.status < 300;
-    std::filesystem::path part = request.to_file;
-    part += ".part";
-    std::ofstream file;
-    if (to_file) {
-        file.open(part, std::ios::binary | std::ios::trunc);
-        if (!file) {
-            response.error = "could not write " + part.string();
+        Handle connect;
+        connect.h = WinHttpConnect(session.h, parts.host.c_str(), parts.port, 0);
+        if (!connect.h) {
+            return Fail("connecting");
+        }
+        const std::wstring method = Widen(current.method);
+        Handle call;
+        call.h = WinHttpOpenRequest(connect.h, method.c_str(), parts.path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                    WINHTTP_DEFAULT_ACCEPT_TYPES, parts.https ? WINHTTP_FLAG_SECURE : 0);
+        if (!call.h) {
+            return Fail("opening the request");
+        }
+
+        // Disable automatic WinHTTP redirects: WinHTTP treats HTTP 308 without a Location header
+        // (such as Google Drive's 308 Resume Incomplete) as ERROR_WINHTTP_REDIRECT_FAILED (12156).
+        // Handle true redirects manually below when Location is present.
+        DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        WinHttpSetOption(call.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect));
+        if (parts.https && current.loopback_any_certificate && IsLoopbackUrl(current.url)) {
+            DWORD flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                          SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+            WinHttpSetOption(call.h, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+        }
+        DWORD decompress = WINHTTP_DECOMPRESSION_FLAG_ALL;
+        WinHttpSetOption(call.h, WINHTTP_OPTION_DECOMPRESSION, &decompress, sizeof(decompress));
+
+        std::wstring headers;
+        for (const auto& [name, value] : current.headers) {
+            headers += Widen(name) + L": " + Widen(value) + L"\r\n";
+        }
+        HttpResponse response;
+        if (!Send(call.h, current, std::move(headers), response)) {
             return response;
         }
-    }
-    std::string buffer(1u << 16, '\0');
-    for (;;) {
-        DWORD read = 0;
-        if (!WinHttpReadData(call.h, buffer.data(), static_cast<DWORD>(buffer.size()), &read)) {
-            response.error = "reading the answer failed (" + std::to_string(GetLastError()) + ")";
-            break;
+
+        DWORD status = 0;
+        DWORD size = sizeof(status);
+        WinHttpQueryHeaders(call.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+        response.status = static_cast<int>(status);
+        ReadHeaders(call.h, response);
+
+        const std::string location = response.Header("location");
+        const bool is_redirect = status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+        if (current.follow_redirects && is_redirect && !location.empty() && hop < MAX_REDIRECTS) {
+            const std::string next_url = ResolveRedirectUrl(current.url, parts, location);
+            const CrackedUrl next_parts = Crack(next_url);
+            if (!next_parts.valid) {
+                return Fail("parsing the redirect address");
+            }
+            if (!SameOrigin(parts, next_parts)) {
+                std::erase_if(current.headers, [](const auto& h) {
+                    const std::string low = LowerAscii(h.first);
+                    return low == "authorization" || low == "cookie";
+                });
+            }
+            if (status == 303 || ((status == 301 || status == 302) && current.method == "POST")) {
+                current.method = "GET";
+                current.body.clear();
+                current.body_file.clear();
+                current.body_offset = 0;
+                current.body_length = 0;
+                std::erase_if(current.headers, [](const auto& h) { return LowerAscii(h.first) == "content-type"; });
+            }
+            current.url = next_url;
+            continue;
         }
-        if (read == 0) {
-            break;
+
+        std::uint64_t total = 0;
+        wchar_t length[32];
+        size = sizeof(length);
+        if (WinHttpQueryHeaders(call.h, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                length, &size, WINHTTP_NO_HEADER_INDEX)) {
+            total = _wcstoui64(length, nullptr, 10);
         }
-        response.received += read;
+
+        const bool to_file = !current.to_file.empty() && response.status >= 200 && response.status < 300;
+        std::filesystem::path part = current.to_file;
+        part += ".part";
+        std::ofstream file;
         if (to_file) {
-            file.write(buffer.data(), read);
+            file.open(part, std::ios::binary | std::ios::trunc);
             if (!file) {
-                response.error = "could not write " + part.string();
+                response.error = "could not write " + PathToUtf8(part);
+                return response;
+            }
+        }
+        std::string buffer(1u << 16, '\0');
+        for (;;) {
+            DWORD read = 0;
+            if (!WinHttpReadData(call.h, buffer.data(), static_cast<DWORD>(buffer.size()), &read)) {
+                response.error = "reading the answer failed (" + std::to_string(GetLastError()) + ")";
                 break;
             }
-        } else if (response.body.size() + read > request.max_body) {
-            response.error = "the answer is larger than allowed";
-            break;
-        } else {
-            response.body.append(buffer.data(), read);
-        }
-        if (request.progress && !request.progress(response.received, total)) {
-            response.error = "cancelled";
-            break;
-        }
-    }
-    if (to_file) {
-        file.close();
-        std::error_code ec;
-        if (response.error.empty()) {
-            std::filesystem::rename(part, request.to_file, ec);
-            if (ec) {
-                response.error = "could not rename " + part.string();
+            if (read == 0) {
+                break;
+            }
+            response.received += read;
+            if (to_file) {
+                file.write(buffer.data(), read);
+                if (!file) {
+                    response.error = "could not write " + PathToUtf8(part);
+                    break;
+                }
+            } else if (response.body.size() + read > current.max_body) {
+                response.error = "the answer is larger than allowed";
+                break;
+            } else {
+                response.body.append(buffer.data(), read);
+            }
+            if (current.progress && !current.progress(response.received, total)) {
+                response.error = "cancelled";
+                break;
             }
         }
-        if (!response.error.empty()) {
-            std::filesystem::remove(part, ec);
+        if (to_file) {
+            file.close();
+            std::error_code ec;
+            if (response.error.empty()) {
+                std::filesystem::rename(part, current.to_file, ec);
+                if (ec) {
+                    response.error = "could not rename " + PathToUtf8(part);
+                }
+            }
+            if (!response.error.empty()) {
+                std::filesystem::remove(part, ec);
+            }
         }
+        return response;
     }
-    return response;
 }
 
 } // namespace den::pal

@@ -14,6 +14,8 @@ namespace den::app {
 
 /// The engine, or null before the first frame.
 sync::Engine* SyncSvc();
+/// Stops and releases the sync engine before services and plugins shut down.
+void ShutdownSync();
 /// "Today, 14:05"-style text for a sync time; "Never" for 0.
 std::string SyncTimeText(std::int64_t unix_time);
 

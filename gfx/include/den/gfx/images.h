@@ -44,6 +44,15 @@ public:
     void Forget(const std::string& path);
     /// Uploads finished decodes and drops textures unused for a while. Once per frame.
     void Pump();
+    /// Evicts cached textures and decoded buffers. `aggressive` drops all entries; otherwise
+    /// drops textures unused for ~1s and trims to a small active working set.
+    void Trim(bool aggressive = true);
+    /// When suspended, Get() returns empty without starting new decode jobs (for hidden UI).
+    void SetSuspended(bool suspended);
+    bool Suspended() const;
+    std::size_t Size() const;
+    std::size_t ReadyCount() const;
+    std::size_t TextureBytes() const;
 
 private:
     struct Impl;

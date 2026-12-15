@@ -28,6 +28,10 @@ if(TARGET den_app_tests AND EXISTS "${EMUDEN_PLUGINS_DIR}/plugins")
     # The official interface plugins' looks and themes are read as the app reads them.
     target_compile_definitions(den_app_tests PRIVATE DEN_EMUDEN_PLUGINS_DIR="${EMUDEN_PLUGINS_DIR}")
 endif()
+if(TARGET den_app_tests)
+    target_link_libraries(den_app_tests PRIVATE den_streaming)
+    target_compile_definitions(den_app_tests PRIVATE DEN_ASSETS_DIR="${CMAKE_SOURCE_DIR}/assets")
+endif()
 
 if(ANDROID)
     # SDL's activity loads libmain.so and calls SDL_main (shells/android). SDL is linked in,
@@ -44,7 +48,7 @@ target_include_directories(den_app PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(den_app PRIVATE den_app_logic
     den_sync den_update den_system den_achievements den_player den_engine den_plugins den_library den_store
-    den_ui den_input den_gfx den_platform den_base den_qrcodegen)
+    den_streaming den_ui den_input den_gfx den_platform den_base den_qrcodegen)
 den_warnings(den_app)
 if(WIN32)
     # The icon Explorer and the taskbar show for emuden.exe.

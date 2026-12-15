@@ -509,6 +509,16 @@ void TrimMeshes() {
 }
 
 DEN_REGISTER_FRAME(TrimMeshes);
+DEN_REGISTER_TRIM([](bool aggressive) {
+    if (!aggressive) {
+        return;
+    }
+    g_meshes.clear();
+    for (Meshes& m : g_disc_meshes) {
+        m = {};
+    }
+    g_umd = {};
+});
 DEN_REGISTER_SHUTDOWN([] {
     g_meshes.clear();
     for (Meshes& m : g_disc_meshes) {
@@ -579,6 +589,16 @@ GameObject Resolve(const ObjectLook& look) {
             o.grip = s.grip;
             o.label_edge = s.label_edge;
         }
+    }
+    if (look.style == "pcstream") {
+        // Modern dark-slate PC streaming tall keep-case (never a cartridge).
+        o.shape = "case";
+        o.style = "pcstream";
+        o.aspect = 0.75f;
+        o.depth = 0.075f;
+        o.shell = gfx::Color{20, 26, 36, 255};
+        o.label = {0, 0, 1, 1};
+        o.grip = 0;
     }
     o.aspect = look.aspect > 0 ? look.aspect : o.aspect;
     o.depth = look.depth > 0 ? look.depth : o.depth;

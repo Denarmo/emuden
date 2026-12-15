@@ -60,7 +60,9 @@ void PlayerScreen::BuildMenu() {
     panel->pad_top = menu_.stacked ? 22.0f : std::max(26.0f, safe.top + 10.0f);
     panel->pad_bottom = std::max(26.0f, safe.bottom + 10.0f);
 
-    const char* titles[] = {"",        "",        "Save state", "Load state",         "Core options",
+    const bool external = Svc().player->GetSnapshot().external;
+    const char* titles[] = {"",        "",        "Save state", "Load state",
+                            external ? "Engine settings" : "Core options",
                             "Buttons", "Players", "Picture",    "Adjust the picture", "Screens", ""};
     const bool main = view_ == View::Main;
     const std::string title = main                       ? game_.name

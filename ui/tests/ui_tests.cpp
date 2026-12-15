@@ -261,3 +261,68 @@ TEST_CASE("a page rebuilt into its first level lays out as when it was first bui
     CHECK(content_after.w == content.w);
     CHECK(content_after.h == content.h);
 }
+
+TEST_CASE("centered auto-height overlay panel preserves full row heights in a plain column") {
+    Context ctx;
+    Node root;
+    root.axis = Axis::Row;
+    root.align = Align::Center;
+    root.justify = Align::Center;
+
+    Node* panel = root.Add(MakeBox(Axis::Column, 10));
+    panel->width = 480;
+    panel->SetPadding(24, 24);
+
+    Node* header = AddBox(*panel, AUTO, 30, false);
+    Node* list = panel->Add(MakeBox(Axis::Column, 8));
+    Node* opt1 = AddBox(*list, AUTO, 56);
+    Node* opt2 = AddBox(*list, AUTO, 56);
+    Node* opt3 = AddBox(*list, AUTO, 56);
+    Node* opt4 = AddBox(*list, AUTO, 72);
+    Node* footer = AddBox(*panel, AUTO, 20, false);
+
+    root.Measure(ctx);
+    root.Arrange(ctx, gfx::Rect{0, 0, 1280, 720});
+
+    CHECK(panel->rect.h > 250.0f);
+    CHECK(list->rect.h >= 260.0f);
+    for (Node* opt : {opt1, opt2, opt3, opt4}) {
+        CHECK(opt->rect.h >= 56.0f);
+        CHECK(opt->rect.w > 300.0f);
+        CHECK(opt->rect.x >= panel->rect.x);
+        CHECK(opt->rect.Right() <= panel->rect.Right());
+        CHECK(opt->rect.y >= panel->rect.y);
+        CHECK(opt->rect.Bottom() <= panel->rect.Bottom());
+        CHECK(root.HitTest(opt->rect.CenterX(), opt->rect.CenterY(), [](const Node& n) { return n.focusable; }) == opt);
+    }
+    CHECK(opt1->rect.Bottom() <= opt2->rect.y);
+    CHECK(opt2->rect.Bottom() <= opt3->rect.y);
+    CHECK(opt3->rect.Bottom() <= opt4->rect.y);
+    CHECK(header->rect.Bottom() <= list->rect.y);
+    CHECK(list->rect.Bottom() <= footer->rect.y);
+}
+
+TEST_CASE("Stage::Choose navigates three stacked choices and ignores actions on Back") {
+    using input::Event;
+    using input::Nav;
+
+    Stage stage;
+    int picked = -1;
+    stage.Choose("Choose core", "This game supports multiple cores.",
+                 {{"Use GBA DS", [&] { picked = 0; }},
+                  {"Use Pokemon FullDex", [&] { picked = 1; }},
+                  {"Keep mGBA", [&] { picked = 2; }}},
+                 0);
+    REQUIRE(stage.DialogOpen());
+    stage.HandleEvent(Event::MakeNav(Nav::Down));
+    stage.HandleEvent(Event::MakeNav(Nav::Confirm));
+    CHECK_FALSE(stage.DialogOpen());
+    CHECK(picked == 1);
+
+    picked = -1;
+    stage.Choose("Choose core", "Back cancels without running any choice.",
+                 {{"First", [&] { picked = 0; }}, {"Second", [&] { picked = 1; }}, {"Third", [&] { picked = 2; }}}, 0);
+    stage.HandleEvent(Event::MakeNav(Nav::Back));
+    CHECK_FALSE(stage.DialogOpen());
+    CHECK(picked == -1);
+}

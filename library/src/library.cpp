@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <condition_variable>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <system_error>
 #include <utility>
 
 #include "den/base/files.h"
@@ -15,6 +21,68 @@
 namespace den::library {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+constexpr std::uint64_t MAX_DELETE_INDEX = 1u << 20;
+
+bool IsProtectedSystem(const std::string& system) {
+    const std::string lower = ToLower(system);
+    for (const char* blocked : {"steam", "pc", "windows", "linux", "macos", "gog", "epic", "heroic",
+                                "lutris", "itch", "droiddeck", "pcstream", "psremote", "android"}) {
+        if (lower == blocked) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsIndexExtension(const fs::path& file) {
+    const std::string ext = ToLower(PathToUtf8(file.extension()));
+    return ext == ".cue" || ext == ".m3u" || ext == ".gdi" || ext == ".ccd";
+}
+
+struct LibraryRuntime {
+    std::mutex mutex;
+    std::condition_variable idle;
+    bool closed = false;
+    int active_lookups = 0;
+    Artwork* artwork = nullptr;
+    const store::Settings* settings = nullptr;
+};
+
+std::mutex& RuntimeMapMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::map<const Library*, std::shared_ptr<LibraryRuntime>>& RuntimeMap() {
+    static std::map<const Library*, std::shared_ptr<LibraryRuntime>> map;
+    return map;
+}
+
+std::shared_ptr<LibraryRuntime> AcquireRuntime(const Library* library) {
+    std::lock_guard lock(RuntimeMapMutex());
+    const auto it = RuntimeMap().find(library);
+    return it != RuntimeMap().end() ? it->second : nullptr;
+}
+
+bool NameMatchesEntry(const Entry& entry, const std::string& raw_name, const std::string& display,
+                      const std::string& key, int disc) {
+    if (EqualsNoCase(entry.original_name, raw_name) || EqualsNoCase(entry.name, display) ||
+        EqualsNoCase(entry.name, raw_name)) {
+        return true;
+    }
+    if (!key.empty()) {
+        const std::string& entry_source = entry.original_name.empty() ? entry.name : entry.original_name;
+        if (MatchKey(entry_source) == key && (entry.disc == disc || entry.disc == 0 || disc == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
 
 std::string FolderKey(const std::string& path) {
     return PathKey(PathFromUtf8(path));
@@ -69,9 +137,27 @@ RealLibrary::RealLibrary(const Config& config)
     if (!saved_.folders.empty() && config_.jobs != nullptr) {
         Scan();
     }
+    auto runtime = std::make_shared<LibraryRuntime>();
+    runtime->artwork = &artwork_;
+    runtime->settings = config_.settings;
+    std::lock_guard lock(RuntimeMapMutex());
+    RuntimeMap()[this] = std::move(runtime);
 }
 
 RealLibrary::~RealLibrary() {
+    std::shared_ptr<LibraryRuntime> runtime;
+    {
+        std::lock_guard lock(RuntimeMapMutex());
+        if (const auto it = RuntimeMap().find(this); it != RuntimeMap().end()) {
+            runtime = std::move(it->second);
+            RuntimeMap().erase(it);
+        }
+    }
+    if (runtime) {
+        std::unique_lock lock(runtime->mutex);
+        runtime->closed = true;
+        runtime->idle.wait(lock, [&] { return runtime->active_lookups == 0; });
+    }
     if (scan_job_) {
         scan_job_->Cancel();
     }
@@ -118,6 +204,74 @@ Status RealLibrary::RemoveFolder(const std::string& path) {
     std::erase_if(entries_, [&](const Entry& entry) { return IsUnder(entry.path, key); });
     SaveSaved(dir_ / "library.json", saved_);
     SaveEntryCache(dir_ / "cache.json", entries_);
+    ++revision_;
+    return {};
+}
+
+Status RealLibrary::DeleteGame(const std::string& id) {
+    fs::path primary;
+    std::vector<fs::path> to_delete;
+    bool deleting_primary = false;
+    {
+        std::lock_guard lock(mutex_);
+        const auto found = std::find_if(entries_.begin(), entries_.end(),
+                                        [&](const Entry& entry) { return entry.id == id; });
+        if (found == entries_.end()) {
+            return Status::Fail("That game is no longer in the library.");
+        }
+        if (IsProtectedSystem(found->system) || found->path.empty()) {
+            return Status::Fail("This game cannot be deleted from EmuDEN.");
+        }
+        primary = PathFromUtf8(found->path);
+        if (IsDirectory(primary)) {
+            return Status::Fail("Cannot delete a folder as a game.");
+        }
+
+        std::set<std::string> other_keys;
+        for (const Entry& other : entries_) {
+            if (other.id != id && !other.path.empty()) {
+                other_keys.insert(PathKey(PathFromUtf8(other.path)));
+            }
+        }
+        const std::string primary_key = PathKey(primary);
+        if (IsRegularFile(primary) && !other_keys.contains(primary_key)) {
+            deleting_primary = true;
+            to_delete.push_back(primary);
+            std::error_code size_ec;
+            if (IsIndexExtension(primary) && fs::file_size(primary, size_ec) <= MAX_DELETE_INDEX && !size_ec) {
+                const std::string index_text = ToLower(ReadTextFile(primary).value_or(""));
+                for (const fs::path& sibling : ListDirectory(primary.parent_path())) {
+                    if (sibling == primary || !IsRegularFile(sibling)) {
+                        continue;
+                    }
+                    const std::string name = ToLower(PathToUtf8(sibling.filename()));
+                    if (!name.empty() && index_text.find(name) != std::string::npos &&
+                        !other_keys.contains(PathKey(sibling))) {
+                        to_delete.push_back(sibling);
+                    }
+                }
+            }
+        }
+    }
+
+    std::error_code ec;
+    for (const fs::path& file : to_delete) {
+        std::error_code file_ec;
+        fs::remove(file, file_ec);
+        if (file == primary) {
+            ec = file_ec;
+        }
+    }
+    std::error_code exists_ec;
+    if (deleting_primary && fs::exists(primary, exists_ec)) {
+        return Status::Fail("Could not delete " + PathToUtf8(primary.filename()) +
+                            (ec ? (": " + ec.message()) : ""));
+    }
+
+    std::lock_guard lock(mutex_);
+    std::erase_if(entries_, [&](const Entry& entry) { return entry.id == id; });
+    SaveEntryCache(dir_ / "cache.json", entries_);
+    rescan_ = rescan_ || scan_active_;
     ++revision_;
     return {};
 }
@@ -224,6 +378,74 @@ bool RealLibrary::AddFolderLocked(const std::string& path, const std::string& sy
 
 SystemTable Library::Consoles() const {
     return SystemTable();
+}
+
+std::string Library::ResolveCoverForName(const std::string& system, const std::string& name,
+                                         const std::function<bool()>& stopping) {
+    if (name.empty() || (stopping && stopping())) {
+        return {};
+    }
+    const ParsedName parsed = ParseGameName(name);
+    const std::string display = parsed.display.empty() ? name : parsed.display;
+    const std::string key = MatchKey(name);
+
+    // Return immediately if an already-indexed entry matches with an existing cover file.
+    std::string fallback_cover;
+    for (const Entry& entry : Entries()) {
+        if (entry.system != system || entry.cover.empty() || !IsRegularFile(PathFromUtf8(entry.cover))) {
+            continue;
+        }
+        if (NameMatchesEntry(entry, name, display, key, parsed.disc)) {
+            if (!entry.placeholder_cover) {
+                return entry.cover;
+            }
+            if (fallback_cover.empty()) {
+                fallback_cover = entry.cover;
+            }
+        }
+    }
+    if (!fallback_cover.empty()) {
+        return fallback_cover;
+    }
+
+    const std::shared_ptr<LibraryRuntime> runtime = AcquireRuntime(this);
+    if (!runtime) {
+        return {};
+    }
+    {
+        std::lock_guard lock(runtime->mutex);
+        if (runtime->closed || runtime->artwork == nullptr) {
+            return {};
+        }
+        ++runtime->active_lookups;
+    }
+    struct LookupGuard {
+        LibraryRuntime& rt;
+        ~LookupGuard() {
+            std::lock_guard lock(rt.mutex);
+            --rt.active_lookups;
+            rt.idle.notify_all();
+        }
+    } guard{*runtime};
+
+    if (stopping && stopping()) {
+        return {};
+    }
+    Entry lookup;
+    lookup.id = "remote:" + system + ":" + name;
+    lookup.system = system;
+    lookup.original_name = name;
+    lookup.name = display;
+    lookup.disc = parsed.disc;
+
+    const SystemTable systems = Consoles();
+    const SystemDef* sys = systems.Find(system);
+    runtime->artwork->SetHackOptions(ReadHackOptions(runtime->settings));
+    const ArtworkResult result = runtime->artwork->Resolve(lookup, sys, stopping);
+    if (stopping && stopping() && result.source == ArtworkSource::Placeholder) {
+        return {};
+    }
+    return result.path.empty() ? std::string() : PathToUtf8(result.path);
 }
 
 std::unique_ptr<Library> CreateLibrary(const Config& config) {

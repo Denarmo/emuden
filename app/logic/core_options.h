@@ -12,10 +12,13 @@
 
 namespace den::app {
 
-/// A core option as the core last described it (noted whenever a game runs).
+/// A core option as the core last described it (noted whenever a game runs or the core is probed).
 struct KnownOption {
     std::string key, label, fallback;
     std::vector<std::string> values;
+    std::string category;
+    std::string help;
+    std::vector<std::string> value_labels;
 };
 
 /// The noted options as the cache file holds them.

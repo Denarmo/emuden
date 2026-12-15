@@ -172,7 +172,12 @@ std::string ContinueId(const ContinueCard& card) {
 void ChooseContinue(const ContinueCard& card) {
     ui::Stage& stage = *Svc().stage;
     if (!card.item.game_id.empty()) {
-        StartGame(card.item.game_id, false, {{"continue", "1"}, {"from", card.item.device}});
+        // Only trigger the extended remote-device save pickup when the session was left on another device.
+        ui::Params extra;
+        if (!card.item.device.empty()) {
+            extra = {{"continue", "1"}, {"from", card.item.device}};
+        }
+        StartGame(card.item.game_id, false, extra);
         return;
     }
     const std::string name = card.game.name;

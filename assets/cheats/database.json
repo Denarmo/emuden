@@ -1,0 +1,1632 @@
+{
+  "version": 1,
+  "games": [
+    {
+      "system": "nes",
+      "title": "Super Mario Bros.",
+      "aliases": ["Super Mario Bros"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "SXIOPO",
+          "note": "Prevents losing a life when Mario dies (Game Genie)."
+        },
+        {
+          "name": "Start on World 8",
+          "code": "AAXZXZ",
+          "note": "Selects World 8 immediately from the title screen."
+        },
+        {
+          "name": "Moon Jump",
+          "code": "APZLGK",
+          "note": "Grants super-high jumping height."
+        },
+        {
+          "name": "Stay Big / Fire Mario",
+          "code": "OZTLLX+AATZSZ+SZLZZSAZ",
+          "note": "Keeps Mario powered up after taking a hit."
+        }
+      ]
+    },
+    {
+      "system": "nes",
+      "title": "Super Mario Bros. 3",
+      "aliases": ["Super Mario Bros 3"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "SLXPLOVS",
+          "note": "Lives never decrease when dying (Game Genie)."
+        },
+        {
+          "name": "Start with 99 Lives",
+          "code": "OZXGOX",
+          "note": "Sets starting life counter to 99."
+        },
+        {
+          "name": "Infinite P-Wing Flight",
+          "code": "SZUEXX",
+          "note": "Fly indefinitely when wearing Raccoon or Tanooki suit."
+        },
+        {
+          "name": "Skywalker / Air Jump",
+          "code": "GZUXNGEI",
+          "note": "Allows jumping repeatedly in mid-air."
+        }
+      ]
+    },
+    {
+      "system": "nes",
+      "title": "The Legend of Zelda",
+      "aliases": ["Legend of Zelda", "Zelda 1"],
+      "cheats": [
+        {
+          "name": "Infinite Hearts",
+          "code": "AVVZGZ",
+          "note": "Link takes no damage from enemy hits (Game Genie)."
+        },
+        {
+          "name": "255 Rupees",
+          "code": "YEXZIZ",
+          "note": "Maxes out Rupee wallet."
+        },
+        {
+          "name": "Infinite Bombs",
+          "code": "SZNZSA",
+          "note": "Bombs never run out when placed."
+        }
+      ]
+    },
+    {
+      "system": "nes",
+      "title": "Mega Man 2",
+      "aliases": ["Rockman 2"],
+      "cheats": [
+        {
+          "name": "Infinite Energy",
+          "code": "SXEZPY",
+          "note": "Mega Man does not lose health from enemies."
+        },
+        {
+          "name": "Infinite Lives",
+          "code": "SXKPYO",
+          "note": "Lives stay constant on death."
+        },
+        {
+          "name": "Infinite Weapon Energy",
+          "code": "GXVZNY",
+          "note": "Special weapons never consume energy."
+        }
+      ]
+    },
+    {
+      "system": "nes",
+      "title": "Metroid",
+      "aliases": ["Metroid NES"],
+      "cheats": [
+        {
+          "name": "Infinite Energy",
+          "code": "SZOPPY",
+          "note": "Samus energy tanks never deplete from damage."
+        },
+        {
+          "name": "Infinite Missiles",
+          "code": "SZXPYO",
+          "note": "Missile count stays full when firing."
+        },
+        {
+          "name": "Start with Morph Ball & Bombs",
+          "code": "AEKXYP",
+          "note": "Begin a new game with Morph Ball unlocked."
+        }
+      ]
+    },
+    {
+      "system": "nes",
+      "title": "Castlevania",
+      "aliases": ["Akumajou Dracula"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "OXKVOZ",
+          "note": "Prevents losing lives on death."
+        },
+        {
+          "name": "Infinite Hearts",
+          "code": "SXOZPY",
+          "note": "Sub-weapons use zero hearts."
+        },
+        {
+          "name": "Keep Whip Upgrade",
+          "code": "SZVPYO",
+          "note": "Retains Morning Star whip upgrade across stages."
+        }
+      ]
+    },
+    {
+      "system": "snes",
+      "title": "Super Mario World",
+      "aliases": ["Super Mario World - Super Mario Bros. 4"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "7E0DBE09",
+          "note": "Locks Mario's life counter at 9 (Pro Action Replay)."
+        },
+        {
+          "name": "Always Cape Mario",
+          "code": "7E001902",
+          "note": "Forces Mario into Cape form."
+        },
+        {
+          "name": "Infinite Time",
+          "code": "7E0F3109",
+          "note": "Keeps stage timer from ticking down."
+        },
+        {
+          "name": "Always Invincible Star",
+          "code": "7E1490FF",
+          "note": "Continuous Super Star invincibility."
+        }
+      ]
+    },
+    {
+      "system": "snes",
+      "title": "The Legend of Zelda: A Link to the Past",
+      "aliases": ["Legend of Zelda, The - A Link to the Past", "Zelda ALTTP"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "7EF36DA0+7EF36CA0",
+          "note": "Maintains maximum hearts at all times."
+        },
+        {
+          "name": "Infinite Magic",
+          "code": "7EF36E80",
+          "note": "Keeps magic meter full."
+        },
+        {
+          "name": "999 Rupees",
+          "code": "7EF360E7+7EF36103",
+          "note": "Sets current and displayed Rupees to 999."
+        },
+        {
+          "name": "Infinite Arrows & Bombs",
+          "code": "7EF37763+7EF34363",
+          "note": "Keeps bombs and arrows at 99."
+        }
+      ]
+    },
+    {
+      "system": "snes",
+      "title": "Super Metroid",
+      "aliases": ["Metroid 3"],
+      "cheats": [
+        {
+          "name": "Infinite Energy",
+          "code": "7E09C2FF+7E09C305",
+          "note": "Keeps Samus energy at max."
+        },
+        {
+          "name": "Infinite Missiles",
+          "code": "7E09C6E7",
+          "note": "Missiles stay stocked during boss fights."
+        },
+        {
+          "name": "Infinite Super Missiles",
+          "code": "7E09CA32",
+          "note": "Locks Super Missiles to 50."
+        },
+        {
+          "name": "Infinite Power Bombs",
+          "code": "7E09CE32",
+          "note": "Locks Power Bombs to 50."
+        }
+      ]
+    },
+    {
+      "system": "snes",
+      "title": "Chrono Trigger",
+      "aliases": ["Chrono Trigger SNES"],
+      "cheats": [
+        {
+          "name": "Max Gold (9999999)",
+          "code": "7E2C537F+7E2C5496+7E2C5598",
+          "note": "Gives maximum G in inventory."
+        },
+        {
+          "name": "Character 1 Infinite HP",
+          "code": "7E2603E7+7E260403",
+          "note": "Keeps lead party member at 999 HP."
+        },
+        {
+          "name": "Character 1 Infinite MP",
+          "code": "7E260763",
+          "note": "Keeps lead party member at 99 MP."
+        },
+        {
+          "name": "Instant ATB Gauge (Char 1)",
+          "code": "7E261E00",
+          "note": "Lead character acts immediately in battle."
+        }
+      ]
+    },
+    {
+      "system": "snes",
+      "title": "Donkey Kong Country",
+      "aliases": ["DKC"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "7E057563",
+          "note": "Locks balloon life count to 99."
+        },
+        {
+          "name": "Invincibility",
+          "code": "7E146B01",
+          "note": "Kongs pass through enemies unharmed."
+        },
+        {
+          "name": "99 Bananas",
+          "code": "7E052963",
+          "note": "Holds banana counter at 99."
+        }
+      ]
+    },
+    {
+      "system": "snes",
+      "title": "EarthBound",
+      "aliases": ["Mother 2"],
+      "cheats": [
+        {
+          "name": "Infinite Cash on Hand",
+          "code": "7E9831FF+7E9832FF",
+          "note": "Gives plenty of cash in Ness's pocket."
+        },
+        {
+          "name": "Ness Infinite HP",
+          "code": "7E99D2E7+7E99D303",
+          "note": "Locks Ness's HP to 999."
+        },
+        {
+          "name": "Ness Infinite PP",
+          "code": "7E99D8E7+7E99D903",
+          "note": "Locks Ness's Psychic Points to 999."
+        }
+      ]
+    },
+    {
+      "system": "n64",
+      "title": "Super Mario 64",
+      "aliases": ["SM64"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "8033B21D 0063",
+          "note": "Locks Mario's lives to 99 (GameShark)."
+        },
+        {
+          "name": "Infinite Health",
+          "code": "8033B21E 0008",
+          "note": "Keeps Mario's Power Meter full at 8 wedges."
+        },
+        {
+          "name": "Moon Jump (Hold L)",
+          "code": "D033AFA1 0020+8133B1BC 4220",
+          "note": "Hold L to float upward anywhere."
+        },
+        {
+          "name": "120 Power Stars",
+          "code": "8033B218 0078",
+          "note": "Sets current Star count to 120."
+        }
+      ]
+    },
+    {
+      "system": "n64",
+      "title": "The Legend of Zelda: Ocarina of Time",
+      "aliases": ["Legend of Zelda, The - Ocarina of Time", "Zelda 64", "Ocarina of Time"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "8111A600 0140",
+          "note": "Keeps Link's hearts completely full (GameShark)."
+        },
+        {
+          "name": "Infinite Magic",
+          "code": "8011A603 0060",
+          "note": "Maintains full double magic meter."
+        },
+        {
+          "name": "500 Rupees",
+          "code": "8111A604 01F4",
+          "note": "Fills wallet with 500 Rupees."
+        },
+        {
+          "name": "Infinite Deku Sticks, Bombs & Arrows",
+          "code": "8011A67C 0063+8011A67D 0063+8011A67E 0063",
+          "note": "Locks consumable ammo to 99."
+        }
+      ]
+    },
+    {
+      "system": "n64",
+      "title": "The Legend of Zelda: Majora's Mask",
+      "aliases": ["Legend of Zelda, The - Majora's Mask", "Majoras Mask"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "811EF6A6 0140",
+          "note": "Maintains full heart containers."
+        },
+        {
+          "name": "Infinite Magic",
+          "code": "801EF6A9 0060",
+          "note": "Prevents magic meter drain."
+        },
+        {
+          "name": "Freeze Clock (Hold L+Left)",
+          "code": "D03E6B3B 0020+801EF684 0000",
+          "note": "Stops the 3-day timer progression."
+        },
+        {
+          "name": "500 Rupees",
+          "code": "811EF6AA 01F4",
+          "note": "Sets carried Rupees to 500."
+        }
+      ]
+    },
+    {
+      "system": "n64",
+      "title": "Mario Kart 64",
+      "aliases": ["MK64"],
+      "cheats": [
+        {
+          "name": "Always 1st Place",
+          "code": "801643B7 0000",
+          "note": "Forces P1 placement to 1st."
+        },
+        {
+          "name": "Always Have Triple Red Shells",
+          "code": "80165F89 000B",
+          "note": "Grants Triple Red Shells item for P1."
+        },
+        {
+          "name": "Unlock Extra Cups & Mirrors",
+          "code": "810DC5A0 FFFF",
+          "note": "Unlocks Mirror mode and all tracks."
+        }
+      ]
+    },
+    {
+      "system": "n64",
+      "title": "GoldenEye 007",
+      "aliases": ["GoldenEye"],
+      "cheats": [
+        {
+          "name": "Invincibility",
+          "code": "80079D54 0001",
+          "note": "Bond takes no bullet or explosion damage."
+        },
+        {
+          "name": "Infinite Ammo",
+          "code": "80079D68 0001",
+          "note": "All weapons have unlimited ammunition."
+        },
+        {
+          "name": "All Guns",
+          "code": "80079D6C 0001",
+          "note": "Grants every weapon in mission."
+        }
+      ]
+    },
+    {
+      "system": "gamecube",
+      "title": "Super Smash Bros. Melee",
+      "aliases": ["SSBM", "Smash Melee"],
+      "cheats": [
+        {
+          "name": "Unlock All Characters & Stages",
+          "code": "0445BF28 FFFFFFFF+0445BF2C FFFFFFFF",
+          "note": "Unlocks full roster and stage select (Action Replay)."
+        },
+        {
+          "name": "P1 Always 0% Damage",
+          "code": "024530E0 00000000",
+          "note": "Keeps Player 1 at 0% damage."
+        },
+        {
+          "name": "Infinite Time in Timed Match",
+          "code": "0446B6DC 00002710",
+          "note": "Prevents match clock from expiring."
+        }
+      ]
+    },
+    {
+      "system": "gamecube",
+      "title": "The Legend of Zelda: The Wind Waker",
+      "aliases": ["Legend of Zelda, The - The Wind Waker", "Wind Waker"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "023C4C0A 00000050",
+          "note": "Maintains full hearts."
+        },
+        {
+          "name": "Infinite Magic",
+          "code": "003C4C1C 00000020",
+          "note": "Locks magic meter to full."
+        },
+        {
+          "name": "5000 Rupees",
+          "code": "023C4C0C 00001388",
+          "note": "Fills wallet with 5000 Rupees."
+        }
+      ]
+    },
+    {
+      "system": "gamecube",
+      "title": "Metroid Prime",
+      "aliases": ["Metroid Prime 1"],
+      "cheats": [
+        {
+          "name": "Infinite Energy",
+          "code": "048D9A24 4479C000",
+          "note": "Keeps Samus Suit Energy full."
+        },
+        {
+          "name": "Infinite Missiles",
+          "code": "028D9A48 000000FA",
+          "note": "Locks missile count to 250."
+        },
+        {
+          "name": "Infinite Power Bombs",
+          "code": "028D9A54 00000008",
+          "note": "Keeps Power Bombs stocked."
+        }
+      ]
+    },
+    {
+      "system": "gamecube",
+      "title": "Super Mario Sunshine",
+      "aliases": ["Mario Sunshine"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "0057891B 00000008",
+          "note": "Keeps Mario's health meter at 8."
+        },
+        {
+          "name": "Infinite FLUDD Water",
+          "code": "04578944 43960000",
+          "note": "Water tank never runs dry."
+        },
+        {
+          "name": "99 Lives",
+          "code": "00578917 00000063",
+          "note": "Sets life counter to 99."
+        }
+      ]
+    },
+    {
+      "system": "gb",
+      "title": "Pokemon Red Version",
+      "aliases": ["Pokemon Red", "Pokemon - Red Version"],
+      "cheats": [
+        {
+          "name": "Infinite Money",
+          "code": "019947D3+019948D3+019949D3",
+          "note": "Sets money to 999999 (GameShark)."
+        },
+        {
+          "name": "Infinite Master Balls (1st Item Slot)",
+          "code": "01011ED3+01631FD3",
+          "note": "Places 99 Master Balls in bag slot 1."
+        },
+        {
+          "name": "Infinite Rare Candies (2nd Item Slot)",
+          "code": "012820D3+016321D3",
+          "note": "Places 99 Rare Candies in bag slot 2."
+        },
+        {
+          "name": "Walk Through Walls",
+          "code": "010138CD",
+          "note": "Allows passing through solid obstacles."
+        }
+      ]
+    },
+    {
+      "system": "gb",
+      "title": "Pokemon Blue Version",
+      "aliases": ["Pokemon Blue", "Pokemon - Blue Version"],
+      "cheats": [
+        {
+          "name": "Infinite Money",
+          "code": "019947D3+019948D3+019949D3",
+          "note": "Sets money to 999999."
+        },
+        {
+          "name": "99 Master Balls (1st Slot)",
+          "code": "01011ED3+01631FD3",
+          "note": "Puts 99 Master Balls in first bag slot."
+        },
+        {
+          "name": "100% Catch Rate",
+          "code": "0100F1CF",
+          "note": "Guarantees wild Pokemon captures."
+        }
+      ]
+    },
+    {
+      "system": "gb",
+      "title": "The Legend of Zelda: Link's Awakening",
+      "aliases": ["Legend of Zelda, The - Link's Awakening", "Links Awakening"],
+      "cheats": [
+        {
+          "name": "Infinite Hearts",
+          "code": "01285ADB",
+          "note": "Keeps Link's health full."
+        },
+        {
+          "name": "999 Rupees",
+          "code": "01095DDB+01995EDB",
+          "note": "Sets carried Rupees to 999."
+        },
+        {
+          "name": "Infinite Bombs & Arrows",
+          "code": "013C4DDB+013C45DB",
+          "note": "Keeps bombs and arrows at 60."
+        }
+      ]
+    },
+    {
+      "system": "gb",
+      "title": "Tetris",
+      "aliases": ["Tetris World"],
+      "cheats": [
+        {
+          "name": "Always Drop Line Piece (I-Block)",
+          "code": "010813C2",
+          "note": "Locks next falling piece to the 4-long bar."
+        },
+        {
+          "name": "999999 Score",
+          "code": "0199A0C0+0199A1C0+0199A2C0",
+          "note": "Maxes out score counter."
+        },
+        {
+          "name": "Start at Level 9",
+          "code": "010944FF",
+          "note": "Begins gameplay at Level 9 speed."
+        }
+      ]
+    },
+    {
+      "system": "gbc",
+      "title": "Pokemon Crystal Version",
+      "aliases": ["Pokemon Crystal", "Pokemon - Crystal Version"],
+      "cheats": [
+        {
+          "name": "Infinite Money",
+          "code": "010F4ED8+01424FD8+013F50D8",
+          "note": "Grants 999999 money (GameShark)."
+        },
+        {
+          "name": "99 Master Balls (1st Slot)",
+          "code": "010193D8+016394D8",
+          "note": "Places 99 Master Balls in Balls pocket."
+        },
+        {
+          "name": "Shiny Wild Pokemon",
+          "code": "010730D2",
+          "note": "Forces wild encounters to be shiny."
+        },
+        {
+          "name": "Walk Through Walls",
+          "code": "0100FAA3+0100FBA3+0100FCA3+0100FDA3",
+          "note": "Disable collision to cross walls and water."
+        }
+      ]
+    },
+    {
+      "system": "gbc",
+      "title": "Pokemon Gold Version",
+      "aliases": ["Pokemon Gold", "Pokemon - Gold Version"],
+      "cheats": [
+        {
+          "name": "Infinite Money",
+          "code": "010F73D5+014274D5+013F75D5",
+          "note": "Maxes out Trainer money."
+        },
+        {
+          "name": "99 Rare Candies",
+          "code": "0120B8D5+0163B9D5",
+          "note": "Places 99 Rare Candies in item bag."
+        },
+        {
+          "name": "Infinite PP (1st Move)",
+          "code": "0128FED0",
+          "note": "Keeps first move PP full in battle."
+        }
+      ]
+    },
+    {
+      "system": "gbc",
+      "title": "The Legend of Zelda: Link's Awakening DX",
+      "aliases": ["Legend of Zelda, The - Link's Awakening DX", "Links Awakening DX"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "01705ADB",
+          "note": "Keeps hearts filled."
+        },
+        {
+          "name": "999 Rupees",
+          "code": "01095DDB+01995EDB",
+          "note": "Sets wallet to 999 Rupees."
+        },
+        {
+          "name": "Infinite Bombs",
+          "code": "013C4DDB",
+          "note": "Maintains 60 bombs."
+        }
+      ]
+    },
+    {
+      "system": "gbc",
+      "title": "Shantae",
+      "aliases": ["Shantae GBC"],
+      "cheats": [
+        {
+          "name": "Infinite Hearts",
+          "code": "010A0EC1",
+          "note": "Keeps Shantae's health full."
+        },
+        {
+          "name": "999 Gems",
+          "code": "010912C1+019913C1",
+          "note": "Maxes out Gems for shop upgrades."
+        },
+        {
+          "name": "Infinite Magic Items",
+          "code": "01631AC1",
+          "note": "Sub-items never deplete."
+        }
+      ]
+    },
+    {
+      "system": "gba",
+      "title": "Pokemon Emerald",
+      "aliases": ["Pokemon - Emerald Version", "Pocket Monsters: Emerald"],
+      "cheats": [
+        {
+          "name": "Master Code (Must Be On)",
+          "code": "D8BAE4D9 4864DCE5+A86CDBA5 19BA49B3",
+          "note": "Required base hook for Emerald Action Replay codes."
+        },
+        {
+          "name": "Infinite Money",
+          "code": "C051CCF6 975E8DA1",
+          "note": "Locks money at 999999 PokeDollars."
+        },
+        {
+          "name": "99 Master Balls in PC",
+          "code": "128898B6 EDA43037",
+          "note": "Withdraw unlimited Master Balls from your PC."
+        },
+        {
+          "name": "99 Rare Candies in PC",
+          "code": "BFF956FA 2F9EC50D",
+          "note": "Withdraw unlimited Rare Candies from your PC."
+        },
+        {
+          "name": "Walk Through Walls",
+          "code": "7881A409 E2026E0C+8E883EFF 92E9660D",
+          "note": "Walk freely over walls, trees, and water."
+        }
+      ]
+    },
+    {
+      "system": "gba",
+      "title": "Pokemon FireRed Version",
+      "aliases": ["Pokemon FireRed", "Pokemon - FireRed Version"],
+      "cheats": [
+        {
+          "name": "Master Code",
+          "code": "000014D1 000A+1003DAE6 0007",
+          "note": "CodeBreaker master code for FireRed v1.0."
+        },
+        {
+          "name": "Infinite Money",
+          "code": "820257BC 423F+820257BE 000F",
+          "note": "Sets money to 999999."
+        },
+        {
+          "name": "Master Balls in Mart ($1)",
+          "code": "82003884 0001",
+          "note": "First slot in Poke Mart sells Master Balls."
+        },
+        {
+          "name": "Rare Candies in Mart ($1)",
+          "code": "82003884 0044",
+          "note": "First slot in Poke Mart sells Rare Candies."
+        }
+      ]
+    },
+    {
+      "system": "gba",
+      "title": "The Legend of Zelda: The Minish Cap",
+      "aliases": ["Legend of Zelda, The - The Minish Cap", "Minish Cap"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "82002AEA 5050",
+          "note": "Keeps Link's hearts topped off."
+        },
+        {
+          "name": "999 Rupees",
+          "code": "82002B00 03E7",
+          "note": "Fills wallet with 999 Rupees."
+        },
+        {
+          "name": "Infinite Bombs & Arrows",
+          "code": "32002AEC 0063+32002AED 0063",
+          "note": "Locks bombs and arrows to 99."
+        }
+      ]
+    },
+    {
+      "system": "gba",
+      "title": "Metroid Fusion",
+      "aliases": ["Metroid 4"],
+      "cheats": [
+        {
+          "name": "Infinite Energy",
+          "code": "82001310 0833",
+          "note": "Maintains maximum Energy Tanks."
+        },
+        {
+          "name": "Infinite Missiles",
+          "code": "82001314 00FA",
+          "note": "Keeps Missiles at 250."
+        },
+        {
+          "name": "Infinite Power Bombs",
+          "code": "32001318 0032",
+          "note": "Locks Power Bombs to 50."
+        }
+      ]
+    },
+    {
+      "system": "gba",
+      "title": "Mario & Luigi: Superstar Saga",
+      "aliases": ["Mario and Luigi Superstar Saga"],
+      "cheats": [
+        {
+          "name": "Max Coins",
+          "code": "820048E0 270F",
+          "note": "Sets coins to 9999."
+        },
+        {
+          "name": "Mario Infinite HP",
+          "code": "82004866 03E7",
+          "note": "Keeps Mario at 999 HP."
+        },
+        {
+          "name": "Luigi Infinite HP",
+          "code": "820048A2 03E7",
+          "note": "Keeps Luigi at 999 HP."
+        }
+      ]
+    },
+    {
+      "system": "gba",
+      "title": "Fire Emblem",
+      "aliases": ["Fire Emblem - The Blazing Blade"],
+      "cheats": [
+        {
+          "name": "Max Gold",
+          "code": "8202BC00 423F+8202BC02 000F",
+          "note": "Gives 999999 Gold in convoy."
+        },
+        {
+          "name": "Infinite Moves (Unit 1)",
+          "code": "3202BE58 0000",
+          "note": "Allows first unit to act repeatedly."
+        },
+        {
+          "name": "Quick Level Up (99 EXP)",
+          "code": "3202BE55 0063",
+          "note": "Sets Unit 1 EXP to 99 before combat."
+        }
+      ]
+    },
+    {
+      "system": "gba",
+      "title": "Castlevania: Aria of Sorrow",
+      "aliases": ["Aria of Sorrow"],
+      "cheats": [
+        {
+          "name": "Infinite HP",
+          "code": "8201327A 03E7",
+          "note": "Soma's HP never drops below 999."
+        },
+        {
+          "name": "Infinite MP",
+          "code": "8201327E 03E7",
+          "note": "Allows unlimited Bullet/Guardian soul use."
+        },
+        {
+          "name": "Max Gold",
+          "code": "82013288 423F+8201328A 000F",
+          "note": "Sets Hammer shop gold to 999999."
+        }
+      ]
+    },
+    {
+      "system": "nds",
+      "title": "Pokemon Platinum Version",
+      "aliases": ["Pokemon Platinum", "Pokemon - Platinum Version"],
+      "cheats": [
+        {
+          "name": "Max Money",
+          "code": "94000130 FCFF0000+B2101D40 00000000+00000090 000F423F+D2000000 00000000",
+          "note": "Press L+R for 999999 Money (Action Replay DS)."
+        },
+        {
+          "name": "999 Master Balls (Bag)",
+          "code": "94000130 FCFF0000+B2101D40 00000000+10000D14 00000001+10000D16 000003E7+D2000000 00000000",
+          "note": "Press L+R to fill Poke Ball slot 1 with 999 Master Balls."
+        },
+        {
+          "name": "Fast Egg Hatch",
+          "code": "921E610E 00004281+121E610E 000046C0+D2000000 00000000",
+          "note": "Eggs hatch after one step cycle."
+        }
+      ]
+    },
+    {
+      "system": "nds",
+      "title": "Pokemon HeartGold Version",
+      "aliases": ["Pokemon HeartGold", "Pokemon - HeartGold Version"],
+      "cheats": [
+        {
+          "name": "Max Money",
+          "code": "94000130 FCFF0000+62111880 00000000+B2111880 00000000+00000088 000F423F+D2000000 00000000",
+          "note": "Press L+R for 999999 Money."
+        },
+        {
+          "name": "100% Catch Rate",
+          "code": "9224810E 00002801+1224810E 0000E001+D2000000 00000000",
+          "note": "Every Poke Ball catches wild Pokemon."
+        },
+        {
+          "name": "Run Anywhere (Indoor/Outdoor)",
+          "code": "1206246C 0000E002",
+          "note": "Use Running Shoes inside buildings."
+        }
+      ]
+    },
+    {
+      "system": "nds",
+      "title": "Mario Kart DS",
+      "aliases": ["MKDS"],
+      "cheats": [
+        {
+          "name": "Unlock All Cups, Karts & Characters",
+          "code": "94000130 FFFB0000+223D6014 00000007+023D6008 FFFFFFFF+D2000000 00000000",
+          "note": "Press Select to unlock everything."
+        },
+        {
+          "name": "Always Blue Shell (Press Select)",
+          "code": "94000130 FFFB0000+0217BC48 00000009+D2000000 00000000",
+          "note": "Press Select during a race for a Spiny Shell."
+        },
+        {
+          "name": "Infinite Star Invincibility",
+          "code": "0217BA9C 000001F4",
+          "note": "Keeps Star boost active continuously."
+        }
+      ]
+    },
+    {
+      "system": "nds",
+      "title": "New Super Mario Bros.",
+      "aliases": ["New Super Mario Bros DS"],
+      "cheats": [
+        {
+          "name": "99 Lives",
+          "code": "2208B364 00000063",
+          "note": "Locks Mario's lives at 99."
+        },
+        {
+          "name": "Always Fire Mario (Press L)",
+          "code": "94000130 FDFF0000+2208B37C 00000003+D2000000 00000000",
+          "note": "Press L to become Fire Mario."
+        },
+        {
+          "name": "Infinite Time",
+          "code": "1208B36C 000003E7",
+          "note": "Freezes level countdown at 999."
+        }
+      ]
+    },
+    {
+      "system": "nds",
+      "title": "Chrono Trigger",
+      "aliases": ["Chrono Trigger DS"],
+      "cheats": [
+        {
+          "name": "Max Gold",
+          "code": "02109404 0098967F",
+          "note": "Sets party Gold to 9,999,999."
+        },
+        {
+          "name": "Instant Battle Gauge",
+          "code": "1210A474 00000000",
+          "note": "Party members act without waiting."
+        },
+        {
+          "name": "2x Tech Points After Battle",
+          "code": "5207B070 E0800001+0207B070 E0800081+D2000000 00000000",
+          "note": "Doubles TP earned to learn Techs faster."
+        }
+      ]
+    },
+    {
+      "system": "genesis",
+      "title": "Sonic the Hedgehog",
+      "aliases": ["Sonic 1"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "AJBT-AA3R",
+          "note": "Lives never decrease (Game Genie)."
+        },
+        {
+          "name": "Invincibility",
+          "code": "RYXT-A614",
+          "note": "Sonic takes no damage from enemies or spikes."
+        },
+        {
+          "name": "Keep Rings When Hit",
+          "code": "ACXT-AA3E",
+          "note": "Rings are not lost on taking damage."
+        }
+      ]
+    },
+    {
+      "system": "genesis",
+      "title": "Sonic the Hedgehog 2",
+      "aliases": ["Sonic 2"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "AKBA-AA3T",
+          "note": "Never lose a life (Game Genie)."
+        },
+        {
+          "name": "Start with 50 Rings",
+          "code": "GJCT-AA4C",
+          "note": "Begin every zone with 50 rings ready for Super Sonic."
+        },
+        {
+          "name": "All 7 Chaos Emeralds",
+          "code": "FFFE11:0007",
+          "note": "Collect 50 rings and jump to transform into Super Sonic."
+        }
+      ]
+    },
+    {
+      "system": "genesis",
+      "title": "Streets of Rage 2",
+      "aliases": ["Bare Knuckle II"],
+      "cheats": [
+        {
+          "name": "Infinite Lives (P1)",
+          "code": "AJMT-AA32",
+          "note": "Player 1 lives stay constant."
+        },
+        {
+          "name": "Infinite Health (P1)",
+          "code": "AJ3T-AA38",
+          "note": "Player 1 takes no HP damage."
+        },
+        {
+          "name": "Infinite Time",
+          "code": "AXWA-AA5N",
+          "note": "Stage timer stops counting down."
+        }
+      ]
+    },
+    {
+      "system": "genesis",
+      "title": "Gunstar Heroes",
+      "aliases": ["Gunstar Heroes Genesis"],
+      "cheats": [
+        {
+          "name": "Infinite Vitality",
+          "code": "ALYT-AA50",
+          "note": "Health counter never drops below current value."
+        },
+        {
+          "name": "Invulnerability",
+          "code": "R0YT-A6Z6",
+          "note": "Pass through bullets and bosses unharmed."
+        },
+        {
+          "name": "Start with 999 Vitality",
+          "code": "RG1A-A6ZL",
+          "note": "Massive starting health pool."
+        }
+      ]
+    },
+    {
+      "system": "genesis",
+      "title": "Castlevania: Bloodlines",
+      "aliases": ["Castlevania - The New Generation", "Vampire Killer"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "AWKA-AA4C",
+          "note": "Lives never run out."
+        },
+        {
+          "name": "Infinite Health",
+          "code": "ATLA-AA5E",
+          "note": "Prevents health bar depletion."
+        },
+        {
+          "name": "Infinite Gems",
+          "code": "AJRA-AA7L",
+          "note": "Use powered-up sub-weapons freely."
+        }
+      ]
+    },
+    {
+      "system": "psx",
+      "title": "Final Fantasy VII",
+      "aliases": ["FF7", "Final Fantasy 7"],
+      "cheats": [
+        {
+          "name": "Infinite Gil",
+          "code": "8009D260 FFFF",
+          "note": "Sets Gil to max (GameShark)."
+        },
+        {
+          "name": "Instant Limit Break (Slot 1)",
+          "code": "8009D876 00FF",
+          "note": "Keeps character 1 Limit gauge full."
+        },
+        {
+          "name": "No Random Battles",
+          "code": "8007173C 0000",
+          "note": "Walk across the world map and dungeons undisturbed."
+        },
+        {
+          "name": "65535 EXP After Battle",
+          "code": "8009D7D8 FFFF",
+          "note": "Rapidly levels party members after any fight."
+        }
+      ]
+    },
+    {
+      "system": "psx",
+      "title": "Castlevania: Symphony of the Night",
+      "aliases": ["Castlevania SOTN", "Dracula X"],
+      "cheats": [
+        {
+          "name": "Infinite HP",
+          "code": "80097BA0 03E7",
+          "note": "Keeps Alucard at 999 HP."
+        },
+        {
+          "name": "Infinite MP",
+          "code": "80097BA8 03E7",
+          "note": "Cast spells and transformations without limit."
+        },
+        {
+          "name": "Infinite Hearts",
+          "code": "80097BAC 03E7",
+          "note": "Sub-weapons use zero hearts."
+        },
+        {
+          "name": "999999 Gold",
+          "code": "80097BF0 423F+80097BF2 000F",
+          "note": "Buy anything from the Master Librarian."
+        }
+      ]
+    },
+    {
+      "system": "psx",
+      "title": "Metal Gear Solid",
+      "aliases": ["MGS1", "MGS"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "800B7526 03E7",
+          "note": "Snake takes no damage."
+        },
+        {
+          "name": "Infinite Ammo (Equipped Weapon)",
+          "code": "800B752E 0063",
+          "note": "Keeps magazine and reserve full."
+        },
+        {
+          "name": "Always Have Stealth Camo",
+          "code": "800B7596 0001",
+          "note": "Equips Stealth Suit for invisibility."
+        },
+        {
+          "name": "Infinite O2 Gauge",
+          "code": "800B7572 03E7",
+          "note": "Breathe indefinitely in gas rooms or underwater."
+        }
+      ]
+    },
+    {
+      "system": "psx",
+      "title": "Crash Bandicoot: Warped",
+      "aliases": ["Crash Bandicoot 3", "Crash 3"],
+      "cheats": [
+        {
+          "name": "99 Lives",
+          "code": "80068F4C 6300",
+          "note": "Locks life counter to 99."
+        },
+        {
+          "name": "Permanent Aku Aku Invincibility",
+          "code": "80068E3C 0003",
+          "note": "Keeps 3-mask golden Aku Aku shield active."
+        },
+        {
+          "name": "Unlock All Powers",
+          "code": "8006910C 003F",
+          "note": "Grants Double Jump, Death Tornado, Bazooka, and Speed Shoes."
+        }
+      ]
+    },
+    {
+      "system": "psx",
+      "title": "Spyro the Dragon",
+      "aliases": ["Spyro 1"],
+      "cheats": [
+        {
+          "name": "Infinite Lives",
+          "code": "8007582C 0063",
+          "note": "Keeps Spyro at 99 lives."
+        },
+        {
+          "name": "Infinite Health (Full Sparx)",
+          "code": "80078BBC 0003",
+          "note": "Keeps Sparx golden at maximum health."
+        },
+        {
+          "name": "9999 Gems",
+          "code": "80075860 270F",
+          "note": "Sets collected gems to 9999."
+        }
+      ]
+    },
+    {
+      "system": "ps2",
+      "title": "Gran Turismo 4",
+      "aliases": ["GT4"],
+      "cheats": [
+        {
+          "name": "Max Credits (999,999,999)",
+          "code": "20A1E850 3B9AC9FF",
+          "note": "Gives maximum Cr. for buying and tuning cars (PS2 RAW)."
+        },
+        {
+          "name": "All Licenses Gold",
+          "code": "40A1F200 00500001+00000001 00000000",
+          "note": "Marks license tests complete with Gold trophies."
+        },
+        {
+          "name": "Infinite Nitrous",
+          "code": "2045C110 3F800000",
+          "note": "Keeps N2O bottle full during races."
+        }
+      ]
+    },
+    {
+      "system": "ps2",
+      "title": "Shadow of the Colossus",
+      "aliases": ["Wander to Kyozou"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "2043400C 447A0000",
+          "note": "Wander's HP stays full."
+        },
+        {
+          "name": "Infinite Grip Stamina",
+          "code": "20434014 447A0000",
+          "note": "Grip circle never runs out while climbing colossi."
+        },
+        {
+          "name": "Unlock Time Attack Items",
+          "code": "20438A10 FFFFFFFF",
+          "note": "Unlocks Queen's Sword, Cloak of Force, and Lizard Detection Stone."
+        }
+      ]
+    },
+    {
+      "system": "ps2",
+      "title": "Metal Gear Solid 3: Snake Eater",
+      "aliases": ["MGS3", "MGS 3"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "101D53C0 00000190",
+          "note": "Snake's life bar stays full."
+        },
+        {
+          "name": "Infinite Stamina",
+          "code": "101D53C4 00007530",
+          "note": "Stamina stays at 100% without eating."
+        },
+        {
+          "name": "Infinite Suppressors & Ammo",
+          "code": "2024C130 00000000",
+          "note": "Suppressors never wear out and ammo never drops."
+        }
+      ]
+    },
+    {
+      "system": "ps2",
+      "title": "Kingdom Hearts II",
+      "aliases": ["Kingdom Hearts 2", "KH2"],
+      "cheats": [
+        {
+          "name": "Infinite HP (Sora)",
+          "code": "20341708 000003E7",
+          "note": "Keeps Sora's HP full in combat."
+        },
+        {
+          "name": "Infinite MP (Sora)",
+          "code": "20341714 000000C8",
+          "note": "Cast Cure and Reflect without MP recharge."
+        },
+        {
+          "name": "Max Drive Gauge",
+          "code": "10341732 00000900",
+          "note": "Drive Forms stay available continuously."
+        },
+        {
+          "name": "Max Munny",
+          "code": "2032E0E8 000F423F",
+          "note": "Sets Munny to 999,999."
+        }
+      ]
+    },
+    {
+      "system": "ps2",
+      "title": "Final Fantasy X",
+      "aliases": ["FFX", "FF10"],
+      "cheats": [
+        {
+          "name": "Max Gil",
+          "code": "2031CE98 05F5E0FF",
+          "note": "Sets Gil to 99,999,999."
+        },
+        {
+          "name": "Max Overdrive After 1 Action",
+          "code": "2018B340 24020064",
+          "note": "Fills Overdrive gauges immediately."
+        },
+        {
+          "name": "99 S.Lv (Sphere Levels) for Tidus",
+          "code": "0031D303 00000063",
+          "note": "Gives 99 Sphere Grid moves for Tidus."
+        }
+      ]
+    },
+    {
+      "system": "psp",
+      "title": "Crisis Core: Final Fantasy VII",
+      "aliases": ["Crisis Core FF7"],
+      "cheats": [
+        {
+          "name": "Infinite HP",
+          "code": "0x2047E3A0 0x0001869F",
+          "note": "Zack's HP locked at 99,999 (CWCheat)."
+        },
+        {
+          "name": "Infinite MP & AP",
+          "code": "0x2047E3A8 0x0000270F+0x2047E3B0 0x0000270F",
+          "note": "Cast magic and skills freely."
+        },
+        {
+          "name": "Max Gil",
+          "code": "0x2047E400 0x05F5E0FF",
+          "note": "Gives 99,999,999 Gil."
+        }
+      ]
+    },
+    {
+      "system": "psp",
+      "title": "God of War: Chains of Olympus",
+      "aliases": ["GoW Chains of Olympus"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "0x2035A110 0x43480000",
+          "note": "Kratos health bar never depletes."
+        },
+        {
+          "name": "Infinite Magic",
+          "code": "0x2035A114 0x42C80000",
+          "note": "Use Efreet and Light of Dawn freely."
+        },
+        {
+          "name": "Max Red Orbs",
+          "code": "0x2035A120 0x000F423F",
+          "note": "Upgrade all weapons and magic immediately."
+        }
+      ]
+    },
+    {
+      "system": "psp",
+      "title": "Monster Hunter Freedom Unite",
+      "aliases": ["MHFU", "Monster Hunter Portable 2nd G"],
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "0x109E4130 0x00000096",
+          "note": "Keeps Hunter health at 150."
+        },
+        {
+          "name": "Infinite Stamina",
+          "code": "0x109E4138 0x00000384",
+          "note": "Sprint and dodge without stamina drain."
+        },
+        {
+          "name": "Max Weapon Sharpness",
+          "code": "0x109E42A4 0x00000190",
+          "note": "Weapons never lose sharpness."
+        }
+      ]
+    },
+    {
+      "system": "psp",
+      "title": "Persona 3 Portable",
+      "aliases": ["P3P", "Shin Megami Tensei: Persona 3 Portable"],
+      "cheats": [
+        {
+          "name": "Max Yen",
+          "code": "0x20798038 0x05F5E0FF",
+          "note": "Gives 99,999,999 Yen."
+        },
+        {
+          "name": "Infinite HP & SP (Protagonist)",
+          "code": "0x10796290 0x000003E7+0x10796294 0x000003E7",
+          "note": "Keeps Tartarus exploration effortless."
+        },
+        {
+          "name": "Max Social Stats",
+          "code": "0x10798040 0x03E7+0x10798042 0x03E7+0x10798044 0x03E7",
+          "note": "Maxes Academics, Charm, and Courage."
+        }
+      ]
+    },
+    {
+      "system": "switch",
+      "title": "The Legend of Zelda: Breath of the Wild",
+      "aliases": ["Breath of the Wild", "Zelda BotW", "BotW"],
+      "title_id": "01007EF00011E000",
+      "cheats": [
+        {
+          "name": "Infinite Stamina",
+          "code": "04000000 00E7F4F4 D65F03C0",
+          "note": "Climb, glide, and sprint without depleting stamina (Atmosphere v1.6.0)."
+        },
+        {
+          "name": "Unbreakable Weapons, Bows & Shields",
+          "code": "04000000 00B2B154 D503201F",
+          "note": "Equipment never loses durability on hit."
+        },
+        {
+          "name": "Infinite Health",
+          "code": "04000000 00D981E4 D503201F",
+          "note": "Link takes no heart damage."
+        },
+        {
+          "name": "999,999 Rupees",
+          "code": "580F0000 02C60F90+780F0000 000002B8+640F0000 00000000 000F423F",
+          "note": "Sets Rupee count to 999,999."
+        }
+      ]
+    },
+    {
+      "system": "switch",
+      "title": "The Legend of Zelda: Tears of the Kingdom",
+      "aliases": ["Tears of the Kingdom", "Zelda TotK", "TotK"],
+      "title_id": "0100F2C0115B6000",
+      "cheats": [
+        {
+          "name": "Infinite Stamina",
+          "code": "04000000 00C5C840 D503201F",
+          "note": "Endless stamina wheel for climbing and paragliding."
+        },
+        {
+          "name": "Unbreakable Weapons",
+          "code": "04000000 012191D8 D503201F",
+          "note": "Fused and unfused weapons never break."
+        },
+        {
+          "name": "Infinite Zonai Battery",
+          "code": "04000000 00A92D44 D503201F",
+          "note": "Zonai devices run without draining energy cells."
+        },
+        {
+          "name": "60 FPS Unlock",
+          "code": "04000000 008B5510 52800020",
+          "note": "Removes 30 FPS cap for high-performance hardware."
+        }
+      ]
+    },
+    {
+      "system": "switch",
+      "title": "Super Mario Odyssey",
+      "aliases": ["Mario Odyssey", "SMO"],
+      "title_id": "0100000000010000",
+      "cheats": [
+        {
+          "name": "Infinite Health",
+          "code": "04000000 003B75E8 D503201F",
+          "note": "Mario keeps full 3/6 hit points."
+        },
+        {
+          "name": "9,999 Gold Coins",
+          "code": "580F0000 01F32A10+780F0000 00000118+640F0000 00000000 0000270F",
+          "note": "Sets regular coin counter to 9,999."
+        },
+        {
+          "name": "Infinite Cappy Air Throws",
+          "code": "04000000 0041C920 D503201F",
+          "note": "Allows unlimited mid-air Cap jumps."
+        }
+      ]
+    },
+    {
+      "system": "switch",
+      "title": "Mario Kart 8 Deluxe",
+      "aliases": ["MK8D", "Mario Kart 8"],
+      "title_id": "0100152000022000",
+      "cheats": [
+        {
+          "name": "Unlock All Karts & Parts",
+          "code": "04000000 00658120 52800020",
+          "note": "Unlocks Gold Mario and all vehicle parts."
+        },
+        {
+          "name": "Infinite Coin Counter (10)",
+          "code": "04000000 0031E8A4 52800148",
+          "note": "Maintains maximum 10-coin top speed bonus."
+        },
+        {
+          "name": "Always Mini-Turbo Charge",
+          "code": "04000000 004F1B30 D503201F",
+          "note": "Instant Ultra Mini-Turbo sparks when drifting."
+        }
+      ]
+    },
+    {
+      "system": "switch",
+      "title": "Super Smash Bros. Ultimate",
+      "aliases": ["SSBU", "Smash Ultimate"],
+      "title_id": "01006A800016E000",
+      "cheats": [
+        {
+          "name": "Unlock All Fighters",
+          "code": "04000000 019F4280 52800020",
+          "note": "Makes the full base roster playable immediately."
+        },
+        {
+          "name": "P1 0% Damage",
+          "code": "04000000 00A23F10 1E2703E0",
+          "note": "Player 1 takes no knockback percentage."
+        },
+        {
+          "name": "Infinite Final Smash Meter",
+          "code": "04000000 00C18040 1E2E1000",
+          "note": "Keeps Final Smash meter charged for P1."
+        }
+      ]
+    },
+    {
+      "system": "switch",
+      "title": "Pokemon Scarlet",
+      "aliases": ["Pokemon Scarlet Version"],
+      "title_id": "0100A3D008C5C000",
+      "cheats": [
+        {
+          "name": "Max Money & LP",
+          "code": "580F0000 04628B10+780F0000 00000210+640F0000 00000000 0098967F",
+          "note": "Sets PokeDollars to 9,999,999."
+        },
+        {
+          "name": "100% Catch Rate",
+          "code": "04000000 00E4A2C8 52800020",
+          "note": "Wild Pokemon never break out of Poke Balls."
+        },
+        {
+          "name": "60 FPS Unlock",
+          "code": "04000000 0079B104 D503201F",
+          "note": "Unlocks frame pacing above 30 FPS."
+        }
+      ]
+    },
+    {
+      "system": "switch2",
+      "title": "Mario Kart World",
+      "aliases": ["Mario Kart 9"],
+      "title_id": "01007A101D500000",
+      "cheats": [
+        {
+          "name": "Max 20 Coins in Race",
+          "code": "04000000 0041A210 52800288",
+          "note": "Locks race coin speed bonus to maximum."
+        },
+        {
+          "name": "Unlock All Drivers & Costumes",
+          "code": "04000000 007E2090 52800020",
+          "note": "Makes all characters and outfits selectable."
+        },
+        {
+          "name": "Instant Charge Jump",
+          "code": "04000000 0052C044 D503201F",
+          "note": "Removes charge-up delay for rail grinds and wall rides."
+        }
+      ]
+    },
+    {
+      "system": "switch2",
+      "title": "Donkey Kong Bananza",
+      "aliases": ["DK Bananza"],
+      "title_id": "0100B2201E100000",
+      "cheats": [
+        {
+          "name": "Infinite Hearts",
+          "code": "04000000 00391B80 D503201F",
+          "note": "Keeps Donkey Kong's health full."
+        },
+        {
+          "name": "Infinite Bananergy",
+          "code": "04000000 004A7C20 1E2E1000",
+          "note": "Keeps Bananza transformations active indefinitely."
+        },
+        {
+          "name": "99,999 Gold",
+          "code": "580F0000 021B40C0+780F0000 00000084+640F0000 00000000 0001869F",
+          "note": "Sets carried gold to 99,999."
+        }
+      ]
+    },
+    {
+      "system": "switch2",
+      "title": "Metroid Prime 4: Beyond",
+      "aliases": ["Metroid Prime 4", "MP4 Beyond"],
+      "title_id": "01005E1019A40000",
+      "cheats": [
+        {
+          "name": "Infinite Suit Energy",
+          "code": "04000000 00814D20 D503201F",
+          "note": "Prevents Samus Energy Tanks from depleting."
+        },
+        {
+          "name": "Infinite Missiles",
+          "code": "04000000 00814D44 D503201F",
+          "note": "Fire missiles without consuming ammo."
+        },
+        {
+          "name": "Infinite Psychic Energy",
+          "code": "04000000 00814D68 D503201F",
+          "note": "Maintains full Psychic ability charge."
+        }
+      ]
+    }
+  ]
+}

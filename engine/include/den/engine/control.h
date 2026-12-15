@@ -64,6 +64,18 @@ struct Perf {
     bool valid = false; // a perf event arrived
 };
 
+/// Latest loading / precompilation progress reported by an engine before its first frame.
+struct LoadingState {
+    bool active = false;        // true once a loading event arrived (cleared on first_frame)
+    std::string stage;          // e.g. "loading_content", "initializing", "compiling_shaders", "building_pipelines", "starting"
+    std::string text;           // human-readable live stage label
+    double progress = -1.0;     // 0..1 when determinate, < 0 when indeterminate
+    int done = 0;               // completed items in the current stage
+    int total = 0;              // total items in the current stage (0 when count is not applicable)
+    bool indeterminate = true;  // true when progress is indeterminate
+    bool finished = false;      // true once precompilation finished (before first_frame)
+};
+
 class Control {
 public:
     virtual ~Control() = default;
@@ -78,6 +90,10 @@ public:
     /// It is paused (by EmuDEN, for the menu, or by itself).
     virtual bool Paused() const = 0;
     virtual Perf GetPerf() const = 0;
+    /// Latest precompilation / loading state before first_frame.
+    virtual LoadingState GetLoading() const {
+        return {};
+    }
     /// The engine's settings and their values now (as text), when it has `settings`.
     virtual std::vector<SettingDef> Schema() const = 0;
     virtual std::vector<std::pair<std::string, std::string>> Values() const = 0;
@@ -91,8 +107,9 @@ public:
     virtual void SetVolume(int percent, bool mute) = 0;
     /// The whole list of the game's cheats, when it has `cheats`; an empty list turns them off.
     virtual void SetCheats(const std::vector<CheatCode>& cheats) = 0;
-    /// Sets the value for this session; the caller keeps it for the next launch.
-    virtual void SetSetting(const std::string& key, const std::string& value) = 0;
+    /// Sets the value for this session and reports how the engine applied it ("now", "restart",
+    /// "no") or why it failed; the caller keeps it for the next launch.
+    virtual Result<std::string> SetSetting(const std::string& key, const std::string& value) = 0;
 
     /// Requests that wait (pumping the channel) for their answer, a few seconds at most.
     virtual Result<StateInfo> SaveState(int slot) = 0;

@@ -49,6 +49,7 @@ struct PlayRequest {
     std::filesystem::path cover; // a PNG shown until the game's first frame (ECP, Android)
     std::filesystem::path gpu_driver; // optional AdrenoTools driver zip shared via FileProvider (Android)
     std::string gpu_driver_id;
+    std::filesystem::path mods_zip; // optional staged active-mods zip shared via MODS_URI (Android)
     apps::Display display = apps::Display::Main;
 };
 /// Starts the engine's PLAY activity for a game (the game goes to it as a content URI it

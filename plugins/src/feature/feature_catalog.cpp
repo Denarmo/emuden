@@ -201,6 +201,8 @@ void RealFeatureHost::Scan() {
         std::optional<Package> package = ReadPackage(dir, FeaturePlugin::Trust::Official, {});
         if (package) {
             package->bundled = true;
+            log::Info("plugins", "bundled feature plugin discovered: {} {}", package->manifest.id,
+                      package->manifest.version.Text());
         }
         take(std::move(package), dir);
     }

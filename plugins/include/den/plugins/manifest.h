@@ -70,6 +70,8 @@ struct EngineAppSpec {
     std::vector<std::string> needs; // bios, keys, firmware: what the player provides in the engine
     /// Desktop: the executable inside the unpacked download, by platform key.
     std::map<std::string, std::string, std::less<>> executables;
+    /// Desktop (level 0): command-line argument template ("{content}" becomes the game path).
+    std::vector<std::string> args;
     // Android.
     std::string package;
     std::string cert_sha256; // lower-case hex, no colons

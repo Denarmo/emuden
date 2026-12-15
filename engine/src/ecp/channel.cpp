@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include "den/base/log.h"
 #include "den/platform/pal.h"
@@ -257,11 +258,18 @@ bool Channel::Handshake() {
             if (level_ < 2 || (!schema_.empty() && setting == nullptr)) {
                 continue; // an engine that does not have the setting is not sent it
             }
-            settings.emplace_back(key, TypedValue(setting, value));
+            JsonValue typed = TypedValue(setting, value);
+            const std::string canonical = ValueText(typed);
+            settings.emplace_back(key, std::move(typed));
+            bool updated = false;
             for (auto& current : values_) {
                 if (current.first == key) {
-                    current.second = value;
+                    current.second = canonical;
+                    updated = true;
                 }
+            }
+            if (!updated) {
+                values_.emplace_back(key, canonical);
             }
         }
         if (!settings.empty()) {
@@ -292,6 +300,7 @@ void Channel::Run() {
 }
 
 bool Channel::WriteNow(const JsonValue& message) {
+    std::lock_guard lock(write_mutex_);
     pal::Stream* stream = stream_.load();
     return stream != nullptr && !closed_ && WriteFrame(*stream, message);
 }
@@ -309,7 +318,7 @@ std::int64_t Channel::Send(const std::string& type, Fields fields) {
     return id;
 }
 
-std::optional<JsonValue> Channel::Call(const std::string& type, Fields fields) {
+std::optional<JsonValue> Channel::Call(const std::string& type, Fields fields, double timeout_seconds) {
     std::int64_t id;
     {
         std::lock_guard lock(mutex_);
@@ -322,7 +331,7 @@ std::optional<JsonValue> Channel::Call(const std::string& type, Fields fields) {
         return std::nullopt;
     }
     std::unique_lock lock(mutex_);
-    answered_.wait_for(lock, std::chrono::duration<double>(CALL_SECONDS),
+    answered_.wait_for(lock, std::chrono::duration<double>(timeout_seconds),
                        [&] { return results_.count(id) != 0 || closed_ || closing_; });
     waiting_.erase(id);
     const auto it = results_.find(id);
@@ -370,12 +379,53 @@ void Channel::Handle(const JsonValue& message, std::vector<Event>& out, const st
             log::Warn("engine", "ecp: request {} failed: {}", id, ErrorText(message));
         }
     } else if (type == "loading") {
+        const std::string stage = message.String("stage");
+        const std::string text = message.String("text");
+        const double raw_done = NumberOf(message, "done", 0.0);
+        const double raw_total = NumberOf(message, "total", 0.0);
+        const int total = std::isfinite(raw_total) && raw_total > 0.0 ? static_cast<int>(std::llround(raw_total)) : 0;
+        int done = std::isfinite(raw_done) && raw_done > 0.0 ? static_cast<int>(std::llround(raw_done)) : 0;
+        if (total > 0) {
+            done = std::clamp(done, 0, total);
+        }
+        double progress = NumberOf(message, "progress", -1.0);
+        if (!std::isfinite(progress)) {
+            progress = -1.0;
+        }
+        if (progress < 0.0 && total > 0) {
+            progress = static_cast<double>(done) / static_cast<double>(total);
+        }
+        if (progress >= 0.0) {
+            progress = std::clamp(progress, 0.0, 1.0);
+        }
+        const JsonValue* indet_val = message.Find("indeterminate");
+        const bool indeterminate =
+            (indet_val != nullptr && indet_val->kind == JsonValue::Kind::Bool)
+                ? indet_val->boolean
+                : (total <= 0 && progress < 0.0);
+        const bool finished = BoolOf(message, "finished", false);
+        const double reported_progress = indeterminate ? -1.0 : progress;
+        loading_.active = !playing_;
+        loading_.stage = stage;
+        loading_.text = text;
+        loading_.done = done;
+        loading_.total = total;
+        loading_.progress = reported_progress;
+        loading_.indeterminate = indeterminate;
+        loading_.finished = finished;
         event.type = Event::Type::Loading;
-        event.progress = NumberOf(message, "progress", -1);
-        event.message = message.String("text");
+        event.stage = stage;
+        event.message = text;
+        event.done = done;
+        event.total = total;
+        event.progress = reported_progress;
+        event.indeterminate = indeterminate;
+        event.finished = finished;
         out.push_back(std::move(event));
     } else if (type == "first_frame") {
         playing_ = true;
+        loading_.active = false;
+        loading_.finished = true;
         first_frame_at_ = pal::NowSeconds();
         event.type = Event::Type::FirstFrame;
         out.push_back(std::move(event));
@@ -384,7 +434,7 @@ void Channel::Handle(const JsonValue& message, std::vector<Event>& out, const st
         event.type = paused_ ? Event::Type::Paused : Event::Type::Resumed;
         event.message = message.String("reason");
         out.push_back(std::move(event));
-    } else if (type == "menu_request" && Has("menu")) {
+    } else if (type == "menu_request" && Has("menu") && playing_) {
         paused_ = true;
         menu_ = ReadPicture(message.Find("frame"));
         if (on_front) {
@@ -446,6 +496,10 @@ bool Channel::Paused() const {
 
 Perf Channel::GetPerf() const {
     return perf_;
+}
+
+LoadingState Channel::GetLoading() const {
+    return loading_;
 }
 
 std::vector<SettingDef> Channel::Schema() const {
@@ -520,21 +574,58 @@ void Channel::SetCheats(const std::vector<CheatCode>& cheats) {
     }
 }
 
-void Channel::SetSetting(const std::string& key, const std::string& value) {
+Result<std::string> Channel::SetSetting(const std::string& key, const std::string& value) {
     if (!Has("settings")) {
-        return;
+        return Status::Fail("This engine has no live settings.");
     }
     JsonValue typed;
+    std::string default_applies = "now";
     {
         std::lock_guard lock(mutex_);
-        typed = TypedValue(FindSetting(key), value);
-        for (auto& current : values_) {
-            if (current.first == key) {
-                current.second = value;
+        const SettingDef* setting = FindSetting(key);
+        if (setting != nullptr) {
+            typed = TypedValue(setting, value);
+            if (!setting->applies.empty()) {
+                default_applies = setting->applies;
             }
+        } else if (value == "true" || value == "false") {
+            typed = JsonBool(value == "true");
+        } else if (const auto parsed = ParseJson(value); parsed && parsed->kind == JsonValue::Kind::Number) {
+            typed = *parsed;
+        } else {
+            typed = JsonString(value);
         }
     }
-    Send("set_setting", {{"key", JsonString(key)}, {"value", std::move(typed)}});
+    const std::string canonical = ValueText(typed);
+    const std::optional<JsonValue> result =
+        Call("set_setting", {{"key", JsonString(key)}, {"value", std::move(typed)}}, SETTING_CALL_SECONDS);
+    if (!result) {
+        return Status::Fail("The engine did not answer.");
+    }
+    if (!Ok(*result)) {
+        const std::string err = ErrorText(*result);
+        log::Warn("engine", "ecp: set_setting {} failed: {}", key, err);
+        return Status::Fail(err);
+    }
+    {
+        std::lock_guard lock(mutex_);
+        bool updated = false;
+        for (auto& current : values_) {
+            if (current.first == key) {
+                current.second = canonical;
+                updated = true;
+            }
+        }
+        if (!updated) {
+            values_.emplace_back(key, canonical);
+        }
+    }
+    std::string applied = result->String("applied");
+    if (applied.empty()) {
+        applied = std::move(default_applies);
+    }
+    log::Info("engine", "ecp: set_setting {} = {} (applied: {})", key, canonical, applied);
+    return applied;
 }
 
 Result<StateInfo> Channel::SaveState(int slot) {

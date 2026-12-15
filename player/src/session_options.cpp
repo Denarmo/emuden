@@ -58,11 +58,14 @@ std::vector<CoreOption> PlayerSession::Options() const {
         CoreOption item;
         item.key = option.key;
         item.label = option.label;
+        item.category = option.category;
+        item.help = option.description;
         item.value = option.value;
         item.default_value = option.default_value;
         item.for_game = config_.settings && config_.settings->Has(GameOptionKey(option.key));
         for (const OptionChoice& value : option.values) {
             item.values.push_back(value.value);
+            item.value_labels.push_back(value.label.empty() ? value.value : value.label);
         }
         out.push_back(std::move(item));
     }
@@ -110,6 +113,42 @@ void PlayerSession::ClearGameOptions() {
                                          ? config_.settings->GetString(console)
                                          : option.default_value);
     }
+}
+
+std::vector<CoreOption> ProbeCoreOptions(const std::filesystem::path& core_path,
+                                         const std::filesystem::path& system_dir,
+                                         const std::filesystem::path& save_dir) {
+    std::vector<CoreOption> out;
+    if (core_path.empty()) {
+        return out;
+    }
+    LibretroCore::LoadParams params;
+    params.core = core_path;
+    params.system_dir = system_dir;
+    params.save_dir = save_dir;
+    std::string error;
+    const std::unique_ptr<LibretroCore> core = LibretroCore::Load(params, &error);
+    if (!core) {
+        return out;
+    }
+    for (const OptionInfo& option : core->Options()) {
+        if (!option.visible || option.values.empty()) {
+            continue;
+        }
+        CoreOption item;
+        item.key = option.key;
+        item.label = option.label;
+        item.category = option.category;
+        item.help = option.description;
+        item.value = option.value;
+        item.default_value = option.default_value;
+        for (const OptionChoice& value : option.values) {
+            item.values.push_back(value.value);
+            item.value_labels.push_back(value.label.empty() ? value.value : value.label);
+        }
+        out.push_back(std::move(item));
+    }
+    return out;
 }
 
 } // namespace den::player

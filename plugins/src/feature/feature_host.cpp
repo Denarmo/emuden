@@ -111,6 +111,7 @@ Result<std::shared_ptr<Runner>> RealFeatureHost::Start(const std::string& id) {
     if (package.manifest.access.Has(PERMISSION_GAME_FILES)) {
         config.mods = deps_.mods ? deps_.mods : config_.mods;
         config.mods_dir = ModsDir(id);
+        config.title_mods_dir = TitleModsDir();
     }
     config.now = deps_.now;
     config.instruction_limit = deps_.instruction_limit;
@@ -134,6 +135,10 @@ Result<std::shared_ptr<Runner>> RealFeatureHost::Start(const std::string& id) {
 }
 
 Status RealFeatureHost::Open(const std::string& id) {
+    return Open(id, JsonObject());
+}
+
+Status RealFeatureHost::Open(const std::string& id, const JsonValue& arg) {
     std::lock_guard lock(mutex_);
     if (const auto found = installed_.find(id);
         found != installed_.end() && found->second.manifest.kind != KIND_FEATURE) {
@@ -147,8 +152,17 @@ Status RealFeatureHost::Open(const std::string& id) {
         return runner.status();
     }
     Running& running = running_[id];
-    // A plugin that already shows something (a routed file, a page left a moment ago) keeps it.
-    if (!running.open && !(*runner)->HasPages()) {
+    const bool scoped = arg.kind == JsonValue::Kind::Object && !arg.members.empty();
+    if (scoped) {
+        // Opening a plugin scoped to a specific game always resets to that game cleanly.
+        (*runner)->ChangePages([](std::vector<PageModel>& pages) {
+            const bool had = !pages.empty();
+            pages.clear();
+            return had;
+        });
+        (*runner)->Call({"open"}, {arg});
+    } else if (!running.open && !(*runner)->HasPages()) {
+        // A plugin that already shows something (a routed file, a page left a moment ago) keeps it.
         (*runner)->Call({"open"}, {JsonObject()});
     } else if (!running.open) {
         (*runner)->Call({"resume"}, {});
@@ -396,7 +410,8 @@ void RealFeatureHost::SetSyncLink(std::shared_ptr<SyncLink> link) {
 
 void RealFeatureHost::Invoke(const std::string& id, std::vector<std::string> path, std::vector<JsonValue> args,
                              std::function<void(Result<std::vector<JsonValue>>)> done,
-                             std::function<void(double, double)> progress) {
+                             std::function<void(double, double)> progress,
+                             std::shared_ptr<std::atomic<bool>> call_cancel) {
     std::shared_ptr<Runner> runner;
     {
         std::lock_guard lock(mutex_);
@@ -413,7 +428,7 @@ void RealFeatureHost::Invoke(const std::string& id, std::vector<std::string> pat
         runner = started.take();
         running_[id].closed_at = std::chrono::steady_clock::now();
     }
-    runner->Invoke(std::move(path), std::move(args), std::move(done), std::move(progress));
+    runner->Invoke(std::move(path), std::move(args), std::move(done), std::move(progress), std::move(call_cancel));
 }
 
 std::string RealFeatureHost::LendFile(const std::string& id, const fs::path& file) {

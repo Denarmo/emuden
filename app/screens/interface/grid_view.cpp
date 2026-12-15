@@ -22,8 +22,9 @@ constexpr float EDGE = 10; // room for the selection border where the grid is no
 
 GridView::Geometry GridView::Measure() const {
     const ui::Theme& theme = Theme();
+    const bool portrait = rect.h > rect.w * 1.05f;
     Geometry g;
-    g.gap = std::clamp(spec_->spacing * 0.5f, 8.0f, 28.0f);
+    g.gap = std::clamp(spec_->spacing * 0.5f, portrait ? 8.0f : 8.0f, portrait ? 14.0f : 28.0f);
     gfx::Rect area = rect;
     if (spec_->grid.panel) {
         if (rect.w >= rect.h * 1.15f) {
@@ -31,17 +32,20 @@ GridView::Geometry GridView::Measure() const {
             g.panel = gfx::Rect{rect.Right() - w, rect.y + EDGE, w, rect.h - EDGE * 2};
             area.w -= w + 24;
         } else {
-            const float h = std::clamp(rect.h * 0.3f, theme.text_body * 6, 240.0f);
-            g.panel = gfx::Rect{rect.x, rect.Bottom() - h, rect.w, h};
+            const float h = std::clamp(rect.h * 0.21f, 92.0f, 136.0f);
+            g.panel = gfx::Rect{rect.x + 4.0f, rect.Bottom() - h, rect.w - 8.0f, h};
             g.panel_below = true;
-            area.h -= h + 16;
+            area.h -= h + 10.0f;
         }
     }
     area.x += EDGE;
     area.w = std::max(40.0f, area.w - EDGE * 2);
     g.grid = area;
     const float title_h = spec_->grid.titles ? theme.text_small * 1.7f : 0;
-    if (spec_->grid.columns > 0) {
+    if (portrait) {
+        const int max_cols = area.w < 340.0f ? 2 : 3;
+        g.columns = spec_->grid.columns > 0 ? std::clamp(spec_->grid.columns, 2, max_cols) : max_cols;
+    } else if (spec_->grid.columns > 0) {
         g.columns = spec_->grid.columns;
     } else {
         const float target_h = std::clamp(area.h * spec_->cover_height * 0.42f, 90.0f, 300.0f);

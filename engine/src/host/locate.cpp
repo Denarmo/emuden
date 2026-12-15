@@ -131,11 +131,14 @@ std::optional<Install> Locate(const std::string& system, const std::filesystem::
     return std::nullopt;
 }
 
-std::vector<std::string> LaunchArgs(const Install&, const LaunchRequest& request,
+std::vector<std::string> LaunchArgs(const Install& install, const LaunchRequest& request,
                                     const store::Settings* settings) {
     const std::string content = PathToUtf8(request.content);
     std::vector<std::string> args =
         settings ? settings->GetList(ArgsKey(request.system)) : std::vector<std::string>();
+    if (args.empty() && !install.args.empty()) {
+        args = install.args;
+    }
     if (args.empty()) {
         // The previous emulator's command line: -f full screen, -g <game file>.
         if (request.fullscreen) {

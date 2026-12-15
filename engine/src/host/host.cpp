@@ -20,6 +20,8 @@ namespace {
 
 // The app's window stays up this long, so an engine that fails at once never makes it blink.
 constexpr double HIDE_AFTER_SECONDS = 1.5;
+// Fallback hide delay for ECP engines that open their window immediately without emitting loading events.
+constexpr double ECP_NO_LOADING_HIDE_SECONDS = 3.5;
 // How long a stop may take before the engine is ended: it writes its saves on the way out.
 constexpr double STOP_GRACE_SECONDS = 20.0;
 // The same when the engine could not be asked (no window yet): nothing to wait for.
@@ -91,7 +93,18 @@ public:
 
     Status Start(const LaunchRequest& request) override {
         if (link_) {
-            return Fail(request, "Another game is still running.");
+            if (const auto code = link_->Exited()) {
+                Finish(code, false);
+            } else if (stop_deadline_ != 0) {
+                // A previous session was already asked to stop (e.g. fast relaunch from Continue):
+                // complete its teardown without pulling EmuDEN back in front of the new launch.
+                log::Info("engine", "finishing previous stop of {} before starting {}", request_.game_id,
+                          request.game_id);
+                link_->Kill();
+                Finish(link_->Exited(), false);
+            } else {
+                return Fail(request, "Another game is still running.");
+            }
         }
         const auto install = request.install ? request.install : Find(request.system);
         if (!install) {
@@ -104,6 +117,7 @@ public:
             return Fail(request, "The game file is missing: " + PathToUtf8(request.content));
         }
         LinkContext context;
+        context.data_dir = config_.data_dir;
         context.log_dir = config_.data_dir / "logs" / "engines";
         context.window = hooks_.window;
         context.app_version = config_.app_version;
@@ -124,6 +138,8 @@ public:
         stop_deadline_ = 0;
         confirm_until_ = 0;
         window_hidden_ = false;
+        loading_seen_ = false;
+        first_frame_seen_ = false;
         Event event;
         event.type = Event::Type::Started;
         event.game_id = request.game_id;
@@ -150,6 +166,11 @@ public:
             return;
         }
         for (Event& event : link_->Drain()) {
+            if (event.type == Event::Type::Loading) {
+                loading_seen_ = true;
+            } else if (event.type == Event::Type::FirstFrame) {
+                first_frame_seen_ = true;
+            }
             events_.push_back(std::move(event));
         }
         const double now = pal::NowSeconds();
@@ -164,9 +185,15 @@ public:
             Finish(link_->Exited());
             return;
         }
-        if (!window_hidden_ && !app_engine_ && hooks_.window && now - started_ >= HIDE_AFTER_SECONDS) {
-            hooks_.window->Hide();
-            window_hidden_ = true;
+        if (!window_hidden_ && !app_engine_ && hooks_.window) {
+            const bool ready_to_hide =
+                ecp_ ? (first_frame_seen_ || (!loading_seen_ && now - started_ >= ECP_NO_LOADING_HIDE_SECONDS))
+                     : (now - started_ >= HIDE_AFTER_SECONDS);
+            if (ready_to_hide) {
+                link_->AllowForeground();
+                hooks_.window->Hide();
+                window_hidden_ = true;
+            }
         }
     }
 
@@ -238,16 +265,16 @@ private:
         return Status::Fail(std::move(message));
     }
 
-    void Finish(std::optional<int> code) {
+    void Finish(std::optional<int> code, bool return_home = true) {
         link_first_frame_ = link_ ? link_->FirstFrameAt() : 0;
         link_.reset(); // ends the engine if it somehow still runs
         const double seconds = std::max(0.0, pal::NowSeconds() - started_);
         // An engine that speaks the protocol hides the window itself while the game runs.
-        if ((window_hidden_ || ecp_) && !app_engine_ && hooks_.window) {
+        if (return_home && (window_hidden_ || ecp_) && !app_engine_ && hooks_.window) {
             hooks_.window->Show();
         }
         if (app_engine_) {
-            pal::engine_apps::CloseOverlay(true);
+            pal::engine_apps::CloseOverlay(return_home);
         }
         window_hidden_ = false;
         log::Info("engine", "{} ended after {:.0f} s (exit code {})", request_.game_id, seconds,
@@ -277,6 +304,8 @@ private:
     double confirm_until_ = 0;
     double confirm_next_ = 0;
     bool window_hidden_ = false;
+    bool loading_seen_ = false;
+    bool first_frame_seen_ = false;
     double link_first_frame_ = 0;
     bool app_engine_ = false; // an app of its own (Android): there is no window to hide
     bool ecp_ = false;

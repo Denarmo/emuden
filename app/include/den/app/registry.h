@@ -55,6 +55,9 @@ public:
     /// Runs once as the app closes, after the screens are gone and while the GL context still
     /// exists: GL objects kept in statics are freed here.
     void AddShutdown(std::function<void()> hook);
+    /// Runs on memory pressure, backgrounding, or external engine launch; `aggressive` drops
+    /// all reloadable GPU/RAM caches.
+    void AddTrim(std::function<void(bool aggressive)> hook);
 
     const std::vector<std::pair<std::string, ui::Stage::Factory>>& Screens() const {
         return screens_;
@@ -83,12 +86,16 @@ public:
     const std::vector<std::function<void()>>& Shutdown() const {
         return shutdown_;
     }
+    const std::vector<std::function<void(bool)>>& Trims() const {
+        return trims_;
+    }
 
 private:
     std::vector<std::pair<std::string, ui::Stage::Factory>> screens_;
     std::vector<RailEntry> rail_;
     std::vector<SettingsSection> settings_;
     std::vector<std::function<void()>> startup_, frame_, shutdown_;
+    std::vector<std::function<void(bool)>> trims_;
     std::vector<std::function<bool()>> quit_holds_;
     std::vector<std::function<void(ui::Context&)>> overlays_;
     std::vector<std::function<void(int, int)>> after_draw_;
@@ -132,3 +139,5 @@ struct Registrar {
     DEN_REGISTRAR([](::den::app::Registry& r) { r.AddEventFilter(__VA_ARGS__); })
 #define DEN_REGISTER_SHUTDOWN(...)                                                                \
     DEN_REGISTRAR([](::den::app::Registry& r) { r.AddShutdown(__VA_ARGS__); })
+#define DEN_REGISTER_TRIM(...)                                                                    \
+    DEN_REGISTRAR([](::den::app::Registry& r) { r.AddTrim(__VA_ARGS__); })

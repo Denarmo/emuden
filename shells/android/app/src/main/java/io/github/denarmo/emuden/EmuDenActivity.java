@@ -3,6 +3,7 @@
 
 package io.github.denarmo.emuden;
 
+import android.content.ComponentCallbacks2;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
@@ -55,6 +56,7 @@ public class EmuDenActivity extends SDLActivity {
     private long lastBack;
     private boolean windowFocus = true;
     private boolean topResumed = true;
+    private volatile boolean visible;
     private volatile int[] safeInsets = new int[4];
     private int orientationMode = -1;
     private Vibrator vibrator;
@@ -93,6 +95,7 @@ public class EmuDenActivity extends SDLActivity {
 
     @Override
     protected void onStart() {
+        visible = true;
         tellStopped(false);
         super.onStart();
         secondScreen.onStart();
@@ -104,11 +107,47 @@ public class EmuDenActivity extends SDLActivity {
     // otherwise the app holds the game itself until this activity is shown again.
     @Override
     protected void onStop() {
+        visible = false;
         textBridge.onStop();
         WebPage.onActivityStop();
         secondScreen.onStop();
         super.onStop();
         tellStopped(true);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        switch (level) {
+            case ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN:
+            case ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE:
+            case ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW:
+            case ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL:
+            case ComponentCallbacks2.TRIM_MEMORY_BACKGROUND:
+            case ComponentCallbacks2.TRIM_MEMORY_MODERATE:
+            case ComponentCallbacks2.TRIM_MEMORY_COMPLETE:
+                tellTrimMemory(level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN);
+                break;
+            default:
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                    tellTrimMemory(true);
+                }
+                break;
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        tellTrimMemory(true);
+    }
+
+    private static void tellTrimMemory(boolean aggressive) {
+        try {
+            nativeTrimMemory(aggressive);
+        } catch (UnsatisfiedLinkError e) {
+            // Not loaded yet.
+        }
     }
 
     private static void tellStopped(boolean stopped) {
@@ -131,6 +170,7 @@ public class EmuDenActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        visible = false;
         tellStopped(false); // the loop must see the quit that follows
         AppList.unwatch(this);
         AppBeside.unwatch(this);
@@ -420,9 +460,11 @@ public class EmuDenActivity extends SDLActivity {
                 audio.abandonAudioFocusRequest(gameFocus);
                 gameFocus = null;
                 // The device sorts the apps by screen again only when the activities change.
-                FocusHop.to(activity, activity.getDisplay().getDisplayId(), null);
+                if (activity.visible) {
+                    FocusHop.to(activity, activity.getDisplay().getDisplayId(), null);
+                }
             }
-            if (hold && gameFocus == null && !gameFocusHop) {
+            if (hold && gameFocus == null && !gameFocusHop && activity.visible) {
                 // The device notes the window only when a display's focused activity changes:
                 // one that ends at once on this display makes it note this window again.
                 gameFocusHop = FocusHop.to(activity, activity.getDisplay().getDisplayId(), () -> { });
@@ -508,10 +550,10 @@ public class EmuDenActivity extends SDLActivity {
 
     public static String enginePlay(String pkg, String cert, String path, int port, String token, String session,
                                     boolean fullscreen, int display, String cover,
-                                    String gpuDriver, String gpuDriverId) {
+                                    String gpuDriver, String gpuDriverId, String modsZip) {
         EmuDenActivity activity = self;
         return activity != null ? EngineApps.play(activity, pkg, cert, path, port, token, session,
-                                                  fullscreen, display, cover, gpuDriver, gpuDriverId)
+                                                  fullscreen, display, cover, gpuDriver, gpuDriverId, modsZip)
                 : "error:The app is closing";
     }
 
@@ -641,6 +683,16 @@ public class EmuDenActivity extends SDLActivity {
         return self;
     }
 
+    static boolean isForeground() {
+        EmuDenActivity activity = self;
+        return activity != null && activity.topResumed;
+    }
+
+    static boolean hasVisibleActivity() {
+        EmuDenActivity activity = self;
+        return (activity != null && activity.visible) || EngineMenuActivity.isVisible();
+    }
+
     static ViewGroup webLayout() {
         return mLayout;
     }
@@ -708,6 +760,7 @@ public class EmuDenActivity extends SDLActivity {
     }
 
     private static native void nativeStopped(boolean stopped);
+    private static native void nativeTrimMemory(boolean aggressive);
 
     /** Called from native code (platform/src/android). */
     public static HttpCall httpOpen(String url, String method, String[] headers, int timeoutSeconds,

@@ -48,6 +48,8 @@ enum class TouchTargetKind {
     UtilityMenu,
     UtilityFastForward,
     UtilitySwap,
+    UtilityQuickSave,
+    UtilityQuickLoad,
 };
 
 enum class TouchZone {
@@ -101,6 +103,7 @@ struct TouchConsoleSpec {
 
 struct PlacedDPad {
     gfx::Rect bounds{};
+    gfx::Rect hit_rect{}; // optional extended hit area (DeltaSkin extendedEdges)
     float cx = 0;
     float cy = 0;
     float radius = 0;
@@ -111,6 +114,7 @@ struct PlacedDPad {
 
 struct PlacedStick {
     gfx::Rect bounds{};
+    gfx::Rect hit_rect{}; // optional extended hit area (DeltaSkin extendedEdges)
     float cx = 0;
     float cy = 0;
     float well_r = 0;
@@ -124,6 +128,7 @@ struct PlacedButton {
     std::string id;
     std::string label;
     gfx::Rect rect{};
+    gfx::Rect hit_rect{}; // optional extended hit area (DeltaSkin extendedEdges)
     ButtonShape shape = ButtonShape::Circle;
     ButtonGlyph glyph = ButtonGlyph::None;
     gfx::Color fill{};
@@ -151,6 +156,21 @@ struct TouchDeckLayout {
     PlacedStick left_stick{};
     PlacedStick right_stick{};
     std::vector<PlacedButton> buttons;
+
+    // Optional .deltaskin artwork overlay.
+    bool has_skin = false;
+    bool skin_translucent = false;
+    std::string skin_id;
+    std::string skin_name;
+    std::string skin_image_path;
+    gfx::Rect skin_image_rect{};
+    std::vector<gfx::Rect> skin_screens;
+    std::string left_stick_thumb_path;
+    float left_stick_thumb_w = 0;
+    float left_stick_thumb_h = 0;
+    std::string right_stick_thumb_path;
+    float right_stick_thumb_w = 0;
+    float right_stick_thumb_h = 0;
 };
 
 struct TouchLayoutInput {
@@ -181,7 +201,7 @@ TouchDeckLayout LayoutTouchDeck(const TouchConsoleSpec& spec, const TouchLayoutI
 /// Multi-finger touch state tracker independent of any windowing API.
 class TouchController {
 public:
-    enum class UtilityHit { None, Menu, FastForward, Swap };
+    enum class UtilityHit { None, Menu, FastForward, Swap, QuickSave, QuickLoad };
 
     struct StepResult {
         bool consumed = false;

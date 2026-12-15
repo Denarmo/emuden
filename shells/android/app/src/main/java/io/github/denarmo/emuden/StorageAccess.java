@@ -6,17 +6,22 @@ package io.github.denarmo.emuden;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.Settings;
 import android.system.Os;
 import android.util.Log;
 import android.widget.Toast;
 
 import java.io.File;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * How the app gets at the user's games. They are read by path, which needs "all files
@@ -54,6 +59,53 @@ final class StorageAccess {
     private boolean hasImports() {
         String[] names = importRoot().list();
         return names != null && names.length > 0;
+    }
+
+    /** Mount points for all available shared/removable storage volumes, one per line. */
+    static String listStorageRoots(Activity activity) {
+        Set<String> roots = new LinkedHashSet<>();
+        if (activity == null) {
+            return "";
+        }
+        File primary = Environment.getExternalStorageDirectory();
+        if (primary != null && primary.isDirectory()) {
+            roots.add(primary.getAbsolutePath());
+        }
+        StorageManager sm = (StorageManager) activity.getSystemService(Context.STORAGE_SERVICE);
+        if (sm != null && Build.VERSION.SDK_INT >= 30) {
+            for (StorageVolume vol : sm.getStorageVolumes()) {
+                String state = vol.getState();
+                if (!Environment.MEDIA_MOUNTED.equals(state)
+                        && !Environment.MEDIA_MOUNTED_READ_ONLY.equals(state)) {
+                    continue;
+                }
+                File dir = vol.getDirectory();
+                if (dir != null && dir.isDirectory()) {
+                    roots.add(dir.getAbsolutePath());
+                }
+            }
+        }
+        File[] extDirs = activity.getExternalFilesDirs(null);
+        if (extDirs != null) {
+            for (File ext : extDirs) {
+                if (ext == null) {
+                    continue;
+                }
+                String path = ext.getAbsolutePath();
+                int marker = path.indexOf("/Android/");
+                if (marker > 0) {
+                    File root = new File(path.substring(0, marker));
+                    if (root.isDirectory()) {
+                        roots.add(root.getAbsolutePath());
+                    }
+                }
+            }
+        }
+        StorageAccess access = new StorageAccess(activity);
+        if (!access.allFiles() && access.hasImports()) {
+            roots.add(access.importRoot().getAbsolutePath());
+        }
+        return String.join("\n", roots);
     }
 
     /** HOME is where the app's folder browser starts. */

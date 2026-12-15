@@ -58,4 +58,8 @@ void BuildCarton(std::vector<gfx::MeshVertex>& out, const GameObject& o);
 void BuildCase(Built& b, const GameObject& o);
 void BuildJewel(Built& b, const GameObject& o);
 
+/// A saddle-stitched printed game instruction manual booklet with cover, back, spine staples,
+/// and stacked matte paper page edges (y-up, height 1.0, front at +z).
+void BuildManualBooklet(std::vector<gfx::MeshVertex>& out, float aspect, float depth = 0.036f);
+
 } // namespace den::app

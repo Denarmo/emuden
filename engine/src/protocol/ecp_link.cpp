@@ -27,7 +27,7 @@ class EcpLink final : public Link {
 public:
     EcpLink(std::unique_ptr<pal::Child> child, std::string package, std::string game_id)
         : child_(std::move(child)), package_(std::move(package)), game_id_(std::move(game_id)),
-          started_(pal::NowSeconds()) {}
+          started_(pal::NowSeconds()), loading_overlay_(!package_.empty()) {}
 
     ~EcpLink() override {
         // The child goes first, so a read blocked on its pipe returns.
@@ -56,6 +56,9 @@ public:
             }
             if (window != nullptr) {
                 if (engine_in_front) {
+                    if (child_) {
+                        child_->AllowForeground();
+                    }
                     window->Hide();
                 } else {
                     window->Raise();
@@ -68,8 +71,9 @@ public:
         if (child_) {
             return child_->Poll();
         }
-        // An app: the session is over when the channel closed or never opened.
-        if (channel_->Closed() || failed_) {
+        // An app: the session is over when the engine announced stopped, the channel closed, or
+        // startup failed.
+        if (channel_->Closed() || channel_->Stopped() || failed_) {
             return channel_->Stopped() && channel_->StopError().empty() ? 0 : 1;
         }
         return std::nullopt;
@@ -93,6 +97,12 @@ public:
         channel_->Close();
     }
 
+    void AllowForeground() override {
+        if (child_) {
+            child_->AllowForeground();
+        }
+    }
+
     std::vector<Event> Drain() override {
         std::vector<Event> events = channel_->Drain(game_id_);
         if (!channel_->HelloDone() && !failed_ && pal::NowSeconds() - started_ > HELLO_SECONDS) {
@@ -107,6 +117,29 @@ public:
         }
         for (const Event& event : events) {
             failed_ = failed_ || (event.type == Event::Type::Failed && !channel_->Ready());
+            if (event.type == Event::Type::Loading && child_) {
+                child_->AllowForeground();
+            } else if (event.type == Event::Type::FirstFrame) {
+                if (child_) {
+                    child_->AllowForeground();
+                }
+                if (!package_.empty() && loading_overlay_ && !channel_->Paused()) {
+                    loading_overlay_ = false;
+                    if (!pal::engine_apps::HideOverlay()) {
+                        if (const Status status = pal::engine_apps::Resume(package_, pal::apps::Display::Main); !status) {
+                            log::Warn("engine", "the engine app could not be brought back after loading: {}",
+                                      status.error);
+                        }
+                    }
+                }
+            }
+        }
+        if (channel_->Stopped()) {
+            if (!stop_ack_sent_) {
+                stop_ack_sent_ = true;
+                (void)channel_->RequestStop();
+            }
+            failed_ = failed_ || !channel_->StopError().empty();
         }
         return events;
     }
@@ -125,6 +158,8 @@ private:
     std::string game_id_;
     double started_;
     bool failed_ = false;
+    bool stop_ack_sent_ = false;
+    bool loading_overlay_ = false;
     std::unique_ptr<ecp::Channel> channel_;
 };
 
@@ -221,6 +256,7 @@ Result<std::unique_ptr<Link>> OpenEcpLink(const Install& install, const LaunchRe
         play.cover = request.cover;
         play.gpu_driver = request.gpu_driver;
         play.gpu_driver_id = request.gpu_driver_id;
+        play.mods_zip = request.mods_zip;
         // The game takes this app's display; on a device with two the companion panel stays
         // on the other one.
         play.display = pal::apps::Display::Main;
@@ -239,6 +275,15 @@ Result<std::unique_ptr<Link>> OpenEcpLink(const Install& install, const LaunchRe
     desc.args = {"--ecp", "stdio"};
     desc.args.insert(desc.args.end(), install.args.begin(), install.args.end());
     desc.channel = true;
+    const std::filesystem::path mods_dir =
+        !request.mods_dir.empty()
+            ? request.mods_dir
+            : ((request.system == "switch2" || request.system == "switch") && !context.data_dir.empty()
+                   ? context.data_dir / "mods"
+                   : std::filesystem::path());
+    if (!mods_dir.empty()) {
+        desc.env.emplace_back("EMUDEN_MODS_DIR", PathToUtf8(mods_dir));
+    }
     if (!context.log_dir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(context.log_dir, ec);

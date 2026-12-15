@@ -219,6 +219,25 @@ public:
     virtual JobPtr RefreshRemoteGames() = 0;
     virtual std::vector<RemoteGame> RemoteGames() const = 0;
     virtual JobPtr StartDownload(const RemoteGame& game) = 0;
+    /// Uploads a single local game file into the active provider's `games/<system>/` folder
+    /// and updates RemoteGames() immediately when finished.
+    virtual JobPtr StartUploadGame(const std::string& system, const std::filesystem::path& local_file) {
+        (void)system;
+        (void)local_file;
+        return {};
+    }
+    /// Deletes a game's files from the active provider's online library and removes it from
+    /// RemoteGames() when finished. Keeps any local copy intact and prevents immediate re-upload.
+    virtual JobPtr StartDeleteRemoteGame(const RemoteGame& game) {
+        (void)game;
+        return {};
+    }
+    /// Marks matching entries in RemoteGames() as no longer present on this device (after a
+    /// local delete) so the cloud copy immediately becomes downloadable again.
+    virtual void MarkLocalGameDeleted(const std::string& system, const std::string& name) {
+        (void)system;
+        (void)name;
+    }
     /// Blocking: fetches a game's files from `provider` into the games folder and adds that
     /// folder to the library.
     virtual Status DownloadGame(const std::string& provider, const std::vector<std::string>& paths,
@@ -229,6 +248,11 @@ public:
 
     /// Grows whenever the state, the conflicts or the settings changed.
     virtual std::uint64_t Revision() const = 0;
+    /// Grows only when the cached RemoteGames() list changes (refresh, upload, remote delete,
+    /// local delete, or provider change) — never on transfer progress ticks.
+    virtual std::uint64_t RemoteGamesRevision() const {
+        return 0;
+    }
     /// What den.sync of the providers reaches.
     virtual std::shared_ptr<plugins::SyncLink> Link() = 0;
     /// The app ends: provider calls that wait give up, no run starts.

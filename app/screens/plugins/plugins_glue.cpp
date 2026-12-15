@@ -16,6 +16,7 @@
 #include "den/app/achievements_glue.h"
 #include "fake_host.h"
 #include "den/app/feature_api.h"
+#include "den/app/sync_glue.h"
 
 namespace den::app {
 
@@ -79,6 +80,12 @@ void EveryFrame() {
     }
 }
 
+void ShutdownHost() {
+    ShutdownSync();
+    TrackedJobs().clear();
+    HostSlot().reset();
+}
+
 } // namespace
 
 plugins::FeatureHost* FeatureHostSvc() {
@@ -120,6 +127,7 @@ void InstallFeaturePlugin(const std::string& id, bool consent) {
 
 DEN_REGISTER_STARTUP(CreateHost);
 DEN_REGISTER_FRAME(EveryFrame);
+DEN_REGISTER_SHUTDOWN(ShutdownHost);
 DEN_REGISTER_RAIL(60, "Plugins", "plugins");
 
 } // namespace den::app

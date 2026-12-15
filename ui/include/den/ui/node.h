@@ -138,6 +138,10 @@ public:
     virtual bool WantsDrag(float x, float y) const {
         return false;
     }
+    /// Sideways drag past the movement threshold (without changing tap behavior in WantsDrag).
+    virtual bool WantsSwipe(float x, float y) const {
+        return WantsDrag(x, y);
+    }
     virtual void DragTo(float x, float y) {}
     /// A drag starting on this point orbits/inspects the node (in any direction) without
     /// scrolling; a tap without dragging still activates it.

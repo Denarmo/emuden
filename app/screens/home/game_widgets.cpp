@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <set>
 
 #include "den/app/app.h"
+#include "den/app/registry.h"
 #include "den/base/files.h"
 #include "den/library/artwork.h"
 #include "den/platform/pal.h"
@@ -54,12 +56,21 @@ std::set<std::string>& PendingBlurs() {
     return pending;
 }
 
+std::uint64_t& BlurGeneration() {
+    static std::uint64_t generation = 0;
+    return generation;
+}
+
 void RequestBlur(const std::string& path) {
     Services& svc = Svc();
+    if (!svc.textures || svc.textures->Suspended()) {
+        return;
+    }
     const std::string key = BlurKey(path);
     if (svc.textures->StateOf(key) == gfx::TextureCache::State::Ready || !PendingBlurs().insert(path).second) {
         return;
     }
+    const std::uint64_t gen = BlurGeneration();
     auto image = std::make_shared<gfx::ImageData>();
     svc.jobs->Run(
         "blur cover",
@@ -75,7 +86,10 @@ void RequestBlur(const std::string& path) {
             *image = std::move(*loaded);
             return Status{};
         },
-        [image, path, key](Job& job) {
+        [image, path, key, gen](Job& job) {
+            if (gen != BlurGeneration()) {
+                return;
+            }
             // A failed cover stays pending, so it is not tried again every frame.
             if (job.State() == JobState::Done && Svc().textures) {
                 Svc().textures->Put(key, *image);
@@ -244,6 +258,26 @@ float DrawChip(ui::Context& ctx, const gfx::Rect& image, const std::string& text
     return w;
 }
 
+void GameTile::SetDownloadState(bool dl, bool queued, bool cancelling, float progress) {
+    downloading_ = dl;
+    queued_ = queued;
+    cancelling_ = cancelling;
+    download_progress_ = progress;
+}
+
+void GameTile::OnTick(ui::Context& ctx) {
+    ui::Tile::OnTick(ctx);
+    if (downloading_) {
+        LoadingProgressInput input;
+        input.active = true;
+        input.stage = "tile";
+        input.progress = queued_ ? -1.0 : static_cast<double>(download_progress_);
+        input.indeterminate = queued_ || download_progress_ < 0.0f;
+        input.cancelling = cancelling_;
+        download_anim_.Update(input, ctx.dt);
+    }
+}
+
 void GameTile::DrawContent(ui::Context& ctx) {
     const ui::Theme& theme = *ctx.theme;
     const gfx::Rect image = FocusRect();
@@ -265,6 +299,68 @@ void GameTile::DrawContent(ui::Context& ctx) {
     if (hack) {
         DrawHackSticker(ctx, image, texture, overlay_title || !texture);
     }
+    if (online && !downloading_) {
+        const std::string tag = "Cloud";
+        const float w = std::min(image.w - 16.0f,
+                                 std::ceil(ctx.Text().Measure(tag, theme.text_small - 1.0f, gfx::FONT_BOLD)) + 14.0f);
+        const gfx::Rect chip{image.Right() - 8.0f - w, image.Bottom() - 8.0f - 22.0f, w, 22.0f};
+        ctx.canvas->FillRect(chip, theme.dialog.WithAlpha(0.92f), theme.radius_small);
+        DrawCentered(ctx, chip.Inset(4.0f), tag, theme.text_small - 1.0f, gfx::FONT_BOLD, theme.fg);
+    }
+    if (downloading_) {
+        const float strip_h = 34.0f;
+        const gfx::Rect strip{image.x, image.Bottom() - strip_h, image.w, strip_h};
+        ctx.canvas->PushClip(image);
+        ctx.canvas->FillRect(strip, gfx::Color{12, 14, 18, 212});
+        std::string status;
+        if (cancelling_) {
+            status = "Cancelling\xE2\x80\xA6";
+        } else if (queued_) {
+            status = "Queued";
+        } else if (download_progress_ >= 0.0f) {
+            const int pct = std::clamp(static_cast<int>(std::lround(download_progress_ * 100.0f)), 0, 100);
+            status = std::format("{}%", pct);
+        } else {
+            status = "Starting\xE2\x80\xA6";
+        }
+        const gfx::Color white{255, 255, 255, 255};
+        const gfx::Rect label_rect{strip.x + 8.0f, strip.y + 3.0f, strip.w - 16.0f, 15.0f};
+        const std::string shown = ctx.Text().Elide(status, std::max(11.0f, theme.text_small - 2.0f), label_rect.w,
+                                                   gfx::FONT_BOLD);
+        ctx.canvas->DrawText(shown, label_rect.x, label_rect.y, std::max(11.0f, theme.text_small - 2.0f), white,
+                             gfx::FONT_BOLD);
+        const gfx::Rect track{strip.x + 8.0f, strip.Bottom() - 12.0f, strip.w - 16.0f, 6.0f};
+        const float radius = track.h * 0.5f;
+        ctx.canvas->FillRect(track, white.WithAlpha(0.22f), radius);
+        ctx.canvas->PushClip(track);
+        if (download_anim_.Indeterminate()) {
+            const BarSpan span = ComputeIndeterminateSweep(download_anim_.SweepPhase());
+            const float sx = track.x + span.start * track.w;
+            const float sw = std::max(track.h, (span.end - span.start) * track.w);
+            if (span.alpha > 0.01f) {
+                const gfx::Rect pill{sx, track.y, sw, track.h};
+                ctx.canvas->FillRect(pill, white.WithAlpha(0.88f * span.alpha), radius);
+            }
+        } else {
+            const float frac = std::clamp(download_anim_.DisplayProgress(), 0.0f, 1.0f);
+            const float fill_w = frac > 0.001f ? std::max(track.h, track.w * frac) : 0.0f;
+            if (fill_w > 0.0f) {
+                const gfx::Rect fill{track.x, track.y, std::min(fill_w, track.w), track.h};
+                ctx.canvas->FillRect(fill, white, radius);
+                const BarSpan shimmer = ComputeShimmerBand(download_anim_.ShimmerPhase());
+                if (shimmer.alpha > 0.01f && fill.w > track.h * 1.2f) {
+                    ctx.canvas->PushClip(fill);
+                    const float sx = fill.x + shimmer.start * fill.w;
+                    const float sw = std::max(14.0f, (shimmer.end - shimmer.start) * fill.w);
+                    ctx.canvas->FillRect(gfx::Rect{sx, fill.y, sw, fill.h},
+                                         white.WithAlpha(0.55f * shimmer.alpha), radius);
+                    ctx.canvas->PopClip();
+                }
+            }
+        }
+        ctx.canvas->PopClip();
+        ctx.canvas->PopClip();
+    }
     const gfx::Rect caption{rect.x, image.Bottom() + 6, image_width, 24};
     DrawLine(ctx, caption, title, theme.text_small + 1, focused ? gfx::FONT_BOLD : gfx::FONT_REGULAR,
              focused ? theme.fg : theme.text_dim, false);
@@ -283,6 +379,9 @@ ui::Tile* AddGameTile(ui::Node* parent, const library::Entry& game, const GameTi
     }
     if (options.on_focus) {
         tile->on_focus = [game, fn = options.on_focus] { fn(game); };
+    }
+    if (options.on_created) {
+        options.on_created(tile, game);
     }
     return tile;
 }
@@ -313,5 +412,12 @@ ui::Node* AddGameGrid(ui::Node* parent, const std::vector<library::Entry>& games
     }
     return list;
 }
+
+DEN_REGISTER_TRIM([](bool aggressive) {
+    if (aggressive) {
+        ++BlurGeneration();
+        PendingBlurs().clear();
+    }
+});
 
 } // namespace den::app

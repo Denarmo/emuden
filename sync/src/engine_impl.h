@@ -88,13 +88,23 @@ public:
     JobPtr RefreshRemoteGames() override;
     std::vector<RemoteGame> RemoteGames() const override;
     JobPtr StartDownload(const RemoteGame& game) override;
+    JobPtr StartUploadGame(const std::string& system, const std::filesystem::path& local_file) override;
+    JobPtr StartDeleteRemoteGame(const RemoteGame& game) override;
+    void MarkLocalGameDeleted(const std::string& system, const std::string& name) override;
     Status DownloadGame(const std::string& provider, const std::vector<std::string>& paths,
                         const std::atomic<bool>* cancel) override;
+    using DownloadProgress = std::function<void(std::size_t file_index, std::size_t file_count,
+                                                const std::string& path, double done, double total)>;
+    Status DownloadGameWithProgress(const std::string& provider, const std::vector<std::string>& paths,
+                                    const std::atomic<bool>* cancel, const DownloadProgress& on_progress);
 
     Status RunOnce(const std::vector<std::string>& first_games, const std::atomic<bool>* cancel) override;
 
     std::uint64_t Revision() const override {
         return revision_.load();
+    }
+    std::uint64_t RemoteGamesRevision() const override {
+        return remote_games_revision_.load();
     }
     std::shared_ptr<plugins::SyncLink> Link() override;
     void Stop() override {
@@ -118,6 +128,10 @@ public:
         return config_.now();
     }
     void Touch() {
+        ++revision_;
+    }
+    void TouchRemoteGames() {
+        ++remote_games_revision_;
         ++revision_;
     }
     std::string RunningGame() const;
@@ -159,6 +173,7 @@ private:
 
     EngineConfig config_;
     std::atomic<std::uint64_t> revision_{1};
+    std::atomic<std::uint64_t> remote_games_revision_{1};
     std::atomic<bool> stop_{false};
     std::atomic<bool> run_cancel_{false}; // the current run's provider calls give up
     std::atomic<bool> games_pass_{false};

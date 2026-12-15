@@ -5,6 +5,8 @@
 #include <chrono>
 #include <format>
 #include <memory>
+#include <set>
+#include <thread>
 
 #include "den/app/games.h"
 #include "den/app/player.h"
@@ -53,7 +55,6 @@ void Create() {
     if (plugins::FeatureHost* host = FeatureHostSvc()) {
         host->SetSyncLink(EngineSlot()->Link());
     }
-    EngineSlot()->SyncNow(); // the app started
 }
 
 // After a game ended its saves, states and the picture of the moment it was left go up at
@@ -109,14 +110,65 @@ bool HoldQuit() {
 }
 
 void EveryFrame() {
+    static std::uint64_t last_library_rev = 0;
+    static std::size_t last_entry_count = 0;
+    static std::size_t last_system_count = 0;
+    static bool has_pending_library_sync = false;
+    static std::chrono::steady_clock::time_point pending_library_sync_at{};
+
+    const auto snapshot_library = [](std::size_t& entry_count, std::size_t& system_count) -> std::uint64_t {
+        if (Svc().library == nullptr) {
+            entry_count = 0;
+            system_count = 0;
+            return 0;
+        }
+        const std::uint64_t rev = Svc().library->Revision();
+        const std::vector<library::Entry> entries = Svc().library->Entries();
+        entry_count = entries.size();
+        std::set<std::string> systems;
+        for (const library::Entry& entry : entries) {
+            if (!entry.system.empty()) {
+                systems.insert(entry.system);
+            }
+        }
+        system_count = systems.size();
+        return rev;
+    };
+
     if (!EngineSlot()) {
         Create();
+        last_library_rev = snapshot_library(last_entry_count, last_system_count);
+        has_pending_library_sync = true;
+        pending_library_sync_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
     }
     const std::string game = RunningGame();
     static std::string previous;
     EngineSlot()->Pump(game);
     ShowSaving(!previous.empty() && game.empty() ? previous : std::string());
     previous = game;
+
+    // Trigger a debounced sync when newly registered console plugins (e.g. Switch 2) add games after startup.
+    if (Svc().library != nullptr) {
+        const std::uint64_t rev = Svc().library->Revision();
+        if (rev != last_library_rev) {
+            std::size_t entry_count = 0;
+            std::size_t system_count = 0;
+            last_library_rev = snapshot_library(entry_count, system_count);
+            if (entry_count > last_entry_count || system_count > last_system_count) {
+                has_pending_library_sync = true;
+                pending_library_sync_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+            }
+            last_entry_count = entry_count;
+            last_system_count = system_count;
+        }
+        if (has_pending_library_sync && std::chrono::steady_clock::now() >= pending_library_sync_at) {
+            has_pending_library_sync = false;
+            if (!EngineSlot()->Active().empty()) {
+                EngineSlot()->SyncNow();
+            }
+        }
+    }
+
     // Settings, Sync shows what a run changed once it is over.
     static bool was_running = false;
     const bool running = EngineSlot()->State().running;
@@ -134,11 +186,27 @@ sync::Engine* SyncSvc() {
     return EngineSlot().get();
 }
 
+void ShutdownSync() {
+    if (!EngineSlot()) {
+        return;
+    }
+    EngineSlot()->Stop();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    while (EngineSlot()->State().running && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (plugins::FeatureHost* host = FeatureHostSvc()) {
+        host->SetSyncLink({});
+    }
+    EngineSlot().reset();
+}
+
 std::string SyncTimeText(std::int64_t unix_time) {
     return unix_time <= 0 ? std::string("Never") : LastPlayedText(unix_time);
 }
 
 DEN_REGISTER_FRAME(EveryFrame);
 DEN_REGISTER_QUIT_HOLD(HoldQuit);
+DEN_REGISTER_SHUTDOWN(ShutdownSync);
 
 } // namespace den::app

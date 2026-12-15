@@ -170,6 +170,33 @@ TEST_CASE("level 0 reports the exit and books the play time") {
     CHECK(booked_seconds >= 1);
 }
 
+TEST_CASE("level 0 uses the install's argument template when no override setting is set") {
+    Fixture f;
+    const auto out = f.dir / "copied.nup";
+    engine::Install install;
+    install.source = "manifest";
+    install.level = 0;
+    const std::string comspec = GetEnv("ComSpec");
+    if (!comspec.empty()) {
+        install.executable = PathFromUtf8(comspec);
+        install.args = {"/c", "copy", "/y", "{content}", PathToUtf8(out)};
+    } else {
+        install.executable = "/bin/sh";
+        install.args = {"-c", "cp \"$1\" \"$2\"", "_", "{content}", PathToUtf8(out)};
+    }
+    engine::LaunchRequest request = f.Request();
+    request.install = install;
+    REQUIRE(f.host->Start(request));
+    const auto events = f.WaitForExit(10);
+    CHECK_FALSE(f.host->Running());
+    REQUIRE_FALSE(events.empty());
+    CHECK(events.back().type == engine::Event::Type::Exited);
+    CHECK(events.back().exit_code == 0);
+    const auto written = ReadTextFile(out);
+    REQUIRE(written);
+    CHECK(*written == "x");
+}
+
 TEST_CASE("stop ends an engine that does not close by itself") {
     Fixture f;
     f.UseShell("ping -n 60 127.0.0.1 >nul", "sleep 60");

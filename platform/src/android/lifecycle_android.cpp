@@ -13,6 +13,7 @@
 // side without it.
 
 #include <atomic>
+#include <malloc.h>
 
 #include <EGL/egl.h>
 #include <SDL3/SDL.h>
@@ -30,6 +31,15 @@ namespace {
 
 std::atomic<bool> g_hidden{false};  // SDL paused the window
 std::atomic<bool> g_stopped{false}; // the activity is stopped and not on its way back
+std::atomic<int> g_trim_request{0}; // 0 none, 1 moderate, 2 aggressive
+
+void RequestTrim(bool aggressive) {
+    const int want = aggressive ? 2 : 1;
+    int cur = g_trim_request.load(std::memory_order_relaxed);
+    while (cur < want &&
+           !g_trim_request.compare_exchange_weak(cur, want, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
 
 // Main thread only.
 EGLDisplay g_display = EGL_NO_DISPLAY;
@@ -39,8 +49,11 @@ bool g_buffer_tried = false;
 bool g_told = false;
 
 bool Watch(void*, SDL_Event* event) {
-    if (event->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+    if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+        RequestTrim(true);
+    } else if (event->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
         g_hidden = true;
+        RequestTrim(true);
     } else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
         g_hidden = false;
     }
@@ -138,6 +151,17 @@ void HapticTick() {
     }
 }
 
+TrimLevel TakeTrimRequest() {
+    const int level = g_trim_request.exchange(0, std::memory_order_acq_rel);
+    return level >= 2 ? TrimLevel::Aggressive : (level == 1 ? TrimLevel::Moderate : TrimLevel::None);
+}
+
+void TrimHeap() {
+#ifdef M_PURGE
+    mallopt(M_PURGE, 0);
+#endif
+}
+
 bool PrepareFrame() {
     const EGLContext current = eglGetCurrentContext();
     if (!g_hidden.load()) {
@@ -229,6 +253,11 @@ extern "C" {
 JNIEXPORT void JNICALL Java_io_github_denarmo_emuden_EmuDenActivity_nativeStopped(JNIEnv*, jclass,
                                                                                  jboolean stopped) {
     den::pal::g_stopped = stopped != JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_io_github_denarmo_emuden_EmuDenActivity_nativeTrimMemory(JNIEnv*, jclass,
+                                                                                    jboolean aggressive) {
+    den::pal::RequestTrim(aggressive != JNI_FALSE);
 }
 
 } // extern "C"

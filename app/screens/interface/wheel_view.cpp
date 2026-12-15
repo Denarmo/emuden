@@ -28,25 +28,33 @@ gfx::Color Mix(gfx::Color a, gfx::Color b, float t) {
 
 WheelView::Geometry WheelView::Measure() const {
     Geometry g;
-    g.half_h = rect.h * 0.5f;
     if (rect.w >= rect.h * 1.05f) {
+        g.half_h = rect.h * 0.5f;
         const float w = std::clamp(rect.w * 0.42f, 300.0f, 560.0f);
         g.wheel = gfx::Rect{spec_->wheel.left ? rect.x : rect.Right() - w, rect.y, w, rect.h};
         g.art = gfx::Rect{spec_->wheel.left ? rect.x + w : rect.x, rect.y, rect.w - w, rect.h}.Inset(20);
     } else {
-        g.wheel = rect;
-        g.art = rect;
-        g.behind = true;
+        // Vertical phone: clean 2-zone split — unobscured featured cover above, tactile curved wheel below.
+        const float art_h = std::clamp(rect.h * 0.40f, 130.0f, 260.0f);
+        g.art = gfx::Rect{rect.x + 8.0f, rect.y + 4.0f, std::max(40.0f, rect.w - 16.0f), art_h};
+        g.wheel = gfx::Rect{rect.x + 4.0f, g.art.Bottom() + 10.0f, std::max(40.0f, rect.w - 8.0f),
+                            std::max(100.0f, rect.Bottom() - (g.art.Bottom() + 10.0f))};
+        g.stacked = true;
+        g.half_h = g.wheel.h * 0.5f;
     }
     return g;
 }
 
 float WheelView::Pitch() const {
-    return std::max(24.0f, rect.h / static_cast<float>(spec_->wheel.names));
+    const Geometry g = Measure();
+    const float h = g.stacked ? g.wheel.h : rect.h;
+    const int shown_names = g.stacked ? std::min(spec_->wheel.names, 7) : spec_->wheel.names;
+    return std::max(28.0f, h / static_cast<float>(std::max(3, shown_names)));
 }
 
 float WheelView::NameSize() const {
-    return Theme().text_heading * 1.05f;
+    const bool portrait = rect.h > rect.w * 1.05f;
+    return portrait ? std::max(16.0f, Theme().text_heading * 0.92f) : Theme().text_heading * 1.05f;
 }
 
 float WheelView::Extent() const {
@@ -55,16 +63,17 @@ float WheelView::Extent() const {
 
 WheelView::Name WheelView::NameAt(const Geometry& g, ui::Context* ctx, std::size_t index) const {
     const float offset = static_cast<float>(index) - Place();
-    const layout::WheelSpot spot = layout::WheelAt(offset, spec_->wheel.names / 2, spec_->wheel.curve);
+    const int half_names = g.stacked ? std::min(spec_->wheel.names, 7) / 2 : spec_->wheel.names / 2;
+    const layout::WheelSpot spot = layout::WheelAt(offset, std::max(2, half_names), spec_->wheel.curve);
     Name name;
     name.size = NameSize() * spot.scale;
     name.alpha = spot.alpha;
     name.weight = std::max(0.0f, 1.0f - std::fabs(offset));
-    const float y = rect.CenterY() + spot.y * (g.half_h - Pitch() * 0.5f);
-    const float in = std::min(spot.x * g.half_h, g.wheel.w * 0.4f);
+    const float y = g.wheel.CenterY() + spot.y * (g.half_h - Pitch() * 0.5f);
+    const float in = std::min(spot.x * g.half_h, g.wheel.w * (g.stacked ? 0.22f : 0.4f));
     const float h = name.size * 1.8f;
     float x = g.wheel.x + 16, w = g.wheel.w - 32 - in;
-    if (g.behind) {
+    if (g.behind || g.stacked) {
         x += in * 0.5f;
     } else if (!spec_->wheel.left) {
         x += in;
@@ -74,7 +83,7 @@ WheelView::Name WheelView::NameAt(const Geometry& g, ui::Context* ctx, std::size
         gfx::Text& text = ctx != nullptr ? ctx->Text() : Svc().canvas->GetText();
         const float text_w = text.Measure(games_[index].name, name.size, gfx::FONT_BOLD) + 36;
         if (text_w < w) {
-            x = g.behind ? x + (w - text_w) * 0.5f : (spec_->wheel.left ? x + w - text_w : x);
+            x = (g.behind || g.stacked) ? x + (w - text_w) * 0.5f : (spec_->wheel.left ? x + w - text_w : x);
             w = text_w;
         }
     }
@@ -147,7 +156,17 @@ void WheelView::DrawContent(ui::Context& ctx) {
     gfx::Text& text = ctx.Text();
     const ui::Theme& theme = *ctx.theme;
 
-    if (g.behind) {
+    if (g.stacked) {
+        // Portrait top showcase card: unobscured art on the left, details on the right.
+        canvas.FillRect(g.art, theme.panel.WithAlpha(0.55f), theme.radius);
+        const gfx::Rect inner = g.art.Inset(12.0f);
+        const float art_w = std::min(inner.w * 0.44f, inner.h * std::max(aspect_, 0.72f));
+        DrawFeature(ctx, gfx::Rect{inner.x, inner.y, art_w, inner.h}, true);
+        const gfx::Rect text_r{inner.x + art_w + 14.0f, inner.y + 6.0f,
+                               std::max(40.0f, inner.w - art_w - 14.0f), inner.h - 6.0f};
+        DrawDetails(ctx, text_r, false, 2, std::max(18.0f, theme.text_heading));
+        canvas.FillRect(g.wheel, theme.page.WithAlpha(0.28f), theme.radius);
+    } else if (g.behind) {
         DrawFeature(ctx, g.art, false);
         canvas.FillRect(g.art, theme.page.WithAlpha(0.62f), theme.radius);
         launch_rect_ = {};
@@ -160,7 +179,7 @@ void WheelView::DrawContent(ui::Context& ctx) {
         canvas.FillRect(g.wheel, theme.page.WithAlpha(0.28f), theme.radius);
     }
 
-    canvas.PushClip(rect);
+    canvas.PushClip(g.stacked ? g.wheel : rect);
     const float place = Place();
     const int half = spec_->wheel.names / 2 + 2;
     const auto first = static_cast<std::size_t>(std::max(0.0f, std::floor(place) - static_cast<float>(half)));
@@ -178,7 +197,7 @@ void WheelView::DrawContent(ui::Context& ctx) {
         const std::string shown = text.Elide(games_[i].name, name.size, name.rect.w - 36, font);
         const float w = text.Measure(shown, name.size, font);
         float x = name.rect.x + 18;
-        if (g.behind) {
+        if (g.behind || g.stacked) {
             x = name.rect.CenterX() - w * 0.5f;
         } else if (spec_->wheel.left) {
             x = name.rect.Right() - 18 - w;

@@ -91,7 +91,7 @@
             android:name=".EngineMenuActivity"
             android:exported="false"
             android:taskAffinity="io.github.denarmo.emuden.overlay"
-            android:launchMode="singleInstance"
+            android:launchMode="singleTop"
             android:excludeFromRecents="true"
             android:resizeableActivity="true"
             android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"

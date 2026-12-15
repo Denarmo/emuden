@@ -30,6 +30,9 @@ public:
     gfx::Rect LaunchRect() const override;
     bool OnNav(input::Nav nav) override;
     bool WantsDrag(float x, float y) const override;
+    bool WantsSwipe(float x, float y) const override {
+        return WantsDrag(x, y);
+    }
     void DragTo(float x, float y) override;
 
 protected:
@@ -139,6 +142,7 @@ protected:
 private:
     struct Geometry {
         gfx::Rect list, art; // art empty when there is none
+        bool art_above = false;
         layout::Rows rows;
     };
     Geometry Measure() const;
@@ -165,7 +169,8 @@ protected:
 private:
     struct Geometry {
         gfx::Rect wheel, art;
-        bool behind = false; // a narrow screen: the art behind the names
+        bool behind = false; // legacy overlay mode (unused when split)
+        bool stacked = false; // portrait split: unobscured featured art above, wheel below
         float half_h = 1;
     };
     Geometry Measure() const;

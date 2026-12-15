@@ -433,4 +433,16 @@ std::vector<OptionInfo> LibretroCore::Options() const {
     return out;
 }
 
+void LibretroCore::SetVideoViewsAvailable(bool available) {
+    impl_->video_views_available = available;
+}
+
+bool LibretroCore::HasVideoViews() const {
+    return impl_->video_views_set;
+}
+
+const std::vector<VideoView>& LibretroCore::VideoViews() const {
+    return impl_->video_views;
+}
+
 } // namespace den::player

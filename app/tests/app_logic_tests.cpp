@@ -251,3 +251,27 @@ TEST_CASE("page widths: an opened Settings section has the rail's room for its t
     // A near-square handheld keeps the rows alone.
     CHECK_FALSE(SettingsSideBySide(LevelContentWidth(570, MARGIN)));
 }
+
+TEST_CASE("KnownOptions round-trips categories, help text, and value labels") {
+    KnownOption opt;
+    opt.key = "fulldex_display_mode";
+    opt.label = "Display Layout";
+    opt.fallback = "auto";
+    opt.values = {"auto", "single_wide", "dual_stacked"};
+    opt.category = "Display & Screens";
+    opt.help = "Auto adapts between 1-screen wide and 2-screen stacked.";
+    opt.value_labels = {"Automatic", "Single Screen (Wide)", "Dual Screen (Stacked)"};
+
+    const std::string json = WriteKnownOptions({opt});
+    const std::vector<KnownOption> parsed = ParseKnownOptions(json);
+    REQUIRE(parsed.size() == 1);
+    CHECK(parsed[0].key == opt.key);
+    CHECK(parsed[0].label == opt.label);
+    CHECK(parsed[0].fallback == opt.fallback);
+    CHECK(parsed[0].values == opt.values);
+    CHECK(parsed[0].category == opt.category);
+    CHECK(parsed[0].help == opt.help);
+    CHECK(parsed[0].value_labels == opt.value_labels);
+    CHECK(GlobalOptionKey("Pokemon FullDex", "fulldex_display_mode") ==
+          "core_options.pokemonfulldex.fulldex_display_mode");
+}

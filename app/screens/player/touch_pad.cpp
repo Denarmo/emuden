@@ -257,14 +257,18 @@ bool TouchPad::ShouldShow() const {
 void TouchPad::EnsureLayout(std::string_view system_id, const gfx::Rect& area, bool dual_screen,
                             bool can_fast_forward) {
     const Services::SafePadding safe = SafeMargins();
-    const bool same = system_id == system_id_ && area.x == last_area_.x && area.y == last_area_.y &&
-                      area.w == last_area_.w && area.h == last_area_.h && safe.left == safe_l_ &&
-                      safe.top == safe_t_ && safe.right == safe_r_ && safe.bottom == safe_b_ &&
+    const std::string skin_choice =
+        Svc().settings->GetString(TouchSkinSettingKey(system_id), "auto");
+    const bool same = system_id == system_id_ && skin_choice == last_skin_choice_ &&
+                      area.x == last_area_.x && area.y == last_area_.y && area.w == last_area_.w &&
+                      area.h == last_area_.h && safe.left == safe_l_ && safe.top == safe_t_ &&
+                      safe.right == safe_r_ && safe.bottom == safe_b_ &&
                       dual_screen == last_dual_ && can_fast_forward == last_ff_cap_;
     if (same) {
         return;
     }
     system_id_ = std::string(system_id);
+    last_skin_choice_ = skin_choice;
     last_area_ = area;
     safe_l_ = safe.left;
     safe_t_ = safe.top;
@@ -273,9 +277,36 @@ void TouchPad::EnsureLayout(std::string_view system_id, const gfx::Rect& area, b
     last_dual_ = dual_screen;
     last_ff_cap_ = can_fast_forward;
 
-    const TouchConsoleSpec& spec = TouchSpecForSystem(system_id_);
-    layout_ = LayoutTouchDeck(spec, {area, safe.left, safe.top, safe.right, safe.bottom, dual_screen,
-                                     can_fast_forward});
+    const TouchLayoutInput input{area, safe.left, safe.top, safe.right, safe.bottom, dual_screen,
+                                 can_fast_forward};
+
+    bool built_skin = false;
+    if (const auto chosen = ResolveActiveDeltaSkin(Svc().data_dir, system_id_, skin_choice)) {
+        if (!cached_skin_ || cached_skin_path_ != chosen->archive_path) {
+            if (auto loaded = LoadDeltaSkinPackage(chosen->archive_path, chosen->builtin)) {
+                cached_skin_ = std::move(*loaded);
+                cached_skin_path_ = chosen->archive_path;
+            } else {
+                cached_skin_.reset();
+                cached_skin_path_.clear();
+            }
+        }
+        if (cached_skin_) {
+            if (auto skin_layout =
+                    BuildDeltaSkinLayout(*cached_skin_, Svc().data_dir / "cache", input)) {
+                layout_ = std::move(*skin_layout);
+                built_skin = true;
+            }
+        }
+    } else {
+        cached_skin_.reset();
+        cached_skin_path_.clear();
+    }
+
+    if (!built_skin) {
+        const TouchConsoleSpec& spec = TouchSpecForSystem(system_id_);
+        layout_ = LayoutTouchDeck(spec, input);
+    }
     controller_.SetLayout(layout_);
 }
 
@@ -346,6 +377,8 @@ TouchPad::InputAction TouchPad::HandleEvent(const input::Event& event, float sca
     out.open_menu = step.utility == TouchController::UtilityHit::Menu;
     out.toggle_fast = step.utility == TouchController::UtilityHit::FastForward;
     out.swap_screens = step.utility == TouchController::UtilityHit::Swap;
+    out.quick_save = step.utility == TouchController::UtilityHit::QuickSave;
+    out.quick_load = step.utility == TouchController::UtilityHit::QuickLoad;
     return out;
 }
 
@@ -354,6 +387,14 @@ void TouchPad::DrawShell(ui::Context& ctx) const {
         return;
     }
     gfx::Canvas& canvas = *ctx.canvas;
+    if (layout_.has_skin) {
+        if (!layout_.skin_translucent) {
+            // Fill backdrop behind opaque portrait .deltaskin (e.g. extra-tall 21:9 screens).
+            canvas.FillRect(layout_.bezel_rect, layout_.bezel_bg);
+            canvas.FillRect(layout_.deck_rect, layout_.shell_bg);
+        }
+        return;
+    }
     const gfx::Rect& bezel = layout_.bezel_rect;
     const gfx::Rect& deck = layout_.deck_rect;
 
@@ -413,6 +454,77 @@ void TouchPad::DrawControls(ui::Context& ctx, bool black_frame) const {
     gfx::Canvas& canvas = *ctx.canvas;
     const float setting_alpha =
         std::clamp(static_cast<float>(Svc().settings->GetNumber(TOUCH_OPACITY_KEY, 0.78)), 0.2f, 1.0f);
+
+    if (layout_.has_skin) {
+        const float skin_alpha = layout_.skin_translucent ? setting_alpha : 1.0f;
+        const auto tint_a = static_cast<std::uint8_t>(std::clamp(skin_alpha * 255.0f, 0.0f, 255.0f));
+        const gfx::Texture skin_tex = Svc().textures->Get(layout_.skin_image_path, 2048);
+        if (skin_tex) {
+            canvas.DrawImage(layout_.skin_image_rect, skin_tex, gfx::Color{255, 255, 255, tint_a});
+        }
+
+        // Floating thumbstick cap images (or fallback circles).
+        const auto draw_skin_stick = [&](const PlacedStick& st, const std::string& thumb_path,
+                                         float tw, float th, float ox, float oy) {
+            if (st.style == StickStyle::None || st.well_r <= 0.0f) {
+                return;
+            }
+            const float travel = st.well_r * 0.62f;
+            const float px = st.cx + ox * travel;
+            const float py = st.cy + oy * travel;
+            const gfx::Texture cap = thumb_path.empty() ? gfx::Texture{} : Svc().textures->Get(thumb_path, 512);
+            if (cap && tw > 4.0f && th > 4.0f) {
+                canvas.DrawImage({px - tw * 0.5f, py - th * 0.5f, tw, th}, cap,
+                                 gfx::Color{255, 255, 255, tint_a});
+            } else {
+                DrawStickControl(canvas, st, ox, oy, skin_alpha);
+            }
+        };
+        const auto [lx, ly] = controller_.StickOffset(false);
+        draw_skin_stick(layout_.left_stick, layout_.left_stick_thumb_path, layout_.left_stick_thumb_w,
+                        layout_.left_stick_thumb_h, lx, ly);
+        const auto [rx, ry] = controller_.StickOffset(true);
+        draw_skin_stick(layout_.right_stick, layout_.right_stick_thumb_path,
+                        layout_.right_stick_thumb_w, layout_.right_stick_thumb_h, rx, ry);
+
+        // Tactile press glow feedback for D-pads and buttons on top of the .deltaskin artwork.
+        const auto draw_dpad_glow = [&](const PlacedDPad& pad, std::uint8_t mask) {
+            if (pad.style == DPadStyle::None || mask == 0 || pad.radius <= 0.0f) {
+                return;
+            }
+            const float r = pad.radius;
+            const float pw = r * 0.42f;
+            const float shift = r * 0.54f;
+            const gfx::Color glow{255, 255, 255, static_cast<std::uint8_t>(92 * skin_alpha)};
+            if (mask & 1u) canvas.FillRect({pad.cx - pw * 0.5f, pad.cy - shift - pw * 0.5f, pw, pw}, glow, 6.0f);
+            if (mask & 2u) canvas.FillRect({pad.cx - pw * 0.5f, pad.cy + shift - pw * 0.5f, pw, pw}, glow, 6.0f);
+            if (mask & 4u) canvas.FillRect({pad.cx - shift - pw * 0.5f, pad.cy - pw * 0.5f, pw, pw}, glow, 6.0f);
+            if (mask & 8u) canvas.FillRect({pad.cx + shift - pw * 0.5f, pad.cy - pw * 0.5f, pw, pw}, glow, 6.0f);
+        };
+        draw_dpad_glow(layout_.left_dpad, controller_.DPadMask(false));
+        draw_dpad_glow(layout_.right_dpad, controller_.DPadMask(true));
+
+        for (std::size_t i = 0; i < layout_.buttons.size(); ++i) {
+            const PlacedButton& b = layout_.buttons[i];
+            if (b.id == "util.menu" && b.fill.a > 120) {
+                // Injected fallback MENU pill for third-party skins without a menu item.
+                DrawActionButton(ctx, b, controller_.ButtonDown(i), false, 0.90f);
+                continue;
+            }
+            const bool down = controller_.ButtonDown(i);
+            const bool hl = fast_forward_ && b.kind == TouchTargetKind::UtilityFastForward;
+            if (!down && !hl) {
+                continue;
+            }
+            const float rad = b.shape == ButtonShape::Circle ? std::min(b.rect.w, b.rect.h) * 0.5f
+                                                             : std::min(b.rect.h * 0.5f, 10.0f);
+            const gfx::Color overlay = hl ? gfx::Color{76, 156, 255, 115} : gfx::Color{255, 255, 255, 95};
+            canvas.FillRect(b.rect, overlay, rad);
+            canvas.StrokeRect(b.rect, gfx::Color{255, 255, 255, 165}, 2.0f, rad);
+        }
+        return;
+    }
+
     const float alpha = layout_.portrait ? std::max(0.88f, setting_alpha) : setting_alpha;
 
     DrawDPadControl(canvas, layout_.left_dpad, controller_.DPadMask(false), alpha);
@@ -442,9 +554,11 @@ std::string TouchPad::Json() const {
         return std::format("\"{}\":{{\"x\":{:.1f},\"y\":{:.1f},\"w\":{:.1f},\"h\":{:.1f}}}",
                            key, r.x, r.y, r.w, r.h);
     };
-    return std::format("{{\"visible\":{},\"portrait\":{},\"system\":\"{}\",{},{},\"fingers\":{},\"buttons\":[{}]}}",
-                       visible_, layout_.portrait, layout_.system_id, box_json("game_room", layout_.game_room),
-                       box_json("left_dpad", layout_.left_dpad.bounds), controller_.ActiveFingerCount(), btns);
+    return std::format(
+        "{{\"visible\":{},\"portrait\":{},\"system\":\"{}\",\"skin\":\"{}\",{},{},\"fingers\":{},\"buttons\":[{}]}}",
+        visible_, layout_.portrait, layout_.system_id, layout_.skin_id,
+        box_json("game_room", layout_.game_room), box_json("left_dpad", layout_.left_dpad.bounds),
+        controller_.ActiveFingerCount(), btns);
 }
 
 ui::RowSpec TouchModeRow() {
@@ -467,6 +581,20 @@ std::vector<ui::RowSpec> TouchSettingRows() {
         TOUCH_HAPTICS_KEY, "Touch vibration",
         [] { return Svc().settings->GetBool(TOUCH_HAPTICS_KEY, true); },
         [](bool on) { Svc().settings->SetBool(TOUCH_HAPTICS_KEY, on); }));
+    ui::RowSpec skins = ValueRow(
+        "touch.skins", "Touch controller skins (.deltaskin)",
+        [] {
+            const auto all = ListDeltaSkins(Svc().data_dir);
+            int custom = 0;
+            for (const DeltaSkinInfo& s : all) {
+                if (!s.builtin) ++custom;
+            }
+            return custom > 0 ? std::format("{} built-in · {} imported", static_cast<int>(all.size()) - custom, custom)
+                              : std::format("{} built-in", all.size());
+        },
+        [] { Svc().stage->Push("touch_skins"); });
+    skins.description = "Choose per-console skins, import .deltaskin files, or browse online providers";
+    rows.push_back(std::move(skins));
     return rows;
 }
 

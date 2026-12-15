@@ -8,6 +8,7 @@
 #include <map>
 
 #include "den/app/app.h"
+#include "den/app/registry.h"
 #include "den/gfx/canvas.h"
 #include "den/gfx/text.h"
 #include "den/platform/pal.h"
@@ -132,5 +133,20 @@ void PictureCard::DrawContent(ui::Context& ctx) {
     const gfx::Rect caption{rect.x, area.Bottom(), rect.w, CAPTION};
     Centred(ctx, caption, name_, theme.text_body, in_use_ ? gfx::FONT_BOLD : gfx::FONT_REGULAR, theme.fg);
 }
+
+DEN_REGISTER_TRIM([](bool aggressive) {
+    if (!aggressive) {
+        return;
+    }
+    Previews& p = Store();
+    if (Svc().device) {
+        for (auto& [preset, texture] : p.textures) {
+            Svc().device->DestroyTexture(texture);
+        }
+    }
+    p.textures.clear();
+    p.stale.clear();
+    p.drop_all = false;
+});
 
 } // namespace den::app

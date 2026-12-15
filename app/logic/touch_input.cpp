@@ -28,6 +28,10 @@ TouchController::UtilityHit UtilityForKind(TouchTargetKind kind) {
         return TouchController::UtilityHit::FastForward;
     case TouchTargetKind::UtilitySwap:
         return TouchController::UtilityHit::Swap;
+    case TouchTargetKind::UtilityQuickSave:
+        return TouchController::UtilityHit::QuickSave;
+    case TouchTargetKind::UtilityQuickLoad:
+        return TouchController::UtilityHit::QuickLoad;
     default:
         return TouchController::UtilityHit::None;
     }
@@ -116,7 +120,10 @@ int TouchController::HitDirectButton(float x, float y, bool include_utility) con
         if (b.face_roll || (!include_utility && is_util)) {
             continue;
         }
-        if (b.rect.Inset(-DIRECT_SLOP).Contains(x, y)) {
+        const gfx::Rect hit = (b.hit_rect.w > 0.0f && b.hit_rect.h > 0.0f)
+                                  ? b.hit_rect
+                                  : b.rect.Inset(-DIRECT_SLOP);
+        if (hit.Contains(x, y)) {
             return static_cast<int>(i);
         }
     }
@@ -130,7 +137,11 @@ std::vector<int> TouchController::HitFaceCluster(float x, float y) const {
         if (!b.face_roll) {
             continue;
         }
-        if (b.shape == ButtonShape::Circle) {
+        if (b.hit_rect.w > 0.0f && b.hit_rect.h > 0.0f) {
+            if (b.hit_rect.Contains(x, y)) {
+                hits.push_back(static_cast<int>(i));
+            }
+        } else if (b.shape == ButtonShape::Circle) {
             const float r = std::max(b.rect.w, b.rect.h) * 0.56f;
             if (std::hypot(x - b.rect.CenterX(), y - b.rect.CenterY()) <= r) {
                 hits.push_back(static_cast<int>(i));
@@ -170,7 +181,13 @@ TouchController::StepResult TouchController::FingerDown(std::uint64_t finger, fl
     }
 
     auto try_stick = [&](const PlacedStick& s, bool right_side) -> bool {
-        if (s.style == StickStyle::None || std::hypot(x - s.cx, y - s.cy) > s.well_r * STICK_HIT_FACTOR) {
+        if (s.style == StickStyle::None) {
+            return false;
+        }
+        const bool hit = (s.hit_rect.w > 0.0f && s.hit_rect.h > 0.0f)
+                             ? s.hit_rect.Contains(x, y)
+                             : (std::hypot(x - s.cx, y - s.cy) <= s.well_r * STICK_HIT_FACTOR);
+        if (!hit) {
             return false;
         }
         ActiveFinger entry;
@@ -189,7 +206,13 @@ TouchController::StepResult TouchController::FingerDown(std::uint64_t finger, fl
     }
 
     auto try_dpad = [&](const PlacedDPad& d, bool right_side) -> bool {
-        if (d.style == DPadStyle::None || std::hypot(x - d.cx, y - d.cy) > d.radius * DPAD_HIT_FACTOR) {
+        if (d.style == DPadStyle::None) {
+            return false;
+        }
+        const bool hit = (d.hit_rect.w > 0.0f && d.hit_rect.h > 0.0f)
+                             ? d.hit_rect.Contains(x, y)
+                             : (std::hypot(x - d.cx, y - d.cy) <= d.radius * DPAD_HIT_FACTOR);
+        if (!hit) {
             return false;
         }
         ActiveFinger entry;
@@ -222,8 +245,16 @@ TouchController::StepResult TouchController::FingerMove(std::uint64_t finger, fl
         break;
     case CaptureKind::Button: {
         const auto idx = static_cast<std::size_t>(it->primary_index);
-        if (idx < layout_.buttons.size() && layout_.buttons[idx].rect.Inset(-DIRECT_SLOP * 2.0f).Contains(x, y)) {
-            it->cluster_indices = {it->primary_index};
+        if (idx < layout_.buttons.size()) {
+            const PlacedButton& btn = layout_.buttons[idx];
+            const gfx::Rect hit = (btn.hit_rect.w > 0.0f && btn.hit_rect.h > 0.0f)
+                                      ? btn.hit_rect.Inset(-DIRECT_SLOP)
+                                      : btn.rect.Inset(-DIRECT_SLOP * 2.0f);
+            if (hit.Contains(x, y)) {
+                it->cluster_indices = {it->primary_index};
+            } else {
+                it->cluster_indices.clear();
+            }
         } else {
             it->cluster_indices.clear();
         }

@@ -10,7 +10,9 @@
 #include "den/app/boot.h"
 #include "den/app/interfaces.h"
 #include "den/app/shelf_parts.h"
+#include "den/base/files.h"
 #include "den/gfx/canvas.h"
+#include "object_build.h"
 
 namespace den::app {
 
@@ -20,6 +22,7 @@ constexpr float PI = 3.14159265f;
 constexpr float CAMERA_PITCH = 0.058f;       // ~3.3 deg elevated camera so top flaps & ridges catch softbox light
 constexpr float CART_SHOWCASE_YAW = 0.21f;   // ~12 deg showcase turn for cartridge standing before its box
 constexpr float DISC_SHOWCASE_YAW = 0.17f;   // ~10 deg showcase turn for sliding disc edge & diffraction gleam
+constexpr float MANUAL_SHOWCASE_YAW = -0.14f; // ~-8 deg gentle angle for manual booklet tucked behind the box
 constexpr float PUSH_BACK = 0.45f;           // how far side objects stand behind, in object heights
 constexpr float REFLECTION_SHARE = 0.48f;    // of the object's height shows in the glass shelf reflection
 constexpr float REFLECTION_BLUR = 3.8f;      // progressive blur radius (logical px) on frosted glass floor
@@ -92,10 +95,20 @@ const GameObject* ObjectShelf::BoxAt(std::size_t index) const {
 }
 
 float ObjectShelf::ObjectHeight() const {
+    const bool portrait = rect.h > rect.w * 1.05f;
+    if (portrait) {
+        return std::max(110.0f, std::min(rect.h * 0.62f, rect.w * 0.72f));
+    }
     return std::max(40.0f, std::min(rect.h * spec_->cover_height, rect.w * 0.3f));
 }
 
 float ObjectShelf::Floor() const {
+    const bool portrait = rect.h > rect.w * 1.05f;
+    if (portrait) {
+        const float h = ObjectHeight();
+        const float centered = rect.y + (rect.h - h * (1.0f + REFLECTION_SHARE * 0.50f)) * 0.5f + h;
+        return std::clamp(centered, rect.y + h + 8.0f, std::max(rect.y + h + 8.0f, rect.Bottom() - 24.0f));
+    }
     return rect.y + rect.h * 0.06f + spec_->bob + ObjectHeight();
 }
 
@@ -105,6 +118,100 @@ ShelfPiece ObjectShelf::CartPiece(const Placed& p) {
 
 ShelfPiece ObjectShelf::BoxPiece(const Placed& p) {
     return BoxPieceOf(p.height, *p.object);
+}
+
+ShelfPiece ObjectShelf::ManualPiece(const Placed& p, float manual_aspect) {
+    const float mh = p.height * 0.90f;
+    if (p.box != nullptr) {
+        const ShelfPiece bp = BoxPiece(p);
+        const float box_w = bp.height * p.box->aspect;
+        const float box_d = bp.height * p.box->depth;
+        return {
+            bp.dx + box_w * 0.26f,
+            bp.dz - box_d * 0.5f - mh * 0.065f,
+            mh,
+        };
+    }
+    const float obj_w = p.height * p.object->aspect;
+    const float obj_d = p.height * p.object->depth;
+    const float peek = std::max(obj_w * 0.28f, mh * manual_aspect * 0.24f);
+    return {
+        peek,
+        -obj_d * 0.5f - mh * 0.065f,
+        mh,
+    };
+}
+
+const library::LocalManual* ObjectShelf::ManualAt(std::size_t index) const {
+    if (index >= games_.size()) {
+        return nullptr;
+    }
+    const std::uint64_t rev = library::ManualsRevision();
+    if (rev != manuals_rev_) {
+        manuals_.clear();
+        thumb_jobs_.clear();
+        manuals_rev_ = rev;
+    }
+    const library::Entry& game = games_[index];
+    auto it = manuals_.find(game.id);
+    if (it == manuals_.end()) {
+        it = manuals_.emplace(game.id, library::FindLocalManual(Svc().data_dir, game)).first;
+    }
+    if (!it->second.has_value()) {
+        return nullptr;
+    }
+    library::LocalManual& m = *it->second;
+    if (m.cover_path.empty() && Svc().jobs != nullptr && thumb_jobs_.insert(game.id).second) {
+        const std::filesystem::path data_dir = Svc().data_dir;
+        const library::LocalManual copy = m;
+        Svc().jobs->Run("manual cover", [data_dir, copy](Job&) {
+            library::EnsureManualCoverThumbnail(data_dir, copy);
+            return Status{};
+        });
+    } else if (m.cover_path.empty()) {
+        const std::filesystem::path expected =
+            Svc().data_dir / "cache" / "manuals" / (game.id + "_cover.png");
+        if (IsRegularFile(expected)) {
+            m.cover_path = expected;
+        }
+    }
+    return &m;
+}
+
+const gfx::Mesh3D& ObjectShelf::ManualMesh(float aspect) const {
+    const float clamped = std::clamp(aspect, 0.48f, 1.35f);
+    const int key = static_cast<int>(std::lround(clamped * 100.0f));
+    auto it = manual_meshes_.find(key);
+    if (it != manual_meshes_.end()) {
+        return *it->second;
+    }
+    std::vector<gfx::MeshVertex> verts;
+    BuildManualBooklet(verts, clamped, 0.036f);
+    auto mesh = std::make_unique<gfx::Mesh3D>();
+    mesh->Set(verts);
+    const gfx::Mesh3D& ref = *mesh;
+    manual_meshes_.emplace(key, std::move(mesh));
+    return ref;
+}
+
+gfx::Material ObjectShelf::ManualMaterialFor(ui::Context& ctx, const Placed& p,
+                                             const library::LocalManual& manual) const {
+    const library::Entry& game = games_[p.index];
+    gfx::Material m;
+    m.shell = gfx::Color{238, 234, 224, 255};
+    m.light = p.light;
+    m.env_tint = p.console_color;
+    m.env_strength = 0.22f;
+    std::string cov_path = manual.cover_path.empty() ? std::string() : PathToUtf8(manual.cover_path);
+    if (cov_path.empty()) {
+        cov_path = game.cover;
+    }
+    if (!cov_path.empty()) {
+        m.cover = ctx.textures->Get(cov_path, 512);
+    }
+    m.label_uv = {0, 0, 1, 1};
+    m.spine_uv = {0, 0, 0.05f, 1};
+    return m;
 }
 
 void ObjectShelf::OnGamesSet() {
@@ -120,7 +227,9 @@ ObjectShelf::Placed ObjectShelf::Place(std::size_t index, float time) const {
     const GameObject* box = BoxAt(index);
     const ConsoleMeta& meta = ConsoleFor(games_[index].system);
     const float footprint = Footprint(object, box);
-    const float h_main = std::min(ObjectHeight(), rect.w * 0.26f / footprint);
+    const bool portrait = rect.h > rect.w * 1.05f;
+    const float h_main =
+        std::min(ObjectHeight(), rect.w * (portrait ? 0.68f : 0.26f) / std::max(0.55f, footprint));
     const float offset = static_cast<float>(index) - pos_;
     const float a = std::fabs(offset), side = offset < 0 ? -1.0f : 1.0f;
     const float weight = std::max(0.0f, 1.0f - a);
@@ -128,8 +237,9 @@ ObjectShelf::Placed ObjectShelf::Place(std::size_t index, float time) const {
     const float scale = spec_->side_scale + (1 - spec_->side_scale) * weight;
     const float h = h_main * scale;
     const float w_main = h_main * footprint, w_side = h_main * spec_->side_scale * 0.8f;
-    const float near = w_main * 0.5f + spec_->spacing + w_side * 0.62f;
-    const float step = w_side * 0.55f + spec_->spacing * 0.5f;
+    const float item_gap = portrait ? std::min(spec_->spacing, 18.0f) : spec_->spacing;
+    const float near = w_main * 0.5f + item_gap + w_side * (portrait ? 0.48f : 0.62f);
+    const float step = w_side * 0.55f + item_gap * 0.5f;
     const float distance = a <= 1 ? a * near : near + (a - 1) * step;
 
     Placed p{index,
@@ -183,8 +293,52 @@ gfx::Rect ObjectShelf::SelectedHitRect() const {
     return gfx::Rect{proj.x - w * 0.55f, proj.y - h * 1.04f, w * 1.15f, h * 1.08f};
 }
 
+gfx::Rect ObjectShelf::SelectedManualHitRect() const {
+    if (games_.empty()) {
+        return {};
+    }
+    const library::LocalManual* manual = ManualAt(index_);
+    if (!manual) {
+        return {};
+    }
+    const Placed p = Place(index_, static_cast<float>(time_));
+    const ShelfPiece mp = ManualPiece(p, manual->aspect);
+    const float cy = std::cos(p.yaw), sy = std::sin(p.yaw);
+    const float wx = p.x + mp.dx * cy + mp.dz * sy;
+    const float wz = p.z - mp.dx * sy + mp.dz * cy;
+    const gfx::ProjectedPoint proj =
+        gfx::Renderer3D::Project(view_w_, view_h_, wx, p.y, wz, CAMERA_PITCH, Floor());
+    const float h = mp.height * proj.scale;
+    const float w = h * std::clamp(manual->aspect, 0.48f, 1.35f);
+    return gfx::Rect{proj.x - w * 0.5f, proj.y - h, w, h};
+}
+
 bool ObjectShelf::WantsDrag(float x, float y) const {
-    return !games_.empty() && rect.Contains(x, y) && !SelectedHitRect().Contains(x, y);
+    if (games_.empty() || !rect.Contains(x, y)) {
+        return false;
+    }
+    // Tapping the peeking manual behind the box (outside the front box hit rect) opens it!
+    const gfx::Rect man_r = SelectedManualHitRect();
+    if (man_r.w > 0 && man_r.Contains(x, y) && !SelectedHitRect().Contains(x, y)) {
+        return true;
+    }
+    return !SelectedHitRect().Contains(x, y);
+}
+
+void ObjectShelf::DragTo(float x, float y) {
+    // A tap on the peeking manual behind the box opens the 3D manual reader directly.
+    if (ticks_ - drag_tick_ > 2 && !games_.empty() && !Launching()) {
+        const gfx::Rect man_r = SelectedManualHitRect();
+        if (man_r.w > 0 && man_r.Contains(x, y) && !SelectedHitRect().Contains(x, y)) {
+            if (Svc().stage && Svc().stage->HasRoute("manual") &&
+                Svc().library->Find(games_[index_].id)) {
+                Svc().stage->Push("manual", {{"id", games_[index_].id}});
+                drag_tick_ = ticks_;
+                return;
+            }
+        }
+    }
+    CoverCarousel::DragTo(x, y);
 }
 
 bool ObjectShelf::WantsOrbit(float x, float y) const {
@@ -381,6 +535,11 @@ void ObjectShelf::DrawContent(ui::Context& ctx) {
         if (p.box != nullptr) {
             renderer->Draw(p.box->Mesh(), place * model(p, BoxPiece(p), 0.0f), MaterialFor(ctx, p, true), mirrored);
         }
+        if (const library::LocalManual* manual = ManualAt(p.index)) {
+            const ShelfPiece mp = ManualPiece(p, manual->aspect);
+            renderer->Draw(ManualMesh(manual->aspect), place * model(p, mp, MANUAL_SHOWCASE_YAW),
+                           ManualMaterialFor(ctx, p, *manual), mirrored);
+        }
         if (disc != nullptr) {
             if (const gfx::Mesh3D* shell = p.object->UmdMesh()) {
                 renderer->Draw(*shell, at, d, mirrored);
@@ -452,6 +611,13 @@ void ObjectShelf::DrawContent(ui::Context& ctx) {
                          p.yaw + CART_SHOWCASE_YAW, p.light, lift);
         } else {
             draw_contact(p.x, p.z, p.height * p.object->aspect, p.height * p.object->depth, p.yaw, p.light, lift);
+        }
+        if (const library::LocalManual* manual = ManualAt(p.index)) {
+            const ShelfPiece mp = ManualPiece(p, manual->aspect);
+            const float mx = p.x + mp.dx * cy + mp.dz * sy;
+            const float mz = p.z - mp.dx * sy + mp.dz * cy;
+            draw_contact(mx, mz, mp.height * manual->aspect, mp.height * 0.038f, p.yaw + MANUAL_SHOWCASE_YAW,
+                         p.light, lift);
         }
     }
 

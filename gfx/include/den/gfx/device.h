@@ -36,6 +36,7 @@ public:
     void UpdateTexture(const Texture& texture, int x, int y, int width, int height,
                        PixelFormat format, const void* pixels);
     void DestroyTexture(Texture& texture);
+    void Flush();
 
     void BeginFrame(int width, int height, Color clear);
     /// The back buffer as tightly packed RGBA rows, top row first.

@@ -140,6 +140,10 @@ std::vector<QuickAction> CompanionPlay::MakeActions(const player::Snapshot& snap
             controls.rows.push_back(ActionRow(controls.node_id, controls.label, controls.run));
             out.push_back(Make("options", "companion.quick.options", "Core options", Kind::Section, PlayerPage("options")));
             out.push_back(Make("buttons", "companion.quick.buttons", "Buttons", Kind::Section, PlayerPage("buttons")));
+        } else if (snapshot.can_options) {
+            QuickAction& options = out.emplace_back(Make("options", "companion.quick.options", "Engine settings",
+                                                         Kind::Section, PlayerPage("options")));
+            options.rows.push_back(ActionRow(options.node_id, options.label, options.run));
         }
         if (snapshot.can_cheats) {
             QuickAction& cheats = out.emplace_back(Make("cheats", "companion.section.cheats", "Cheats", Kind::Section,

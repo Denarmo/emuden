@@ -30,6 +30,17 @@ bool Hidden(const std::string& name) {
     return name.empty() || name[0] == '.' || name[0] == '$';
 }
 
+std::string PlaceLabel(const fs::path& place) {
+    const std::string utf8 = PathToUtf8(place);
+    if (utf8 == "/storage/emulated/0") {
+        return "Internal storage  (" + utf8 + ")";
+    }
+    if (utf8.starts_with("/storage/") && utf8 != "/storage/self") {
+        return "SD card  (" + utf8 + ")";
+    }
+    return utf8;
+}
+
 class PickerPage final : public ui::Page {
 public:
     PickerPage() : request_(g_request) {
@@ -49,7 +60,7 @@ public:
 
         if (current_.empty()) {
             for (const fs::path& place : pal::StorageRoots()) {
-                AddFolder(list, place, PathToUtf8(place));
+                AddFolder(list, place, PlaceLabel(place), PathToUtf8(place));
             }
             return;
         }
@@ -124,9 +135,10 @@ private:
         return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
     }
 
-    void AddFolder(ui::Node* list, const fs::path& folder, const std::string& name) {
-        auto* button = list->Emplace<ui::Button>(name);
-        button->id = "picker.dir." + name;
+    void AddFolder(ui::Node* list, const fs::path& folder, const std::string& label_text,
+                   const std::string& id_suffix = {}) {
+        auto* button = list->Emplace<ui::Button>(label_text);
+        button->id = "picker.dir." + (id_suffix.empty() ? label_text : id_suffix);
         button->centered = false;
         button->on_activate = [this, folder] {
             current_ = folder;
@@ -136,7 +148,17 @@ private:
 
     void Up() {
         const fs::path parent = current_.parent_path();
-        current_ = parent == current_ ? fs::path() : parent;
+        if (parent == current_) {
+            current_.clear();
+        } else {
+            const std::string cur_norm = PathToUtf8(current_.lexically_normal());
+            const std::vector<fs::path> roots = pal::StorageRoots();
+            const bool is_storage_mount =
+                std::any_of(roots.begin(), roots.end(),
+                            [&](const fs::path& r) { return PathToUtf8(r.lexically_normal()) == cur_norm; }) &&
+                ListDirectory(parent).empty();
+            current_ = is_storage_mount ? fs::path() : parent;
+        }
         Rebuild(false);
     }
 

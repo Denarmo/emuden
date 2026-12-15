@@ -13,6 +13,7 @@
 
 #include "den/library/library.h"
 #include "den/ui/widgets.h"
+#include "engine_loading.h"
 
 namespace den::app {
 
@@ -74,6 +75,7 @@ struct GameTileOptions {
     float w = COVER_W, h = COVER_H;
     std::function<void(const library::Entry&)> on_activate;
     std::function<void(const library::Entry&)> on_focus;
+    std::function<void(class GameTile*, const library::Entry&)> on_created;
 };
 
 /// A tile for a game: the cover is shown whole; a placeholder cover gets the game's name
@@ -82,10 +84,25 @@ class GameTile final : public ui::Tile {
 public:
     using ui::Tile::Tile;
     bool overlay_title = false;
-    bool hack = false; // a ROM hack (IsHackGame): the HACK sticker is drawn on its cover
+    bool hack = false;   // a ROM hack (IsHackGame): the HACK sticker is drawn on its cover
+    bool online = false; // in the user's sync library, not downloaded here yet
+    std::uint64_t online_size = 0;
+
+    void SetDownloadState(bool dl, bool queued, bool cancelling, float progress);
+    bool IsDownloading() const {
+        return downloading_;
+    }
 
 protected:
+    void OnTick(ui::Context& ctx) override;
     void DrawContent(ui::Context& ctx) override;
+
+private:
+    bool downloading_ = false;
+    bool queued_ = false;
+    bool cancelling_ = false;
+    float download_progress_ = -1.0f;
+    LoadingProgressAnim download_anim_;
 };
 
 ui::Tile* AddGameTile(ui::Node* parent, const library::Entry& game, const GameTileOptions& options);

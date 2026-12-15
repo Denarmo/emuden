@@ -1,0 +1,1647 @@
+// SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Unit tests for EmuDEN's Artemis PC Streaming engine:
+// - Adaptive internet-quality tier selection across LAN / Wi-Fi / WAN / Constrained / Cellular
+// - Mid-stream GCC/AIMD congestion control (cut on loss/RTT spike, decode guard, IDR cooldown, ramp-up)
+// - Artemis Warp vs Balanced vs Smooth frame pacing and stale-frame drop latency stats
+// - GF(256) multi-shard Cauchy FEC encoding, packet reordering, erasure recovery, and NACK/IDR triggers
+// - Moonlight / Sunshine / Apollo XML parsing, Apollo virtual display launch URLs, RTSP/SDP, mDNS
+// - Gamepad/mouse/keyboard/rumble packet codec and Artemis Natural trackpad acceleration
+// - .artemis host profile JSON serialization and ECP Level 2 session handshake
+
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "den/base/files.h"
+#include "den/base/hash.h"
+#include "den/base/json.h"
+#include "den/platform/artemis_crypto.h"
+#include "den/platform/net.h"
+#include "den/platform/pal.h"
+#include "den/streaming/artemis_ecp.h"
+#include "den/streaming/fec_reassembler.h"
+#include "den/streaming/frame_pacer.h"
+#include "den/streaming/moonlight_protocol.h"
+#include "den/streaming/network_quality.h"
+#include "den/streaming/stream_session.h"
+#include "den/streaming/types.h"
+
+using Catch::Approx;
+using namespace den::streaming;
+
+namespace {
+
+NetworkMetrics MakeMetrics(double min_rtt, double jitter, double loss, double mbps, bool lan) {
+    NetworkMetrics m;
+    m.min_rtt_ms = min_rtt;
+    m.avg_rtt_ms = min_rtt + jitter * 0.5;
+    m.p95_rtt_ms = min_rtt + jitter * 1.5;
+    m.jitter_ms = jitter;
+    m.packet_loss_pct = loss;
+    m.estimated_mbps = mbps;
+    m.samples_sent = 10;
+    m.samples_received = static_cast<int>(std::lround(10.0 * (1.0 - loss / 100.0)));
+    m.is_lan = lan;
+    m.probe_succeeded = true;
+    return m;
+}
+
+ClientCapabilities Handheld120HzHdrCaps() {
+    ClientCapabilities caps;
+    caps.display_width = 1920;
+    caps.display_height = 1080;
+    caps.display_refresh_hz = 120;
+    caps.supports_hdr = true;
+    caps.supports_av1 = true;
+    caps.supports_hevc = true;
+    caps.supports_h264 = true;
+    caps.is_handheld = true;
+    caps.is_metered = false;
+    return caps;
+}
+
+} // namespace
+
+TEST_CASE("network quality: computes RTT, jitter, loss and LAN locality from samples") {
+    CHECK(IsPrivateLanAddress("192.168.1.50"));
+    CHECK(IsPrivateLanAddress("10.0.0.12"));
+    CHECK(IsPrivateLanAddress("172.20.4.9"));
+    CHECK(IsPrivateLanAddress("127.0.0.1"));
+    CHECK_FALSE(IsPrivateLanAddress("8.8.8.8"));
+    CHECK_FALSE(IsPrivateLanAddress("not-an-ip"));
+
+    const NetworkMetrics m = ComputeMetricsFromSamples({2.0, 2.5, 2.2, -1.0, 3.0}, 1024, 0.05, true);
+    CHECK(m.probe_succeeded);
+    CHECK(m.samples_sent == 5);
+    CHECK(m.samples_received == 4);
+    CHECK(m.packet_loss_pct == Approx(20.0));
+    CHECK(m.min_rtt_ms == Approx(2.0));
+    CHECK(m.avg_rtt_ms == Approx(2.425));
+    CHECK(m.jitter_ms > 0.0);
+    CHECK(m.estimated_mbps > 0.5);
+}
+
+TEST_CASE("network quality: selects optimal initial profiles across LAN, Wi-Fi, WAN and cellular tiers") {
+    const ClientCapabilities caps = Handheld120HzHdrCaps();
+    const StreamSettings auto_settings; // auto_quality = true
+
+    // 1. Ultra LAN (Gigabit / Wi-Fi 6E): native 1080p@120, AV1, high bitrate, Warp Low-Latency, 10% FEC, HDR off by default.
+    const ResolvedStreamProfile lan =
+        SelectOptimalProfile(MakeMetrics(1.8, 0.4, 0.0, 220.0, true), caps, auto_settings);
+    CHECK(lan.tier == NetworkTier::UltraLan);
+    CHECK(lan.width == 1920);
+    CHECK(lan.height == 1080);
+    CHECK(lan.fps == 120);
+    CHECK(lan.codec == Codec::Av1);
+    CHECK_FALSE(lan.hdr);
+    CHECK(lan.bitrate_kbps >= 60000);
+    CHECK(lan.fec_percentage == 10);
+    CHECK(lan.frame_pacing == FramePacingMode::WarpLowLatency);
+
+    // 2. Good Wi-Fi (including 6-12 ms LAN Wi-Fi): matches screen refresh (120 FPS), AV1/HEVC, moderate bitrate, 15% FEC, Warp, HDR off.
+    const ResolvedStreamProfile wifi =
+        SelectOptimalProfile(MakeMetrics(6.5, 2.1, 0.2, 65.0, true), caps, auto_settings);
+    CHECK(wifi.tier == NetworkTier::GoodWifi);
+    CHECK(wifi.fps == 120);
+    CHECK(wifi.bitrate_kbps >= 25000);
+    CHECK(wifi.bitrate_kbps < lan.bitrate_kbps);
+    CHECK(wifi.fec_percentage == 15);
+    CHECK(wifi.frame_pacing == FramePacingMode::WarpLowLatency);
+    CHECK_FALSE(wifi.hdr);
+
+    // 2b. 144 Hz display follows panel refresh on LAN while WAN caps at 60 FPS and Cellular at 30 FPS.
+    ClientCapabilities caps144 = caps;
+    caps144.display_refresh_hz = 144;
+    CHECK(SelectOptimalProfile(MakeMetrics(6.5, 1.5, 0.0, 85.0, true), caps144, auto_settings).fps == 144);
+    CHECK(SelectOptimalProfile(MakeMetrics(42.0, 9.0, 1.5, 18.0, false), caps144, auto_settings).fps == 60);
+
+    // 2c. Explicit HDR setting enables HDR only when supported by display.
+    StreamSettings hdr_settings = auto_settings;
+    hdr_settings.hdr = true;
+    CHECK(SelectOptimalProfile(MakeMetrics(1.8, 0.4, 0.0, 220.0, true), caps, hdr_settings).hdr);
+    ClientCapabilities sdr_caps = caps;
+    sdr_caps.supports_hdr = false;
+    CHECK_FALSE(SelectOptimalProfile(MakeMetrics(1.8, 0.4, 0.0, 220.0, true), sdr_caps, hdr_settings).hdr);
+
+    // 3. Balanced WAN: 1080p@60, lower bitrate, Balanced pacing, 20% FEC, SDR.
+    const ResolvedStreamProfile wan =
+        SelectOptimalProfile(MakeMetrics(42.0, 9.0, 1.5, 18.0, false), caps, auto_settings);
+    CHECK(wan.tier == NetworkTier::BalancedWan);
+    CHECK(wan.fps == 60);
+    CHECK(wan.bitrate_kbps <= 16000);
+    CHECK(wan.fec_percentage == 20);
+    CHECK(wan.frame_pacing == FramePacingMode::Balanced);
+    CHECK_FALSE(wan.hdr);
+
+    // 4. Cellular / High loss: 720p@30, low bitrate, Smooth pacing, 30% FEC, HEVC/H264.
+    const ResolvedStreamProfile cell =
+        SelectOptimalProfile(MakeMetrics(145.0, 32.0, 7.5, 4.0, false), caps, auto_settings);
+    CHECK(cell.tier == NetworkTier::Cellular);
+    CHECK(cell.height == 720);
+    CHECK(cell.fps == 30);
+    CHECK(cell.bitrate_kbps <= 6000);
+    CHECK(cell.fec_percentage == 30);
+    CHECK(cell.frame_pacing == FramePacingMode::Smooth);
+    CHECK(cell.codec == Codec::Hevc);
+
+    // 5. Manual overrides respected when auto_quality is off.
+    StreamSettings manual;
+    manual.auto_quality = false;
+    manual.resolution = "1440p";
+    manual.fps = "60";
+    manual.codec = Codec::H264;
+    manual.bitrate_kbps = 32000;
+    manual.frame_pacing = FramePacingMode::Smooth;
+    const ResolvedStreamProfile custom =
+        SelectOptimalProfile(MakeMetrics(2.0, 0.3, 0.0, 200.0, true), caps, manual);
+    CHECK(custom.width == 2560);
+    CHECK(custom.height == 1440);
+    CHECK(custom.fps == 60);
+    CHECK(custom.codec == Codec::H264);
+    CHECK(custom.bitrate_kbps == 32000);
+    CHECK(custom.frame_pacing == FramePacingMode::Smooth);
+}
+
+TEST_CASE("network quality: mid-stream AIMD controller cuts on congestion, recovers on clean link, guards IDR cooldown") {
+    ResolvedStreamProfile initial;
+    initial.fps = 60;
+    initial.bitrate_kbps = 40000;
+    initial.min_bitrate_kbps = 6000;
+    initial.max_bitrate_kbps = 60000;
+    initial.fec_percentage = 12;
+    initial.frame_pacing = FramePacingMode::WarpLowLatency;
+
+    AdaptiveBitrateController abr(initial, true);
+
+    // Warm up baseline RTT on clean window.
+    StreamTelemetry t;
+    t.timestamp_s = 1.0;
+    t.rtt_ms = 5.0;
+    t.jitter_ms = 0.8;
+    t.packet_loss_pct = 0.0;
+    t.decode_ms = 4.0;
+    auto d1 = abr.Update(t);
+    CHECK_FALSE(d1.congested);
+    CHECK(d1.target_bitrate_kbps == 40000);
+
+    // Second clean window triggers smooth additive ramp-up.
+    t.timestamp_s = 1.5;
+    auto d2 = abr.Update(t);
+    CHECK_FALSE(d2.congested);
+    CHECK(d2.bitrate_changed);
+    CHECK(d2.target_bitrate_kbps > 40000);
+    const int ramped_bitrate = d2.target_bitrate_kbps;
+
+    // Sudden packet loss + RTT spike triggers immediate multiplicative cut and FEC boost.
+    t.timestamp_s = 2.0;
+    t.rtt_ms = 35.0;
+    t.jitter_ms = 18.0;
+    t.packet_loss_pct = 6.0;
+    t.unrecoverable_frames = 1;
+    auto d3 = abr.Update(t);
+    CHECK(d3.congested);
+    CHECK(d3.bitrate_changed);
+    CHECK(d3.target_bitrate_kbps < ramped_bitrate);
+    CHECK(d3.target_fec_percentage > 12);
+    CHECK(d3.request_idr);
+
+    // Immediate second loss within IDR cooldown does not storm IDR requests.
+    t.timestamp_s = 2.5;
+    auto d4 = abr.Update(t);
+    CHECK_FALSE(d4.request_idr);
+    CHECK(d4.recommended_pacing == FramePacingMode::Balanced); // 2nd congested window softens Warp -> Balanced
+
+    // Clean recovery windows ramp bitrate back up and lower FEC toward baseline.
+    t.packet_loss_pct = 0.0;
+    t.unrecoverable_frames = 0;
+    t.rtt_ms = 5.5;
+    t.jitter_ms = 1.0;
+    const int cut_bitrate = d4.target_bitrate_kbps;
+    const int boosted_fec = d4.target_fec_percentage;
+    for (int i = 0; i < 6; ++i) {
+        t.timestamp_s += 0.5;
+        abr.Update(t);
+    }
+    CHECK(abr.CurrentBitrateKbps() > cut_bitrate);
+    CHECK(abr.CurrentFecPercentage() < boosted_fec);
+}
+
+TEST_CASE("frame pacer: Warp drops stale frames immediately while Balanced and Smooth pace cadence") {
+    // 1. Warp Low-Latency: pushing 3 frames before present drops 2 stale frames and presents only the newest.
+    FramePacer warp(FramePacingMode::WarpLowLatency, 60);
+    CHECK(warp.PushDecoded({1, 3.0, 10.0, 2.5, true}) == 0);
+    CHECK(warp.PushDecoded({2, 3.0, 18.0, 2.5, false}) == 1);
+    CHECK(warp.PushDecoded({3, 3.0, 26.0, 2.5, false}) == 1);
+    const auto presented = warp.PopForPresent(27.0);
+    REQUIRE(presented.has_value());
+    CHECK(presented->frame_index == 3);
+    const PacerStats ws = warp.Stats();
+    CHECK(ws.frames_dropped_stale == 2);
+    CHECK(ws.frames_presented == 1);
+    CHECK(ws.queue_depth == 0);
+    CHECK(ws.avg_queue_ms == Approx(1.0));
+    CHECK(ws.estimated_net_to_glass_ms == Approx(6.5));
+
+    // 2. Balanced: holds 1 frame when called well before half-interval (8.33ms at 60 FPS), then presents.
+    FramePacer balanced(FramePacingMode::Balanced, 60);
+    balanced.PushDecoded({1, 4.0, 0.0, 3.0, true});
+    REQUIRE(balanced.PopForPresent(1.0).has_value());
+    balanced.PushDecoded({2, 4.0, 3.0, 3.0, false});
+    CHECK_FALSE(balanced.PopForPresent(4.0).has_value()); // only 3 ms since last present (< 8.33 ms)
+    CHECK(balanced.NextPresentDelayMs(4.0) > 4.0);
+    const auto b2 = balanced.PopForPresent(10.0);
+    REQUIRE(b2.has_value());
+    CHECK(b2->frame_index == 2);
+
+    // 3. Smooth: paces to ~90% of 16.67ms frame interval.
+    FramePacer smooth(FramePacingMode::Smooth, 60);
+    smooth.PushDecoded({1, 5.0, 0.0, 3.0, true});
+    REQUIRE(smooth.PopForPresent(0.0).has_value());
+    smooth.PushDecoded({2, 5.0, 10.0, 3.0, false});
+    CHECK_FALSE(smooth.PopForPresent(12.0).has_value());
+    REQUIRE(smooth.PopForPresent(16.0).has_value());
+}
+
+TEST_CASE("fec reassembler: recovers multiple lost shards via GF(256) parity, handles reorder, triggers IDR on overload") {
+    // Prepare 5 data shards of 64 bytes each + 2 Cauchy parity shards.
+    std::vector<std::vector<std::uint8_t>> data(5, std::vector<std::uint8_t>(64));
+    for (std::size_t s = 0; s < data.size(); ++s) {
+        for (std::size_t b = 0; b < 64; ++b) {
+            data[s][b] = static_cast<std::uint8_t>((s * 37 + b * 13 + 7) & 0xff);
+        }
+    }
+    const auto parity = EncodeFecParity(data, 2);
+    REQUIRE(parity.size() == 2);
+
+    // Frame 10: drop data shards #1 and #3 (2 lost packets!), deliver out-of-order + both parity shards.
+    FecReassembler reassembler(2);
+    ReassemblerOutput out;
+    auto send = [&](std::uint32_t frame, std::uint16_t idx, std::uint16_t seq, const std::vector<std::uint8_t>& buf) {
+        VideoPacket p;
+        p.frame_index = frame;
+        p.packet_index = idx;
+        p.total_data_packets = 5;
+        p.total_parity_packets = 2;
+        p.sequence_number = seq;
+        p.timestamp_us = frame * 16667ULL;
+        p.is_idr = (frame == 10);
+        p.payload = buf;
+        return reassembler.PushPacket(p);
+    };
+
+    CHECK(send(10, 4, 104, data[4]).frames.empty());
+    CHECK(send(10, 0, 100, data[0]).frames.empty()); // reordered!
+    CHECK(send(10, 2, 102, data[2]).frames.empty());
+    CHECK(send(10, 5, 105, parity[0]).frames.empty());
+    out = send(10, 6, 106, parity[1]); // 5th shard of 5 -> recovers shards 1 and 3!
+
+    REQUIRE(out.frames.size() == 1);
+    CHECK(out.frames[0].frame_index == 10);
+    CHECK(out.frames[0].recovered_via_fec);
+    CHECK(out.frames[0].recovered_packets == 2);
+    REQUIRE(out.frames[0].data.size() == 5 * 64);
+    for (std::size_t s = 0; s < 5; ++s) {
+        for (std::size_t b = 0; b < 64; ++b) {
+            REQUIRE(out.frames[0].data[s * 64 + b] == data[s][b]);
+        }
+    }
+    CHECK(reassembler.Stats().packets_reordered >= 1);
+    CHECK(reassembler.Stats().packets_recovered_fec == 2);
+
+    // Frame 11: unrecoverable loss (only 2 shards arrive), then frames 12..14 arrive -> triggers NACK + IDR.
+    send(11, 0, 110, data[0]);
+    send(11, 2, 112, data[2]);
+    // Push frame 14 (past reorder window of 2) -> drops frame 11 and demands IDR + NACKs.
+    const ReassemblerOutput dropped = send(14, 0, 140, data[0]);
+    CHECK(dropped.needs_idr);
+    CHECK(dropped.nack_sequences.size() == 3); // missing data shards 1, 3, 4
+    CHECK(reassembler.Stats().frames_dropped_unrecoverable == 1);
+}
+
+TEST_CASE("moonlight protocol: parses Apollo/Sunshine XML, builds virtual-display launch URL, RTSP, mDNS & input") {
+    const std::string serverinfo_xml =
+        "<root status_code=\"200\">"
+        "<hostname>DenPC</hostname>"
+        "<uniqueid>AABBCCDDEEFF</uniqueid>"
+        "<mac>AA:BB:CC:DD:EE:FF</mac>"
+        "<appversion>7.1.431.0</appversion>"
+        "<HttpsPort>47984</HttpsPort>"
+        "<ServerCodecModeSupport>197376</ServerCodecModeSupport>"
+        "<PairStatus>1</PairStatus>"
+        "<VirtualDisplay>1</VirtualDisplay>"
+        "</root>";
+    auto info = ParseServerInfoXml(serverinfo_xml);
+    REQUIRE(info.ok());
+    CHECK(info->hostname == "DenPC");
+    CHECK(info->paired);
+    CHECK(info->supports_hevc);
+    CHECK(info->supports_av1);
+    CHECK(info->supports_hdr);
+    CHECK(info->supports_apollo_virtual_display);
+
+    const std::string applist_xml =
+        "<root status_code=\"200\">"
+        "<App><ID>881448767</ID><AppTitle>Desktop</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+        "<App><ID>1042</ID><AppTitle>Steam Big Picture</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+        "</root>";
+    auto apps = ParseAppListXml(applist_xml);
+    REQUIRE(apps.ok());
+    REQUIRE(apps->size() == 2);
+    CHECK((*apps)[0].title == "Desktop");
+    CHECK((*apps)[1].id == 1042);
+
+    HostProfile host;
+    host.name = "DenPC";
+    host.address = "192.168.1.50";
+    LaunchParams lp;
+    lp.app_id = 881448767;
+    lp.profile.width = 1920;
+    lp.profile.height = 1080;
+    lp.profile.fps = 120;
+    lp.profile.hdr = true;
+    lp.profile.virtual_display = true;
+    lp.profile.audio_channels = 6;
+    lp.ri_key_hex = "0123456789abcdef0123456789abcdef";
+    const std::string url = BuildLaunchUrl(host, "1122334455667788", lp);
+    CHECK(url.find("virtualDisplay=1") != std::string::npos);
+    CHECK(url.find("mode=1920x1080x120") != std::string::npos);
+    CHECK(url.find("hdrMode=1") != std::string::npos);
+    CHECK(url.find("scaleFactor=100") != std::string::npos);
+    CHECK(url.find("sops=0") != std::string::npos);
+    CHECK(url.find("corever=0") != std::string::npos);
+    CHECK(url.find("uuid=") != std::string::npos);
+
+    // RTSP request + SDP + response parsing.
+    const std::string sdp = BuildArtemisSdp(lp.profile, "192.168.1.99");
+    CHECK(sdp.find("x-nv-vqos[0].fec.enable:1") != std::string::npos);
+    CHECK(sdp.find("x-nv-vqos[0].bitStreamFormat:1") != std::string::npos); // default Codec::Hevc
+    ResolvedStreamProfile h264_prof = lp.profile;
+    h264_prof.codec = Codec::H264;
+    CHECK(BuildArtemisSdp(h264_prof, "192.168.1.99").find("x-nv-vqos[0].bitStreamFormat:0") != std::string::npos);
+    const std::string req = BuildRtspRequest("ANNOUNCE", "rtsp://192.168.1.50:48010", 3, {}, sdp);
+    CHECK(req.starts_with("ANNOUNCE rtsp://192.168.1.50:48010 RTSP/1.0\r\n"));
+    CHECK(req.find("Content-length: ") != std::string::npos);
+    CHECK(req.find("Content-Length:") == std::string::npos);
+    auto rtsp = ParseRtspResponse("RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: DEADBEEF\r\n\r\nok");
+    REQUIRE(rtsp.ok());
+    CHECK(rtsp->status_code == 200);
+    CHECK(rtsp->headers.at("session") == "DEADBEEF");
+    CHECK(rtsp->body == "ok");
+
+    // mDNS query build + synthetic response parse (PTR + SRV + A + Apollo TXT).
+    const auto query = BuildMdnsNvStreamQuery(0x1234);
+    CHECK(query.size() > 20);
+    std::vector<std::uint8_t> resp = {
+        0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+    };
+    auto add_name = [&](std::string_view n) {
+        std::size_t pos = 0;
+        while (pos < n.size()) {
+            std::size_t dot = n.find('.', pos);
+            if (dot == std::string_view::npos) {
+                dot = n.size();
+            }
+            resp.push_back(static_cast<std::uint8_t>(dot - pos));
+            for (std::size_t i = pos; i < dot; ++i) {
+                resp.push_back(static_cast<std::uint8_t>(n[i]));
+            }
+            pos = dot + 1;
+        }
+        resp.push_back(0);
+    };
+    auto add_u16 = [&](std::uint16_t v) {
+        resp.push_back(static_cast<std::uint8_t>(v >> 8));
+        resp.push_back(static_cast<std::uint8_t>(v & 0xff));
+    };
+    auto add_u32 = [&](std::uint32_t v) {
+        add_u16(static_cast<std::uint16_t>(v >> 16));
+        add_u16(static_cast<std::uint16_t>(v & 0xffff));
+    };
+    // SRV record: DenPC._nvstream._tcp.local -> denpc.local:47989
+    add_name("DenPC._nvstream._tcp.local");
+    add_u16(33); add_u16(1); add_u32(120);
+    const std::size_t srv_len_pos = resp.size();
+    add_u16(0);
+    const std::size_t srv_start = resp.size();
+    add_u16(0); add_u16(0); add_u16(47989);
+    add_name("denpc.local");
+    const std::uint16_t srv_len = static_cast<std::uint16_t>(resp.size() - srv_start);
+    resp[srv_len_pos] = static_cast<std::uint8_t>(srv_len >> 8);
+    resp[srv_len_pos + 1] = static_cast<std::uint8_t>(srv_len & 0xff);
+    // A record: denpc.local -> 192.168.1.50
+    add_name("denpc.local");
+    add_u16(1); add_u16(1); add_u32(120); add_u16(4);
+    resp.insert(resp.end(), {192, 168, 1, 50});
+    // TXT record: apollo=1
+    add_name("DenPC._nvstream._tcp.local");
+    add_u16(16); add_u16(1); add_u32(120); add_u16(9);
+    resp.push_back(8);
+    for (char c : std::string_view("apollo=1")) {
+        resp.push_back(static_cast<std::uint8_t>(c));
+    }
+    const auto found = ParseMdnsNvStreamResponse(resp);
+    REQUIRE(found.size() == 1);
+    CHECK(found[0].name == "DenPC");
+    CHECK(found[0].address == "192.168.1.50");
+    CHECK(found[0].is_apollo);
+
+    // Input encoding (exact Moonlight Gen5 34-byte layout) & Artemis Natural trackpad velocity curve.
+    GamepadInputState gp;
+    gp.controller_number = 0;
+    gp.active_gamepad_mask = 1;
+    gp.button_flags = 0x00021000u; // A (0x1000) in buttonFlags + high bit (0x0002) in buttonFlags2
+    gp.left_trigger = 200;
+    gp.right_trigger = 155;
+    gp.left_stick_x = 12345;
+    gp.left_stick_y = -23456;
+    gp.right_stick_x = -4321;
+    gp.right_stick_y = 22222;
+    const std::vector<std::uint8_t> gp_raw = EncodeGamepadPacket(gp);
+    REQUIRE(gp_raw.size() == 34);
+    auto u16_le = [&](std::size_t off) -> std::uint16_t {
+        return static_cast<std::uint16_t>(gp_raw[off] | (static_cast<std::uint16_t>(gp_raw[off + 1]) << 8));
+    };
+    auto i16_le = [&](std::size_t off) -> std::int16_t {
+        return static_cast<std::int16_t>(u16_le(off));
+    };
+    CHECK(gp_raw[0] == 0x00);
+    CHECK(gp_raw[1] == 0x00);
+    CHECK(gp_raw[2] == 0x00);
+    CHECK(gp_raw[3] == 30);
+    CHECK(u16_le(4) == 0x000Cu);
+    CHECK(u16_le(6) == 0x0000u);
+    CHECK(u16_le(8) == 0x001Au);
+    CHECK(u16_le(10) == 0);
+    CHECK(u16_le(12) == 1);
+    CHECK(u16_le(14) == 0x0014u);
+    CHECK(u16_le(16) == 0x1000u);
+    CHECK(gp_raw[18] == 200);
+    CHECK(gp_raw[19] == 155);
+    CHECK(i16_le(20) == 12345);
+    CHECK(i16_le(22) == -23456);
+    CHECK(i16_le(24) == -4321);
+    CHECK(i16_le(26) == 22222);
+    CHECK(u16_le(28) == 0x009Cu);
+    CHECK(u16_le(30) == 0x0002u);
+    CHECK(u16_le(32) == 0x0055u);
+    CHECK(EncodeMouseMovePacket(12, -5).size() == 12);
+    CHECK(EncodeKeyboardPacket(0x41, true, 0).size() == 14);
+
+    const std::vector<std::uint8_t> rumble_pkt = {0x00, 0x01, 0x0A, 0x00, 0, 0, 0, 0, 0x01, 0x00, 0x34, 0x12, 0x78, 0x56};
+    const auto rumble = ParseRumblePacket(rumble_pkt);
+    REQUIRE(rumble.has_value());
+    CHECK(rumble->controller_number == 1);
+    CHECK(rumble->low_freq_motor == 0x1234);
+    CHECK(rumble->high_freq_motor == 0x5678);
+
+    TrackpadAccumulator acc_nat, acc_dir;
+    const MouseDelta slow_nat = ApplyArtemisTrackpad(TrackpadMode::Natural, 4.0, 0.0, 0.016, acc_nat);
+    const MouseDelta fast_nat = ApplyArtemisTrackpad(TrackpadMode::Natural, 40.0, 0.0, 0.016, acc_nat);
+    const MouseDelta fast_dir = ApplyArtemisTrackpad(TrackpadMode::Direct, 40.0, 0.0, 0.016, acc_dir);
+    CHECK(slow_nat.dx >= 4);
+    CHECK(fast_nat.dx > fast_dir.dx); // Natural accelerates faster swipes
+    CHECK(ApplyArtemisTrackpad(TrackpadMode::Off, 40.0, 20.0, 0.016, acc_dir).dx == 0);
+}
+
+TEST_CASE("host profile and ECP level 2 session: serialization, schema, launch, live set_setting, perf HUD") {
+    HostProfile host;
+    host.id = "gaming-pc";
+    host.name = "Gaming Rig";
+    host.address = "192.168.1.77";
+    host.paired = true;
+    host.supports_apollo_virtual_display = true;
+    host.last_rtt_ms = 2.1;
+    host.last_tier = "ultra_lan";
+
+    const std::string json = SerializeHostProfile(host);
+    auto parsed = ParseHostProfile(json);
+    REQUIRE(parsed.ok());
+    CHECK(parsed->name == "Gaming Rig");
+    CHECK(parsed->address == "192.168.1.77");
+    CHECK(parsed->paired);
+    CHECK(parsed->supports_apollo_virtual_display);
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "emuden-artemis-test";
+    std::filesystem::remove_all(tmp_dir);
+    auto shortcut = WriteHostShortcutFile(tmp_dir, host);
+    REQUIRE(shortcut.ok());
+    CHECK(den::IsRegularFile(*shortcut));
+    REQUIRE(SaveHostStore(tmp_dir / "hosts.json", {host}).ok);
+    const auto loaded = LoadHostStore(tmp_dir / "hosts.json");
+    REQUIRE(loaded.size() == 1);
+    CHECK(loaded[0].address == "192.168.1.77");
+
+    // ECP Level 2 session flow.
+    ArtemisEcpSession session(Handheld120HzHdrCaps());
+    const den::JsonValue hello = session.BuildHelloMessage();
+    CHECK(hello.String("id") == "io.github.denarmo.artemis");
+    CHECK(hello.Find("level")->number == 2.0);
+
+    const auto schema_replies = session.HandleMessage(
+        den::JsonObject({{"type", den::JsonString("get_schema")}, {"id", den::JsonNumber(1)}}));
+    REQUIRE(schema_replies.size() == 1);
+    CHECK(schema_replies[0].Find("settings")->items.size() == 11);
+
+    const auto launch_replies = session.HandleMessage(den::JsonObject({
+        {"type", den::JsonString("launch")},
+        {"id", den::JsonNumber(2)},
+        {"content", den::JsonString(den::PathToUtf8(*shortcut))},
+        {"settings", den::JsonObject({{"stream.auto_quality", den::JsonBool(true)}})},
+    }));
+    REQUIRE(launch_replies.size() >= 3);
+    CHECK(session.Launched());
+    CHECK(session.ActiveHost().address == "192.168.1.77");
+    CHECK(launch_replies.back().String("type") == "first_frame");
+
+    // Live setting update: switch frame pacing to balanced and disable auto_quality.
+    const auto set_replies = session.HandleMessage(den::JsonObject({
+        {"type", den::JsonString("set_setting")},
+        {"id", den::JsonNumber(3)},
+        {"key", den::JsonString("latency.frame_pacing")},
+        {"value", den::JsonString("balanced")},
+    }));
+    REQUIRE(set_replies.size() == 1);
+    CHECK(set_replies[0].Find("ok")->boolean);
+    CHECK(session.ActiveProfile().frame_pacing == FramePacingMode::Balanced);
+
+    ArtemisHudPerf hud;
+    hud.fps = 119.8;
+    hud.rtt_ms = 2.1;
+    hud.decode_ms = 1.9;
+    hud.net_to_glass_ms = 5.2;
+    const den::JsonValue perf = session.BuildPerfEvent(hud);
+    CHECK(perf.String("type") == "perf");
+    CHECK(perf.Find("rtt_ms")->number == Approx(2.1));
+    CHECK(perf.Find("net_to_glass_ms")->number == Approx(5.2));
+
+    session.HandleMessage(den::JsonObject({{"type", den::JsonString("pause")}, {"id", den::JsonNumber(4)}}));
+    CHECK(session.Paused());
+    session.HandleMessage(den::JsonObject({{"type", den::JsonString("resume")}, {"id", den::JsonNumber(5)}}));
+    CHECK_FALSE(session.Paused());
+    session.HandleMessage(den::JsonObject({{"type", den::JsonString("stop")}, {"id", den::JsonNumber(6)}}));
+    CHECK(session.StopRequested());
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
+TEST_CASE("artemis crypto: real RSA-2048 X.509 PEM generation, AES-128-ECB, RSA sign/verify, and identity persistence") {
+    auto kp = den::pal::artemis::GenerateClientCertAndKey("NVIDIA GameStream Client");
+    REQUIRE(kp.ok());
+    CHECK(kp->cert_pem.starts_with("-----BEGIN CERTIFICATE-----\n"));
+    CHECK(kp->cert_pem.find("-----END CERTIFICATE-----") != std::string::npos);
+    CHECK(kp->key_pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
+    CHECK(kp->cert_der_sha256.size() == 64);
+
+    auto der = den::pal::artemis::PemToDer(kp->cert_pem);
+    REQUIRE(der.ok());
+    CHECK(der->size() > 600);
+    CHECK((*der)[0] == 0x30u);
+
+    auto cert_sig = den::pal::artemis::ExtractX509CertSignature(kp->cert_pem);
+    REQUIRE(cert_sig.ok());
+    CHECK(cert_sig->size() == 256); // 2048-bit RSA signature
+
+    // RSA-SHA256 sign + verify round-trip + tamper detection.
+    const std::vector<std::uint8_t> secret = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    auto sig = den::pal::artemis::RsaSha256Sign(kp->key_pem, secret);
+    REQUIRE(sig.ok());
+    CHECK(sig->size() == 256);
+    auto verified = den::pal::artemis::RsaSha256VerifyCert(kp->cert_pem, secret, *sig);
+    REQUIRE(verified.ok());
+    CHECK(*verified);
+
+    std::vector<std::uint8_t> tampered = secret;
+    tampered[0] ^= 0xffu;
+    auto verified_bad = den::pal::artemis::RsaSha256VerifyCert(kp->cert_pem, tampered, *sig);
+    REQUIRE(verified_bad.ok());
+    CHECK_FALSE(*verified_bad);
+
+    // AES-128-ECB + SHA-256 salted PIN key derivation round-trip (16B and 48B blocks).
+    const std::vector<std::uint8_t> salt = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+                                            0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01};
+    std::vector<std::uint8_t> salted_pin = salt;
+    for (char c : std::string_view("4829")) {
+        salted_pin.push_back(static_cast<std::uint8_t>(c));
+    }
+    auto hash_bytes = HexToBytes(den::Sha256Hex(salted_pin.data(), salted_pin.size()));
+    REQUIRE(hash_bytes.ok());
+    REQUIRE(hash_bytes->size() == 32);
+    const std::span<const std::uint8_t> aes_key(hash_bytes->data(), 16);
+
+    std::vector<std::uint8_t> plain48(48);
+    for (std::size_t i = 0; i < plain48.size(); ++i) {
+        plain48[i] = static_cast<std::uint8_t>((i * 19 + 5) & 0xffu);
+    }
+    auto cipher48 = den::pal::artemis::Aes128EcbEncrypt(aes_key, plain48);
+    REQUIRE(cipher48.ok());
+    CHECK(*cipher48 != plain48);
+    auto roundtrip48 = den::pal::artemis::Aes128EcbDecrypt(aes_key, *cipher48);
+    REQUIRE(roundtrip48.ok());
+    CHECK(*roundtrip48 == plain48);
+
+    // LoadOrCreateClientIdentity persists real cert/key and replaces legacy fake PEMs automatically.
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "emuden-artemis-id-test";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+    REQUIRE(den::WriteFileAtomic(tmp_dir / "client.pem",
+                                 "-----BEGIN CERTIFICATE-----\ndeadbeef\n-----END CERTIFICATE-----\n"));
+    REQUIRE(den::WriteFileAtomic(tmp_dir / "client.key", "fake"));
+
+    auto id1 = LoadOrCreateClientIdentity(tmp_dir);
+    REQUIRE(id1.ok());
+    CHECK(den::pal::artemis::ExtractX509CertSignature(id1->cert_pem).ok());
+    auto id2 = LoadOrCreateClientIdentity(tmp_dir);
+    REQUIRE(id2.ok());
+    CHECK(id2->cert_pem == id1->cert_pem);
+    CHECK(id2->key_pem == id1->key_pem);
+    CHECK(id2->unique_id == id1->unique_id);
+    std::filesystem::remove_all(tmp_dir);
+}
+
+TEST_CASE("moonlight pairing: full 5-stage crypto handshake, applist fetch, and wrong-PIN unpair cleanup") {
+    auto server_kp = den::pal::artemis::GenerateClientCertAndKey("Apollo-Host");
+    REQUIRE(server_kp.ok());
+    auto server_cert_sig = den::pal::artemis::ExtractX509CertSignature(server_kp->cert_pem);
+    REQUIRE(server_cert_sig.ok());
+
+    auto client_kp = den::pal::artemis::GenerateClientCertAndKey("NVIDIA GameStream Client");
+    REQUIRE(client_kp.ok());
+    ClientIdentity client_id;
+    client_id.cert_pem = client_kp->cert_pem;
+    client_id.key_pem = client_kp->key_pem;
+    client_id.fingerprint_sha256 = client_kp->cert_der_sha256;
+    client_id.unique_id = client_kp->cert_der_sha256.substr(0, 16);
+
+    auto query_param = [](std::string_view url, std::string_view key) -> std::string {
+        const std::string needle = std::string(key) + "=";
+        const std::size_t q = url.find('?');
+        if (q == std::string_view::npos) {
+            return {};
+        }
+        std::size_t pos = q + 1;
+        while (pos < url.size()) {
+            std::size_t amp = url.find('&', pos);
+            if (amp == std::string_view::npos) {
+                amp = url.size();
+            }
+            const std::string_view kv = url.substr(pos, amp - pos);
+            if (kv.starts_with(needle)) {
+                return std::string(kv.substr(needle.size()));
+            }
+            pos = amp + 1;
+        }
+        return {};
+    };
+
+    auto run_mock_host = [&](std::string server_pin, bool& unpair_called, int& stage1_timeout) {
+        struct MockState {
+            std::string client_cert_pem;
+            std::array<std::uint8_t, 16> aes_key{};
+            std::vector<std::uint8_t> server_challenge;
+            std::vector<std::uint8_t> server_secret;
+            std::vector<std::uint8_t> client_challenge;
+            std::vector<std::uint8_t> expected_client_hash;
+            bool stage4_ok = false;
+            bool stage5_ok = false;
+        };
+        auto st = std::make_shared<MockState>();
+
+        PairingTransport transport;
+        transport.http_get = [&, st, server_pin](const std::string& url, int timeout_s) -> den::pal::HttpResponse {
+            den::pal::HttpResponse resp;
+            resp.status = 200;
+            if (url.find("/serverinfo") != std::string::npos) {
+                resp.body = "<root status_code=\"200\"><hostname>DenPC</hostname><uniqueid>HOST1234</uniqueid>"
+                            "<mac>AA:BB:CC:DD:EE:FF</mac><appversion>7.1.431.0</appversion>"
+                            "<HttpsPort>47984</HttpsPort><PairStatus>0</PairStatus><VirtualDisplay>1</VirtualDisplay>"
+                            "</root>";
+                return resp;
+            }
+            if (url.find("/unpair") != std::string::npos) {
+                unpair_called = true;
+                resp.body = "<root status_code=\"200\"/>";
+                return resp;
+            }
+            const std::string phrase = query_param(url, "phrase");
+            if (phrase == "getservercert") {
+                stage1_timeout = timeout_s;
+                auto cc = HexToBytes(query_param(url, "clientcert"));
+                auto salt = HexToBytes(query_param(url, "salt"));
+                REQUIRE(cc.ok());
+                REQUIRE(salt.ok());
+                st->client_cert_pem.assign(reinterpret_cast<const char*>(cc->data()), cc->size());
+
+                std::vector<std::uint8_t> sp = *salt;
+                for (char c : server_pin) {
+                    sp.push_back(static_cast<std::uint8_t>(c));
+                }
+                auto h = HexToBytes(den::Sha256Hex(sp.data(), sp.size()));
+                REQUIRE(h.ok());
+                std::memcpy(st->aes_key.data(), h->data(), 16);
+
+                const std::span<const std::uint8_t> spem(
+                    reinterpret_cast<const std::uint8_t*>(server_kp->cert_pem.data()), server_kp->cert_pem.size());
+                resp.body = "<root status_code=\"200\"><paired>1</paired><plaincert>" + BytesToHex(spem) +
+                            "</plaincert></root>";
+                return resp;
+            }
+            if (const std::string cchal_hex = query_param(url, "clientchallenge"); !cchal_hex.empty()) {
+                auto enc = HexToBytes(cchal_hex);
+                REQUIRE(enc.ok());
+                auto dec = den::pal::artemis::Aes128EcbDecrypt(st->aes_key, *enc);
+                REQUIRE(dec.ok());
+                st->client_challenge = *dec;
+                st->server_challenge = *den::pal::artemis::RandomBytes(16);
+                st->server_secret = *den::pal::artemis::RandomBytes(16);
+
+                std::vector<std::uint8_t> in;
+                in.insert(in.end(), st->client_challenge.begin(), st->client_challenge.end());
+                in.insert(in.end(), server_cert_sig->begin(), server_cert_sig->end());
+                in.insert(in.end(), st->server_secret.begin(), st->server_secret.end());
+                auto sresp_hash = HexToBytes(den::Sha256Hex(in.data(), in.size()));
+                REQUIRE(sresp_hash.ok());
+
+                std::vector<std::uint8_t> payload = *sresp_hash;
+                payload.insert(payload.end(), st->server_challenge.begin(), st->server_challenge.end());
+                auto enc_payload = den::pal::artemis::Aes128EcbEncrypt(st->aes_key, payload);
+                REQUIRE(enc_payload.ok());
+                resp.body = "<root status_code=\"200\"><paired>1</paired><challengeresponse>" +
+                            BytesToHex(*enc_payload) + "</challengeresponse></root>";
+                return resp;
+            }
+            if (const std::string sresp_hex = query_param(url, "serverchallengeresp"); !sresp_hex.empty()) {
+                auto enc = HexToBytes(sresp_hex);
+                REQUIRE(enc.ok());
+                auto dec = den::pal::artemis::Aes128EcbDecrypt(st->aes_key, *enc);
+                REQUIRE(dec.ok());
+                st->expected_client_hash = *dec;
+
+                auto sig = den::pal::artemis::RsaSha256Sign(server_kp->key_pem, st->server_secret);
+                REQUIRE(sig.ok());
+                std::vector<std::uint8_t> secret_blob = st->server_secret;
+                secret_blob.insert(secret_blob.end(), sig->begin(), sig->end());
+                resp.body = "<root status_code=\"200\"><paired>1</paired><pairingsecret>" +
+                            BytesToHex(secret_blob) + "</pairingsecret></root>";
+                return resp;
+            }
+            if (const std::string csec_hex = query_param(url, "clientpairingsecret"); !csec_hex.empty()) {
+                auto blob = HexToBytes(csec_hex);
+                REQUIRE(blob.ok());
+                REQUIRE(blob->size() > 16);
+                const std::span<const std::uint8_t> csec(blob->data(), 16);
+                const std::span<const std::uint8_t> csig(blob->data() + 16, blob->size() - 16);
+                auto ok = den::pal::artemis::RsaSha256VerifyCert(st->client_cert_pem, csec, csig);
+                REQUIRE(ok.ok());
+                REQUIRE(*ok);
+
+                auto ccert_sig = den::pal::artemis::ExtractX509CertSignature(st->client_cert_pem);
+                REQUIRE(ccert_sig.ok());
+                std::vector<std::uint8_t> in = st->server_challenge;
+                in.insert(in.end(), ccert_sig->begin(), ccert_sig->end());
+                in.insert(in.end(), csec.begin(), csec.end());
+                auto calc = HexToBytes(den::Sha256Hex(in.data(), in.size()));
+                REQUIRE(calc.ok());
+                REQUIRE(*calc == st->expected_client_hash);
+
+                st->stage4_ok = true;
+                resp.body = "<root status_code=\"200\"><paired>1</paired></root>";
+                return resp;
+            }
+            resp.status = 404;
+            return resp;
+        };
+
+        transport.mtls_get = [&, st](const den::pal::artemis::MutualTlsRequest& req)
+            -> den::pal::artemis::MutualTlsResponse {
+            den::pal::artemis::MutualTlsResponse r;
+            REQUIRE(req.client_cert_pem == client_id.cert_pem);
+            REQUIRE(req.client_key_pem == client_id.key_pem);
+            REQUIRE(req.pinned_server_cert_pem == server_kp->cert_pem);
+            r.status = 200;
+            if (req.url.find("phrase=pairchallenge") != std::string::npos) {
+                REQUIRE(st->stage4_ok);
+                st->stage5_ok = true;
+                r.body = "<root status_code=\"200\"><paired>1</paired></root>";
+            } else if (req.url.find("/applist") != std::string::npos) {
+                REQUIRE(st->stage5_ok);
+                r.body = "<root status_code=\"200\">"
+                         "<App><ID>881448767</ID><AppTitle>Desktop</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+                         "<App><ID>1001</ID><AppTitle>Steam Big Picture</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+                         "<App><ID>2002</ID><AppTitle>Cyberpunk 2077</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+                         "</root>";
+            } else {
+                r.status = 404;
+            }
+            return r;
+        };
+        return transport;
+    };
+
+    HostProfile target;
+    target.id = "denpc";
+    target.name = "192.168.1.50";
+    target.address = "192.168.1.50";
+
+    // 1. Happy path: matching PIN "7391" completes all 5 stages + fetches /applist.
+    bool unpair_ok_path = false;
+    int s1_timeout = 0;
+    const PairingTransport ok_transport = run_mock_host("7391", unpair_ok_path, s1_timeout);
+    auto paired = PairWithHost(target, client_id, "7391", {}, &ok_transport);
+    REQUIRE(paired.ok());
+    CHECK(s1_timeout == 60);
+    CHECK_FALSE(unpair_ok_path);
+    CHECK(paired->host.paired);
+    CHECK(paired->host.name == "DenPC");
+    CHECK(paired->host.supports_apollo_virtual_display);
+    CHECK(paired->host.server_cert_pem == server_kp->cert_pem);
+    REQUIRE(paired->apps.size() == 3);
+    CHECK(paired->apps[0].title == "Desktop");
+    CHECK(paired->apps[1].title == "Steam Big Picture");
+    CHECK(paired->apps[2].title == "Cyberpunk 2077");
+    CHECK(paired->host.apps.size() == 3);
+
+    // 2. Wrong PIN: host entered "9999" while client expects "7391" -> fails and calls /unpair!
+    bool unpair_bad_pin = false;
+    int s1_timeout_bad = 0;
+    const PairingTransport bad_transport = run_mock_host("9999", unpair_bad_pin, s1_timeout_bad);
+    auto rejected = PairWithHost(target, client_id, "7391", {}, &bad_transport);
+    CHECK_FALSE(rejected.ok());
+    CHECK(unpair_bad_pin);
+    CHECK(rejected.error().find("PIN") != std::string::npos);
+}
+
+TEST_CASE("paired PC tabs and default trackpad touch routing") {
+    // Paired-PC tab model exposes ONLY paired PCs with their apps; unpaired PCs remain hidden in setup.
+    HostProfile paired_pc;
+    paired_pc.id = "pc-1";
+    paired_pc.name = "My-PC";
+    paired_pc.address = "192.168.1.50";
+    paired_pc.paired = true;
+    paired_pc.supports_apollo_virtual_display = true;
+    paired_pc.apps = {{1, "Desktop", false}, {2, "Steam Big Picture", true}};
+
+    HostProfile unpaired_pc;
+    unpaired_pc.id = "pc-2";
+    unpaired_pc.name = "Office-PC";
+    unpaired_pc.address = "192.168.1.60";
+    unpaired_pc.paired = false;
+
+    const std::string serialized = SerializeHostProfile(paired_pc);
+    auto reparsed = ParseHostProfile(serialized);
+    REQUIRE(reparsed.ok());
+    REQUIRE(reparsed->apps.size() == 2);
+    CHECK(reparsed->apps[1].title == "Steam Big Picture");
+    CHECK(reparsed->apps[1].hdr_supported);
+
+    const std::vector<PairedPcTab> tabs = BuildPairedPcTabs({paired_pc, unpaired_pc});
+    REQUIRE(tabs.size() == 1);
+    CHECK(tabs[0].host_id == "pc-1");
+    CHECK(tabs[0].label == "My-PC");
+    CHECK(tabs[0].apps.size() == 2);
+
+    // Default touchscreen mode is Trackpad (Natural), NOT Direct Touch!
+    const StreamSettings default_settings;
+    CHECK(default_settings.trackpad_mode == TrackpadMode::Natural);
+    CHECK(ParseTrackpadMode("direct_touch") == TrackpadMode::Off);
+    CHECK(ParseTrackpadMode("touch") == TrackpadMode::Off);
+
+    TouchInputRouter router;
+    CHECK(router.IsTrackpadMode());
+    CHECK(router.Mode() == TrackpadMode::Natural);
+
+    // 1. Single-finger drag -> relative mouse move (not absolute).
+    CHECK(router.OnTouchDown(1, 100.0, 100.0, 1.00).empty());
+    const auto drag = router.OnTouchMove(1, 125.0, 110.0, 1.02);
+    REQUIRE(drag.size() == 1);
+    CHECK(drag[0].kind == RoutedInputAction::Kind::RelativeMove);
+    CHECK(drag[0].dx > 0);
+    CHECK(drag[0].dy > 0);
+    CHECK(drag[0].packet.size() == 12);
+    CHECK(router.OnTouchUp(1, 125.0, 110.0, 1.04).empty());
+
+    // 2. Single-finger tap -> left click (down + up).
+    CHECK(router.OnTouchDown(1, 200.0, 200.0, 2.00).empty());
+    const auto tap = router.OnTouchUp(1, 201.0, 200.0, 2.08);
+    REQUIRE(tap.size() == 2);
+    CHECK(tap[0].kind == RoutedInputAction::Kind::ButtonDown);
+    CHECK(tap[0].button == 1);
+    CHECK(tap[1].kind == RoutedInputAction::Kind::ButtonUp);
+    CHECK(tap[1].button == 1);
+
+    // 3. Tap-then-drag -> click-and-drag (left down on 2nd touch, relative moves, left up on release).
+    const auto cd_down = router.OnTouchDown(1, 202.0, 201.0, 2.20);
+    REQUIRE(cd_down.size() == 1);
+    CHECK(cd_down[0].kind == RoutedInputAction::Kind::ButtonDown);
+    CHECK(cd_down[0].button == 1);
+    const auto cd_move = router.OnTouchMove(1, 230.0, 201.0, 2.22);
+    REQUIRE(cd_move.size() == 1);
+    CHECK(cd_move[0].kind == RoutedInputAction::Kind::RelativeMove);
+    const auto cd_up = router.OnTouchUp(1, 230.0, 201.0, 2.30);
+    REQUIRE(cd_up.size() == 1);
+    CHECK(cd_up[0].kind == RoutedInputAction::Kind::ButtonUp);
+    CHECK(cd_up[0].button == 1);
+
+    // 4. Two-finger tap -> right click (button 3).
+    CHECK(router.OnTouchDown(1, 300.0, 300.0, 3.00).empty());
+    CHECK(router.OnTouchDown(2, 340.0, 300.0, 3.02).empty());
+    CHECK(router.OnTouchUp(1, 301.0, 300.0, 3.08).empty());
+    const auto rclick = router.OnTouchUp(2, 341.0, 300.0, 3.10);
+    REQUIRE(rclick.size() == 2);
+    CHECK(rclick[0].kind == RoutedInputAction::Kind::ButtonDown);
+    CHECK(rclick[0].button == 3);
+    CHECK(rclick[1].kind == RoutedInputAction::Kind::ButtonUp);
+    CHECK(rclick[1].button == 3);
+
+    // 5. Two-finger vertical drag -> scroll wheel (no spurious right click on release).
+    CHECK(router.OnTouchDown(1, 400.0, 400.0, 4.00).empty());
+    CHECK(router.OnTouchDown(2, 440.0, 400.0, 4.01).empty());
+    const auto scroll = router.OnTouchMove(1, 400.0, 460.0, 4.05);
+    REQUIRE(scroll.size() == 1);
+    CHECK(scroll[0].kind == RoutedInputAction::Kind::Scroll);
+    CHECK(scroll[0].scroll != 0);
+    CHECK(scroll[0].packet.size() == 14);
+    CHECK(router.OnTouchUp(1, 400.0, 460.0, 4.10).empty());
+    CHECK(router.OnTouchUp(2, 440.0, 400.0, 4.12).empty());
+
+    // 6. Explicit Direct Touch mode emits absolute coordinates + left click.
+    router.SetMode(TrackpadMode::Off);
+    CHECK_FALSE(router.IsTrackpadMode());
+    const auto abs_down = router.OnTouchDown(1, 500.0, 320.0, 5.00);
+    REQUIRE(abs_down.size() == 2);
+    CHECK(abs_down[0].kind == RoutedInputAction::Kind::AbsoluteMove);
+    CHECK(abs_down[0].abs_x == 500);
+    CHECK(abs_down[0].abs_y == 320);
+    CHECK(abs_down[1].kind == RoutedInputAction::Kind::ButtonDown);
+    const auto abs_up = router.OnTouchUp(1, 500.0, 320.0, 5.05);
+    REQUIRE(abs_up.size() == 1);
+    CHECK(abs_up[0].kind == RoutedInputAction::Kind::ButtonUp);
+}
+
+TEST_CASE("apollo live streaming protocol: serverinfo VD, SDP keys, cancel, ENet/AES-GCM, RTP/NV_VIDEO_PACKET & FEC") {
+    // 1. ParseServerInfoXml detects VirtualDisplayCapable & VirtualDisplayDriverReady
+    const std::string apollo_xml =
+        "<root status_code=\"200\">"
+        "<hostname>ApolloRig</hostname>"
+        "<uniqueid>DEADBEEF</uniqueid>"
+        "<HttpsPort>47984</HttpsPort>"
+        "<PairStatus>1</PairStatus>"
+        "<VirtualDisplayCapable>1</VirtualDisplayCapable>"
+        "<VirtualDisplayDriverReady>1</VirtualDisplayDriverReady>"
+        "</root>";
+    auto si = ParseServerInfoXml(apollo_xml);
+    REQUIRE(si.ok());
+    CHECK(si->virtual_display_capable);
+    CHECK(si->virtual_display_driver_ready);
+    CHECK(si->supports_apollo_virtual_display);
+
+    // 2. BuildArtemisSdp includes every mandatory Apollo cmd_announce key + bitStreamFormat
+    ResolvedStreamProfile hevc_prof;
+    hevc_prof.width = 2560;
+    hevc_prof.height = 1440;
+    hevc_prof.fps = 120;
+    hevc_prof.codec = Codec::Hevc;
+    hevc_prof.hdr = true;
+    hevc_prof.bitrate_kbps = 65000;
+    hevc_prof.fec_percentage = 15;
+    hevc_prof.audio_channels = 2;
+    const std::string sdp_hevc = BuildArtemisSdp(hevc_prof, "192.168.1.40");
+    for (std::string_view required : {
+             "x-nv-audio.surround.numChannels:2",
+             "x-nv-audio.surround.channelMask:3",
+             "x-nv-audio.surround.AudioQuality:1",
+             "x-nv-aqos.packetDuration:5",
+             "x-nv-general.featureFlags:135",
+             "x-ml-general.featureFlags:0",
+             "x-ss-general.encryptionEnabled:1",
+             "x-nv-general.useReliableUdp:13",
+             "x-nv-video[0].clientViewportWd:2560",
+             "x-nv-video[0].clientViewportHt:1440",
+             "x-nv-video[0].maxFPS:120",
+             "x-nv-video[0].packetSize:1392",
+             "x-nv-video[0].videoEncoderSlicesPerFrame:1",
+             "x-nv-video[0].maxNumReferenceFrames:1",
+             "x-nv-video[0].dynamicRangeMode:1",
+             "x-nv-video[0].encoderCscMode:",
+             "x-nv-vqos[0].bitStreamFormat:1",
+             "x-nv-vqos[0].bw.maximumBitrateKbps:65000",
+             "x-ml-video.configuredBitrateKbps:65000",
+             "x-nv-vqos[0].fec.enable:1",
+             "x-nv-vqos[0].fec.minRequiredFecPackets:2",
+             "x-nv-vqos[0].qosTrafficType:5",
+             "x-nv-aqos.qosTrafficType:4",
+         }) {
+        CHECK(sdp_hevc.find(required) != std::string::npos);
+    }
+    ResolvedStreamProfile av1_prof = hevc_prof;
+    av1_prof.codec = Codec::Av1;
+    CHECK(BuildArtemisSdp(av1_prof, "192.168.1.40").find("x-nv-vqos[0].bitStreamFormat:2") != std::string::npos);
+
+    // 3. LaunchStreamSession & CancelStreamSession via mutual-TLS transport
+    HostProfile host;
+    host.address = "192.168.1.50";
+    host.https_port = 47984;
+    ClientIdentity id;
+    id.unique_id = "0123456789abcdef";
+    id.cert_pem = "CERT";
+    id.key_pem = "KEY";
+
+    std::string seen_launch_url;
+    std::string seen_cancel_url;
+    PairingTransport mock_t;
+    mock_t.mtls_get = [&](const den::pal::artemis::MutualTlsRequest& req) {
+        den::pal::artemis::MutualTlsResponse r;
+        r.status = 200;
+        if (req.url.find("/launch?") != std::string::npos) {
+            seen_launch_url = req.url;
+            r.body = "<root status_code=\"200\"><gamesession>1</gamesession>"
+                     "<sessionUrl0>rtsp://192.168.1.50:48010</sessionUrl0></root>";
+        } else if (req.url.find("/cancel?") != std::string::npos) {
+            seen_cancel_url = req.url;
+            r.body = "<root status_code=\"200\"><cancel>1</cancel></root>";
+        }
+        return r;
+    };
+
+    LaunchParams lp;
+    lp.app_id = 881448767;
+    lp.profile = hevc_prof;
+    lp.profile.virtual_display = true;
+    lp.ri_key_hex = "00112233445566778899aabbccddeeff";
+    auto launched = LaunchStreamSession(host, id, lp, &mock_t);
+    REQUIRE(launched.ok());
+    CHECK(launched->game_session);
+    CHECK(launched->rtsp_session_url == "rtsp://192.168.1.50:48010");
+    CHECK(seen_launch_url.find("virtualDisplay=1") != std::string::npos);
+
+    auto cancelled = CancelStreamSession(host, id, &mock_t);
+    REQUIRE(cancelled.ok);
+    CHECK(seen_cancel_url.find("/cancel?uniqueid=0123456789abcdef&uuid=") != std::string::npos);
+
+    // 4. SS_PING packet layout
+    const auto ping = BuildSsPingPacket("0123456789ABCDEF", 42);
+    REQUIRE(ping.size() == 20);
+    CHECK(std::string(reinterpret_cast<const char*>(ping.data()), 16) == "0123456789ABCDEF");
+    CHECK(ping[16] == 0);
+    CHECK(ping[19] == 42);
+    CHECK(BuildSsPingPacket("", 1) == std::vector<std::uint8_t>{0x50, 0x49, 0x4E, 0x47});
+
+    // 5. AES-128-GCM + Sunshine encrypted control framing (0x0001 -> 0x0206 input / 0x0302 IDR / 0x0307 START_B)
+    const std::array<std::uint8_t, 16> key = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                              0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+    GamepadInputState gp;
+    gp.button_flags = 0x1000;
+    const auto gp_pkt = EncodeGamepadPacket(gp);
+    const auto enc_ctrl = BuildEncryptedControlMessage(key, 7, 0x0206u, gp_pkt, false);
+    REQUIRE(enc_ctrl.size() == 8 + 16 + 4 + gp_pkt.size());
+    CHECK(enc_ctrl[0] == 0x01);
+    CHECK(enc_ctrl[1] == 0x00);
+    const std::uint16_t enc_len = static_cast<std::uint16_t>(enc_ctrl[2] | (enc_ctrl[3] << 8));
+    CHECK(enc_len == 4 + 16 + 4 + gp_pkt.size());
+
+    std::array<std::uint8_t, 16> iv16{};
+    iv16[0] = 7;
+    std::vector<std::uint8_t> decrypted_ctrl;
+    REQUIRE(Aes128GcmDecrypt(key, iv16,
+                             std::span<const std::uint8_t>(enc_ctrl).subspan(24),
+                             std::span<const std::uint8_t>(enc_ctrl).subspan(8, 16),
+                             decrypted_ctrl));
+    REQUIRE(decrypted_ctrl.size() == 4 + gp_pkt.size());
+    CHECK(decrypted_ctrl[0] == 0x06);
+    CHECK(decrypted_ctrl[1] == 0x02);
+    CHECK(std::vector<std::uint8_t>(decrypted_ctrl.begin() + 4, decrypted_ctrl.end()) == gp_pkt);
+
+    const auto enc_idr = BuildEncryptedControlMessage(key, 8, 0x0302u, std::array<std::uint8_t, 2>{0, 0}, true);
+    CHECK(enc_idr.size() == 8 + 16 + 4 + 2);
+    const auto enc_start_b = BuildEncryptedControlMessage(key, 9, 0x0307u, std::array<std::uint8_t, 1>{0}, false);
+    CHECK(enc_start_b.size() == 8 + 16 + 4 + 1);
+
+    // SS_ENC_CONTROL_V2 (enc_v2=true): 12-byte IV {seq_le32, 0..0, 'C', 'C'} with multi-byte seq
+    const std::uint32_t v2_seq = 0x12345678u;
+    const std::array<std::uint8_t, 1> start_b_payload = {0x00};
+    const auto enc_v2_pkt = BuildEncryptedControlMessage(key, v2_seq, 0x0307u, start_b_payload, true);
+    REQUIRE(enc_v2_pkt.size() == 8 + 16 + 4 + 1);
+    CHECK(enc_v2_pkt[4] == 0x78u);
+    CHECK(enc_v2_pkt[5] == 0x56u);
+    CHECK(enc_v2_pkt[6] == 0x34u);
+    CHECK(enc_v2_pkt[7] == 0x12u);
+    const std::array<std::uint8_t, 12> iv12_cc = {0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0, 0, 0, 'C', 'C'};
+    std::vector<std::uint8_t> dec_v2;
+    REQUIRE(Aes128GcmDecrypt(key, iv12_cc,
+                             std::span<const std::uint8_t>(enc_v2_pkt).subspan(24),
+                             std::span<const std::uint8_t>(enc_v2_pkt).subspan(8, 16),
+                             dec_v2));
+    REQUIRE(dec_v2.size() == 5);
+    CHECK(dec_v2[0] == 0x07u);
+    CHECK(dec_v2[1] == 0x03u);
+    CHECK(dec_v2[2] == 0x01u);
+    CHECK(dec_v2[3] == 0x00u);
+    CHECK(dec_v2[4] == 0x00u);
+
+    // Legacy enc_v2=false encodes all 4 LE bytes of seq in the 16-byte IV
+    const std::uint32_t v1_seq = 0x01020304u;
+    const auto enc_v1_pkt = BuildEncryptedControlMessage(key, v1_seq, 0x0200u, {}, false);
+    REQUIRE(enc_v1_pkt.size() == 8 + 16 + 4);
+    const std::array<std::uint8_t, 16> iv16_le = {0x04, 0x03, 0x02, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::vector<std::uint8_t> dec_v1;
+    REQUIRE(Aes128GcmDecrypt(key, iv16_le,
+                             std::span<const std::uint8_t>(enc_v1_pkt).subspan(24),
+                             std::span<const std::uint8_t>(enc_v1_pkt).subspan(8, 16),
+                             dec_v1));
+    REQUIRE(dec_v1.size() == 4);
+    CHECK(dec_v1[0] == 0x00u);
+    CHECK(dec_v1[1] == 0x02u);
+
+    // 6. ENet v1.3 handshake + reliable command framing
+    const auto enet_conn = BuildEnetConnectPacket(0x12345678u, 0xAABBCCDDu, 500);
+    REQUIRE(enet_conn.size() == 52);
+    CHECK(enet_conn[4] == 0x82u); // CONNECT | ACKNOWLEDGE
+
+    // Synthesize server VERIFY_CONNECT reply
+    std::vector<std::uint8_t> vc(48, 0);
+    vc[0] = 0x80; vc[1] = 0x00; vc[2] = 0x01; vc[3] = 0xF4; // peerID=0 + SENT_TIME, sentTime=500
+    vc[4] = 0x83; vc[5] = 0xFF; vc[6] = 0x00; vc[7] = 0x01; // VERIFY_CONNECT|ACK, rseq=1
+    vc[8] = 0x00; vc[9] = 0x02;                             // server_peer_id = 2
+    vc[10] = 0x01; vc[11] = 0x02;                           // incoming_session=1, outgoing_session=2
+    EnetVerifyConnectInfo vc_info{};
+    REQUIRE(ParseEnetVerifyConnect(vc, vc_info));
+    CHECK(vc_info.server_peer_id == 2);
+    CHECK(vc_info.outgoing_session_id == 2);
+    CHECK(vc_info.reliable_seq == 1);
+
+    const auto enet_ack = BuildEnetAckPacket(vc_info.server_peer_id, vc_info.outgoing_session_id, 0xFF,
+                                             vc_info.reliable_seq, vc_info.header_sent_time, 505);
+    REQUIRE(enet_ack.size() == 12);
+    CHECK(enet_ack[0] == 0xA0); // 0x8000 | (2 << 12) | 2 = 0xA002
+    CHECK(enet_ack[1] == 0x02);
+    const auto enet_rel = BuildEnetSendReliablePacket(2, 2, 0, 2, 510, enc_ctrl);
+    CHECK(enet_rel.size() == 10 + enc_ctrl.size());
+    CHECK(BuildEnetDisconnectPacket(2, 2, 3, 520).size() == 12);
+
+    // 7. NV_VIDEO_PACKET + RTP + FRAME_HEADER single-shard, multi-shard & nanors FEC reassembly
+    auto build_apollo_shard = [](std::uint32_t frame_idx,
+                                 std::uint16_t rtp_seq,
+                                 std::uint8_t block_idx,
+                                 std::uint8_t block_count,
+                                 std::uint16_t shard_idx,
+                                 std::uint16_t data_shards,
+                                 std::uint8_t fec_pct,
+                                 std::uint8_t flags,
+                                 const std::vector<std::uint8_t>& payload) {
+        std::vector<std::uint8_t> pkt(32 + payload.size(), 0);
+        pkt[0] = 0x90; // RTP v2 + FLAG_EXTENSION
+        pkt[2] = static_cast<std::uint8_t>(rtp_seq >> 8);
+        pkt[3] = static_cast<std::uint8_t>(rtp_seq & 0xFF);
+        // NV_VIDEO_PACKET at offset 16
+        const std::uint32_t spi = static_cast<std::uint32_t>(rtp_seq) << 8;
+        pkt[16] = static_cast<std::uint8_t>(spi & 0xFF);
+        pkt[17] = static_cast<std::uint8_t>((spi >> 8) & 0xFF);
+        pkt[18] = static_cast<std::uint8_t>((spi >> 16) & 0xFF);
+        pkt[19] = static_cast<std::uint8_t>((spi >> 24) & 0xFF);
+        pkt[20] = static_cast<std::uint8_t>(frame_idx & 0xFF);
+        pkt[21] = static_cast<std::uint8_t>((frame_idx >> 8) & 0xFF);
+        pkt[22] = static_cast<std::uint8_t>((frame_idx >> 16) & 0xFF);
+        pkt[23] = static_cast<std::uint8_t>((frame_idx >> 24) & 0xFF);
+        pkt[24] = flags;
+        pkt[26] = 0x10;
+        pkt[27] = static_cast<std::uint8_t>((block_idx << 4) | ((block_count - 1) << 6));
+        const std::uint32_t fec_info = (static_cast<std::uint32_t>(shard_idx) << 12) |
+                                       (static_cast<std::uint32_t>(data_shards) << 22) |
+                                       (static_cast<std::uint32_t>(fec_pct) << 4);
+        pkt[28] = static_cast<std::uint8_t>(fec_info & 0xFF);
+        pkt[29] = static_cast<std::uint8_t>((fec_info >> 8) & 0xFF);
+        pkt[30] = static_cast<std::uint8_t>((fec_info >> 16) & 0xFF);
+        pkt[31] = static_cast<std::uint8_t>((fec_info >> 24) & 0xFF);
+        std::memcpy(pkt.data() + 32, payload.data(), payload.size());
+        return pkt;
+    };
+
+    ApolloVideoDepacketizer dep(Codec::Av1, 2);
+    bool needs_idr = false;
+
+    // 7a. Single-shard IDR frame with 8-byte FRAME_HEADER and lastPayloadLen trimming
+    std::vector<std::uint8_t> single_payload = {
+        0x01, 15, 0, 2, 14, 0, 0, 0,             // FRAME_HEADER: type=1, latency=15 (1.5ms), frameType=2(IDR), lastPayloadLen=14
+        0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC,     // 6 bytes of AV1 OBU payload
+        0x00, 0x00, 0x00, 0x00                  // trailing FEC zero-padding to trim
+    };
+    const auto single_pkt = build_apollo_shard(1, 100, 0, 1, 0, 1, 0, 0x07, single_payload);
+    auto out1 = dep.PushDatagram(single_pkt, needs_idr);
+    CHECK_FALSE(needs_idr);
+    REQUIRE(out1.size() == 1);
+    CHECK(out1[0].frame_index == 1);
+    CHECK(out1[0].is_idr);
+    CHECK(out1[0].host_latency_tenth_ms == 15);
+    CHECK(out1[0].bitstream == std::vector<std::uint8_t>{0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC});
+
+    // 7b. Multi-shard frame with 1 lost data shard recovered via nanors GF(256) parity!
+    std::vector<std::vector<std::uint8_t>> data_shards(3);
+    data_shards[0] = build_apollo_shard(2, 101, 0, 1, 0, 3, 50, 0x05,
+                                        {0x01, 0, 0, 1, 4, 0, 0, 0, 0xAA, 0xBB, 0xCC, 0xDD});
+    data_shards[1] = build_apollo_shard(2, 102, 0, 1, 1, 3, 50, 0x01,
+                                        {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0x11, 0x22});
+    data_shards[2] = build_apollo_shard(2, 103, 0, 1, 2, 3, 50, 0x03,
+                                        {0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    const auto parity = EncodeNanoRsParity(data_shards, 2);
+    REQUIRE(parity.size() == 2);
+
+    // Stamp parity shards with RTP + NV_VIDEO_PACKET headers just like Apollo stream.cpp does
+    std::vector<std::uint8_t> parity0 = parity[0];
+    std::vector<std::uint8_t> parity1 = parity[1];
+    auto stamp_parity = [&](std::vector<std::uint8_t>& p, std::uint16_t seq, std::uint16_t idx) {
+        p[0] = 0x90;
+        p[2] = static_cast<std::uint8_t>(seq >> 8);
+        p[3] = static_cast<std::uint8_t>(seq & 0xFF);
+        p[20] = 2; p[21] = 0; p[22] = 0; p[23] = 0;
+        p[27] = 0x00;
+        const std::uint32_t fi = (static_cast<std::uint32_t>(idx) << 12) | (3u << 22) | (50u << 4);
+        p[28] = static_cast<std::uint8_t>(fi & 0xFF);
+        p[29] = static_cast<std::uint8_t>((fi >> 8) & 0xFF);
+        p[30] = static_cast<std::uint8_t>((fi >> 16) & 0xFF);
+        p[31] = static_cast<std::uint8_t>((fi >> 24) & 0xFF);
+    };
+    stamp_parity(parity0, 104, 3);
+    stamp_parity(parity1, 105, 4);
+
+    // Drop data_shards[1] completely; feed shard 0, shard 2, and parity0!
+    CHECK(dep.PushDatagram(data_shards[0], needs_idr).empty());
+    CHECK(dep.PushDatagram(data_shards[2], needs_idr).empty());
+    auto out2 = dep.PushDatagram(parity0, needs_idr);
+    REQUIRE(out2.size() == 1);
+    CHECK(out2[0].frame_index == 2);
+    CHECK_FALSE(out2[0].is_idr);
+    CHECK(out2[0].recovered_via_fec);
+    CHECK(out2[0].recovered_shards == 1);
+    const std::vector<std::uint8_t> expected2 = {
+        0xAA, 0xBB, 0xCC, 0xDD,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0x11, 0x22,
+        0xDE, 0xAD, 0xBE, 0xEF
+    };
+    CHECK(out2[0].bitstream == expected2);
+}
+
+TEST_CASE("artemis streaming: stateless RTSP transactions and app_id == 0 fallback resolution") {
+    // 1. Per-transaction RTSP exchange (fresh TCP socket per command, with and without Content-Length).
+    den::pal::net::SetLoopbackOnly(true);
+    auto listener_res = den::pal::net::ListenTcp(0);
+    REQUIRE(listener_res.ok());
+    auto listener = listener_res.take();
+    const std::uint16_t rtsp_port = listener->Port();
+    REQUIRE(rtsp_port != 0);
+
+    std::thread server_thread([&] {
+        auto accept_and_read = [&](double timeout_s = 3.0) -> std::unique_ptr<den::pal::net::TcpConnection> {
+            const double deadline = den::pal::NowSeconds() + timeout_s;
+            std::unique_ptr<den::pal::net::TcpConnection> conn;
+            while (den::pal::NowSeconds() < deadline) {
+                conn = listener->Accept();
+                if (conn) {
+                    break;
+                }
+                den::pal::SleepMs(1);
+            }
+            if (!conn) {
+                return nullptr;
+            }
+            std::string req;
+            std::array<std::uint8_t, 1024> buf{};
+            while (den::pal::NowSeconds() < deadline && req.find("\r\n\r\n") == std::string::npos) {
+                const long n = conn->Receive(buf);
+                if (n > 0) {
+                    req.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(n));
+                } else if (n < 0) {
+                    break;
+                } else {
+                    den::pal::SleepMs(1);
+                }
+            }
+            return conn;
+        };
+        auto send_all = [&](den::pal::net::TcpConnection& c, std::string_view text) {
+            std::size_t off = 0;
+            while (off < text.size()) {
+                const long n = c.Send(std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(text.data() + off), text.size() - off));
+                if (n > 0) {
+                    off += static_cast<std::size_t>(n);
+                } else if (n < 0) {
+                    break;
+                } else {
+                    den::pal::SleepMs(1);
+                }
+            }
+        };
+
+        // Tx 1: Content-Length present (keeps socket briefly open to prove Content-Length stops read immediately)
+        if (auto c1 = accept_and_read()) {
+            send_all(*c1, "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 5\r\n\r\nhello");
+            den::pal::SleepMs(40);
+        }
+        // Tx 2: No Content-Length + Content-Type: application/sdp + split body + clean EOF
+        if (auto c2 = accept_and_read()) {
+            send_all(*c2, "RTSP/1.0 200 OK\r\nCSeq: 2\r\nContent-Type: application/sdp\r\n\r\n");
+            den::pal::SleepMs(5);
+            send_all(*c2, "v=0\r\na=x-ss-general.encryptionEnabled:1\r\n");
+        }
+        // Tx 3: No Content-Length + empty body + clean EOF (Apollo OPTIONS/SETUP style)
+        if (auto c3 = accept_and_read()) {
+            send_all(*c3,
+                     "RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: DEADBEEFCAFE;timeout = 90\r\n"
+                     "Transport: server_port=48000\r\n\r\n");
+        }
+        // Tx 4: No Content-Length + Content-Type: application/sdp + short idle without immediate close
+        if (auto c4 = accept_and_read()) {
+            send_all(*c4, "RTSP/1.0 200 OK\r\nCSeq: 4\r\nContent-Type: application/sdp\r\n\r\nv=0\r\ns=idle\r\n");
+            den::pal::SleepMs(350);
+        }
+    });
+
+    const std::string base = std::format("rtsp://127.0.0.1:{}", rtsp_port);
+    auto r1 = SendRtspTransaction("127.0.0.1", rtsp_port, BuildRtspRequest("OPTIONS", base, 1), 3000);
+    REQUIRE(r1.ok());
+    CHECK(r1->status_code == 200);
+    CHECK(r1->headers.at("cseq") == "1");
+    CHECK(r1->body == "hello");
+
+    auto r2 = SendRtspTransaction("127.0.0.1", rtsp_port, BuildRtspRequest("DESCRIBE", base, 2), 3000);
+    REQUIRE(r2.ok());
+    CHECK(r2->status_code == 200);
+    CHECK(r2->body == "v=0\r\na=x-ss-general.encryptionEnabled:1\r\n");
+
+    auto r3 = SendRtspTransaction("127.0.0.1", rtsp_port,
+                                  BuildRtspRequest("SETUP", base + "/streamid=audio/0/0", 3), 3000);
+    REQUIRE(r3.ok());
+    CHECK(r3->status_code == 200);
+    CHECK(r3->headers.at("session") == "DEADBEEFCAFE;timeout = 90");
+    CHECK(r3->body.empty());
+
+    const double t4_start = den::pal::NowSeconds();
+    auto r4 = SendRtspTransaction("127.0.0.1", rtsp_port, BuildRtspRequest("DESCRIBE", base, 4), 5000);
+    const double t4_elapsed = den::pal::NowSeconds() - t4_start;
+    REQUIRE(r4.ok());
+    CHECK(r4->status_code == 200);
+    CHECK(r4->body == "v=0\r\ns=idle\r\n");
+    CHECK(t4_elapsed < 1.5);
+
+    server_thread.join();
+
+    // 2. Unsigned 32-bit app ID parsing & URL formatting.
+    const std::string big_id_xml =
+        "<root status_code=\"200\">"
+        "<App><ID>3000000000</ID><AppTitle>BigIdApp</AppTitle><IsHdrSupported>0</IsHdrSupported></App>"
+        "</root>";
+    auto big_apps = ParseAppListXml(big_id_xml);
+    REQUIRE(big_apps.ok());
+    REQUIRE(big_apps->size() == 1);
+
+    HostProfile host;
+    host.address = "192.168.1.50";
+    host.https_port = 47984;
+    ClientIdentity id;
+    id.unique_id = "0123456789abcdef";
+    id.cert_pem = "CERT";
+    id.key_pem = "KEY";
+
+    LaunchParams big_lp;
+    big_lp.app_id = (*big_apps)[0].id;
+    big_lp.ri_key_hex = "00112233445566778899aabbccddeeff";
+    CHECK(BuildLaunchUrl(host, id.unique_id, big_lp).find("appid=3000000000") != std::string::npos);
+
+    // 3. app_id == 0 fallback resolution & 404 recovery via /applist.
+    const std::vector<RemoteApp> sample_apps = {
+        {881448767, "Desktop", true},
+        {1001, "Steam Big Picture", true},
+        {2002, "Cyberpunk 2077", true},
+    };
+    CHECK(ResolveAppIdFromList(sample_apps, "cyberpunk 2077") == 2002);
+    CHECK(ResolveAppIdFromList(sample_apps, "Missing Game") == 881448767);
+    CHECK(ResolveAppIdFromList({}, "Desktop") == 0);
+
+    int applist_calls = 0;
+    std::vector<std::string> launch_urls;
+    PairingTransport mock_t;
+    mock_t.mtls_get = [&](const den::pal::artemis::MutualTlsRequest& req) {
+        den::pal::artemis::MutualTlsResponse r;
+        r.status = 200;
+        if (req.url.find("/applist?") != std::string::npos) {
+            ++applist_calls;
+            r.body = "<root status_code=\"200\">"
+                     "<App><ID>881448767</ID><AppTitle>Desktop</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+                     "<App><ID>1001</ID><AppTitle>Steam Big Picture</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+                     "<App><ID>2002</ID><AppTitle>Cyberpunk 2077</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+                     "</root>";
+        } else if (req.url.find("/launch?") != std::string::npos) {
+            launch_urls.push_back(req.url);
+            if (req.url.find("appid=999999") != std::string::npos) {
+                r.body = "<root status_code=\"404\" status_message=\"Cannot find requested application\">"
+                         "<gamesession>0</gamesession></root>";
+            } else {
+                r.body = "<root status_code=\"200\"><gamesession>1</gamesession>"
+                         "<sessionUrl0>rtsp://192.168.1.50:48010</sessionUrl0></root>";
+            }
+        }
+        return r;
+    };
+
+    // 3a. app_id == 0 resolves app_title via /applist before calling /launch.
+    LaunchParams lp_zero;
+    lp_zero.app_id = 0;
+    lp_zero.ri_key_hex = "00112233445566778899aabbccddeeff";
+    auto res_zero = LaunchOrResolveStreamSession(host, id, lp_zero, "Cyberpunk 2077", 0, &mock_t);
+    REQUIRE(res_zero.ok());
+    CHECK(applist_calls == 1);
+    CHECK(lp_zero.app_id == 2002);
+    REQUIRE(launch_urls.size() == 1);
+    CHECK(launch_urls[0].find("appid=2002") != std::string::npos);
+
+    // 3b. app_id == 0 with unmatched title falls back to "Desktop".
+    LaunchParams lp_desktop;
+    lp_desktop.app_id = 0;
+    lp_desktop.ri_key_hex = "00112233445566778899aabbccddeeff";
+    auto res_desktop = LaunchOrResolveStreamSession(host, id, lp_desktop, "NotInstalled", 0, &mock_t);
+    REQUIRE(res_desktop.ok());
+    CHECK(lp_desktop.app_id == 881448767);
+
+    // 3c. Stale app_id returns 404 -> recovers via /applist and retries /launch with real ID.
+    launch_urls.clear();
+    LaunchParams lp_stale;
+    lp_stale.app_id = 999999;
+    lp_stale.ri_key_hex = "00112233445566778899aabbccddeeff";
+    auto res_stale = LaunchOrResolveStreamSession(host, id, lp_stale, "Steam Big Picture", 0, &mock_t);
+    REQUIRE(res_stale.ok());
+    CHECK(lp_stale.app_id == 1001);
+    REQUIRE(launch_urls.size() == 2);
+    CHECK(launch_urls[0].find("appid=999999") != std::string::npos);
+    CHECK(launch_urls[1].find("appid=1001") != std::string::npos);
+}
+
+TEST_CASE("artemis streaming: CancelStreamSession timeout/status and Stop() retry on launch-attempted session") {
+    HostProfile host;
+    host.id = "pc-cancel-test";
+    host.name = "CancelRig";
+    host.address = "127.0.0.1";
+    host.http_port = 1;
+    host.https_port = 47984;
+
+    ClientIdentity id;
+    id.unique_id = "0123456789abcdef";
+    id.cert_pem = "CERT";
+    id.key_pem = "KEY";
+
+    // 1. CancelStreamSession checks HTTP/XML status and uses a 12-second timeout.
+    int seen_timeout = 0;
+    PairingTransport cancel_t;
+    cancel_t.mtls_get = [&](const den::pal::artemis::MutualTlsRequest& req) {
+        seen_timeout = req.timeout_seconds;
+        den::pal::artemis::MutualTlsResponse r;
+        r.status = 200;
+        r.body = "<root status_code=\"503\" status_message=\"Busy\"/>";
+        return r;
+    };
+    const den::Status xml_fail = CancelStreamSession(host, id, &cancel_t);
+    CHECK_FALSE(xml_fail.ok);
+    CHECK(seen_timeout == 12);
+    CHECK(xml_fail.error == "Busy");
+
+    // 2. StreamSession::Stop() sends /cancel even when /launch failed (launch_attempted_ == true),
+    //    and retries once after 250 ms if the first /cancel fails.
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "emuden-artemis-cancel-retry-test";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    std::atomic<bool> launch_called{false};
+    std::atomic<int> cancel_calls{0};
+    PairingTransport session_t;
+    session_t.mtls_get = [&](const den::pal::artemis::MutualTlsRequest& req) {
+        den::pal::artemis::MutualTlsResponse r;
+        if (req.url.find("/launch?") != std::string::npos || req.url.find("/resume?") != std::string::npos) {
+            launch_called.store(true, std::memory_order_release);
+            r.status = 500;
+            r.error = "Simulated mid-launch abort";
+            return r;
+        }
+        if (req.url.find("/cancel?") != std::string::npos) {
+            const int attempt = cancel_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (attempt == 1) {
+                r.status = 503;
+                r.error = "Transient error";
+            } else {
+                r.status = 200;
+                r.body = "<root status_code=\"200\"><cancel>1</cancel></root>";
+            }
+            return r;
+        }
+        r.status = 404;
+        return r;
+    };
+
+    StreamSessionConfig cfg;
+    cfg.host = host;
+    cfg.app_id = 1001;
+    cfg.app_title = "Desktop";
+    cfg.streaming_dir = tmp_dir;
+    cfg.client_caps = Handheld120HzHdrCaps();
+    cfg.custom_transport = &session_t;
+
+    {
+        StreamSession session;
+        session.Start(cfg);
+        const double deadline = den::pal::NowSeconds() + 15.0;
+        while (den::pal::NowSeconds() < deadline &&
+               (!launch_called.load(std::memory_order_acquire) ||
+                session.State() == StreamState::Connecting)) {
+            den::pal::SleepMs(10);
+        }
+        REQUIRE(launch_called.load(std::memory_order_acquire));
+
+        session.Stop();
+        CHECK(session.State() == StreamState::Disconnected);
+        CHECK(cancel_calls.load(std::memory_order_acquire) == 2);
+
+        // Stop() is idempotent and does not re-send /cancel.
+        session.Stop();
+        CHECK(cancel_calls.load(std::memory_order_acquire) == 2);
+    }
+
+    std::filesystem::remove_all(tmp_dir);
+}
+
+TEST_CASE("artemis streaming: Desktop virtual display cancels stale paused session and launches fresh with sops=1") {
+    HostProfile host;
+    host.id = "pc-desktop-vd";
+    host.name = "DesktopRig";
+    host.address = "192.168.1.50";
+    host.http_port = 47989;
+    host.https_port = 47984;
+    host.supports_apollo_virtual_display = true;
+
+    ClientIdentity id;
+    id.unique_id = "0123456789abcdef";
+    id.cert_pem = "CERT";
+    id.key_pem = "KEY";
+
+    // 1. BuildLaunchUrl emits sops=1 and virtualDisplay=1 when configured.
+    LaunchParams lp;
+    lp.app_id = 881448767;
+    lp.ri_key_hex = "00112233445566778899aabbccddeeff";
+    lp.sops = true;
+    lp.profile.virtual_display = true;
+    const std::string url = BuildLaunchUrl(host, id.unique_id, lp);
+    CHECK(url.find("sops=1") != std::string::npos);
+    CHECK(url.find("virtualDisplay=1") != std::string::npos);
+
+    // 2. Desktop virtual-display launch with a matching paused current_game_id cancels first and issues /launch (not /resume).
+    std::vector<std::string> urls;
+    PairingTransport mock_t;
+    mock_t.mtls_get = [&](const den::pal::artemis::MutualTlsRequest& req) {
+        urls.push_back(req.url);
+        den::pal::artemis::MutualTlsResponse r;
+        r.status = 200;
+        if (req.url.find("/cancel?") != std::string::npos) {
+            r.body = "<root status_code=\"200\"><cancel>1</cancel></root>";
+        } else if (req.url.find("/launch?") != std::string::npos) {
+            r.body = "<root status_code=\"200\"><gamesession>1</gamesession>"
+                     "<sessionUrl0>rtsp://192.168.1.50:48010</sessionUrl0></root>";
+        } else if (req.url.find("/resume?") != std::string::npos) {
+            r.body = "<root status_code=\"200\"><resume>1</resume>"
+                     "<sessionUrl0>rtsp://192.168.1.50:48010</sessionUrl0></root>";
+        } else {
+            r.status = 404;
+        }
+        return r;
+    };
+
+    LaunchParams desktop_lp = lp;
+    desktop_lp.resume = false;
+    auto desktop_res = LaunchOrResolveStreamSession(host, id, desktop_lp, "Desktop", 881448767, &mock_t);
+    REQUIRE(desktop_res.ok());
+    REQUIRE(urls.size() == 2);
+    CHECK(urls[0].find("/cancel?") != std::string::npos);
+    CHECK(urls[1].find("/launch?") != std::string::npos);
+    CHECK(urls[1].find("virtualDisplay=1") != std::string::npos);
+    CHECK(urls[1].find("sops=1") != std::string::npos);
+    CHECK_FALSE(desktop_lp.resume);
+
+    // 3. Non-Desktop games keep /resume when current_game_id matches.
+    urls.clear();
+    LaunchParams game_lp = lp;
+    game_lp.app_id = 2002;
+    game_lp.resume = true;
+    auto game_res = LaunchOrResolveStreamSession(host, id, game_lp, "Cyberpunk 2077", 2002, &mock_t);
+    REQUIRE(game_res.ok());
+    REQUIRE(urls.size() == 1);
+    CHECK(urls[0].find("/resume?") != std::string::npos);
+}

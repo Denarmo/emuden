@@ -30,7 +30,19 @@ public:
     void Build() override {
         Services& svc = Svc();
         const std::string system = Param("system");
-        const auto core = svc.plugins->CoreFor(system);
+        const std::string core_id = Param("core");
+        std::optional<plugins::CoreInfo> core;
+        if (!core_id.empty()) {
+            for (const plugins::CoreInfo& candidate : svc.plugins->CoresFor(system)) {
+                if (candidate.id == core_id) {
+                    core = candidate;
+                    break;
+                }
+            }
+        }
+        if (!core) {
+            core = svc.plugins->CoreFor(system);
+        }
         const std::string what = core && !core->name.empty() ? core->name : SystemName(system);
         ui::Node* content = BuildPlainFrame(*this, TrF("install.title", what));
         content->align = ui::Align::Center;
@@ -74,7 +86,7 @@ public:
         cancel->width = 200;
 
         if (!job_ && !failed_ && !ask) {
-            job_ = svc.plugins->Install(system);
+            job_ = core_id.empty() ? svc.plugins->Install(system) : svc.plugins->InstallCore(system, core_id);
         }
     }
 

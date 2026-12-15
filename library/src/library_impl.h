@@ -38,6 +38,7 @@ public:
     std::vector<Folder> Folders() const override;
     Status AddFolder(const std::string& path, const std::string& system) override;
     Status RemoveFolder(const std::string& path) override;
+    Status DeleteGame(const std::string& id) override;
     JobPtr Scan() override;
     std::uint64_t Revision() const override;
     std::vector<Entry> Entries() const override;

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <fstream>
 
 #include "den/base/files.h"
 #include "den/base/json.h"
@@ -10,6 +11,19 @@
 #include "manifest_parts.h"
 
 namespace den::plugins {
+
+bool GameMatch::MatchesFile(const std::filesystem::path& path) const {
+    if (Empty()) {
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary);
+    std::string code(length, '\0');
+    if (!in.seekg(static_cast<std::streamoff>(offset)) ||
+        !in.read(code.data(), static_cast<std::streamsize>(code.size()))) {
+        return false;
+    }
+    return std::find(codes.begin(), codes.end(), code) != codes.end();
+}
 
 Result<Download> ParseDownload(const JsonValue& value, bool local, bool whole_zip) {
     static const char* const KNOWN[] = {"url",  "sha256",           "size",   "archive",
@@ -119,14 +133,50 @@ Result<Component> ParseComponent(const JsonValue& value, bool developer) {
     if (const JsonValue* games = value.Find("games")) {
         const JsonValue* offset = games->Find("offset");
         const JsonValue* length = games->Find("length");
+        const std::string encoding = games->String("encoding");
         if (offset != nullptr && length != nullptr && offset->kind == JsonValue::Kind::Number &&
             length->kind == JsonValue::Kind::Number && offset->number >= 0 && offset->number < (1 << 24) &&
-            length->number >= 1 && length->number <= 64) {
+            length->number >= 1 && length->number <= 64 &&
+            (encoding.empty() || encoding == "ascii" || encoding == "hex")) {
             component.games.offset = static_cast<std::uint64_t>(offset->number);
             component.games.length = static_cast<std::uint32_t>(length->number);
+            const bool hex = encoding == "hex";
             for (std::string& code : json::Strings(*games, "codes", false)) {
-                if (code.size() == component.games.length) {
-                    component.games.codes.push_back(std::move(code));
+                if (!hex) {
+                    if (code.size() == component.games.length) {
+                        component.games.codes.push_back(std::move(code));
+                    }
+                    continue;
+                }
+                if (code.size() != static_cast<std::size_t>(component.games.length) * 2) {
+                    continue;
+                }
+                std::string bytes;
+                bytes.reserve(component.games.length);
+                bool valid = true;
+                for (std::size_t i = 0; i < code.size(); i += 2) {
+                    const auto nibble = [](char c) -> int {
+                        if (c >= '0' && c <= '9') {
+                            return c - '0';
+                        }
+                        if (c >= 'a' && c <= 'f') {
+                            return 10 + (c - 'a');
+                        }
+                        if (c >= 'A' && c <= 'F') {
+                            return 10 + (c - 'A');
+                        }
+                        return -1;
+                    };
+                    const int hi = nibble(code[i]);
+                    const int lo = nibble(code[i + 1]);
+                    if (hi < 0 || lo < 0) {
+                        valid = false;
+                        break;
+                    }
+                    bytes.push_back(static_cast<char>((hi << 4) | lo));
+                }
+                if (valid) {
+                    component.games.codes.push_back(std::move(bytes));
                 }
             }
         }

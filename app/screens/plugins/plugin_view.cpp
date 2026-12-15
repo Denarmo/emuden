@@ -16,6 +16,7 @@
 #include "den/app/pages.h"
 #include "den/app/registry.h"
 #include "den/base/files.h"
+#include "den/base/json.h"
 #include "den/platform/pal.h"
 #include "den/app/feature_api.h"
 #include "model_render.h"
@@ -70,7 +71,15 @@ public:
         const bool known = host && FindFeaturePlugin(id_, plugin);
         host_revision_ = host ? host->Revision() : 0;
         if (known && !opened_ && start_error_.empty()) {
-            const Status started = host->Open(id_);
+            JsonValue launch_arg = JsonObject();
+            for (const char* key : {"game_id", "title_id", "game_name", "system"}) {
+                if (const std::string val = Param(key); !val.empty()) {
+                    launch_arg.members.emplace_back(key, JsonString(val));
+                }
+            }
+            const Status started = launch_arg.members.empty()
+                                       ? host->Open(id_)
+                                       : host->Open(id_, launch_arg);
             opened_ = started.ok;
             start_error_ = started.ok ? std::string() : started.error;
         }

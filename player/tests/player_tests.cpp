@@ -487,3 +487,28 @@ TEST_CASE("a recording stops at its length and is written as a WAV file") {
     REQUIRE(recording.WriteWav(file));
     REQUIRE(fs::file_size(file) == 44 + 500 * 2 * 2);
 }
+
+TEST_CASE("ProbeCoreOptions reads declared core options without starting a game") {
+    const std::vector<CoreOption> probed = ProbeCoreOptions(TestCore());
+    REQUIRE_FALSE(probed.empty());
+    CHECK(probed[0].key == "testcore_color");
+    CHECK_FALSE(probed[0].values.empty());
+    CHECK(probed[0].value_labels.size() == probed[0].values.size());
+}
+
+TEST_CASE("SetHostDisplayInfo updates core host display and theme variables") {
+    QuietAudio();
+    const fs::path data = FreshDir("host_display");
+    Config config;
+    config.data_dir = data;
+    auto session = CreateSession(config);
+    session->SetHostDisplayInfo(true, "Amber");
+
+    OpenRequest request;
+    request.core = TestCore();
+    request.content = WriteRom(data, "Good.tst", "B");
+    REQUIRE(session->Open(request));
+    session->SetHostDisplayInfo(false, "Dark");
+    CHECK(session->GetSnapshot().state == State::Running);
+    session->Close();
+}

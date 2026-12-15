@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "den/base/files.h"
 #include "den/plugins/feature_host.h"
 #include "den/plugins/feature_manifest.h"
 #include "den/plugins/feature_services.h"
@@ -58,6 +59,7 @@ public:
     JobPtr Install(const std::string& id, bool consent) override;
     JobPtr Remove(const std::string& id, bool delete_data, bool delete_hacks, bool undo_mods) override;
     Status Open(const std::string& id) override;
+    Status Open(const std::string& id, const JsonValue& arg) override;
     void Close(const std::string& id) override;
     void Reload(const std::string& id) override;
     void Rescan() override {
@@ -74,7 +76,8 @@ public:
     void SetSyncLink(std::shared_ptr<SyncLink> link) override;
     void Invoke(const std::string& id, std::vector<std::string> path, std::vector<JsonValue> args,
                 std::function<void(Result<std::vector<JsonValue>>)> done,
-                std::function<void(double, double)> progress) override;
+                std::function<void(double, double)> progress,
+                std::shared_ptr<std::atomic<bool>> call_cancel = {}) override;
     std::string LendFile(const std::string& id, const fs::path& file) override;
     void ReturnFile(const std::string& token) override;
     /// Blocks until the plugin's script has finished what was posted to it, or waits for an
@@ -103,6 +106,13 @@ private:
     /// <data>/mods/<id>: the records of den.mods, kept apart from the plugin's own data.
     fs::path ModsDir(const std::string& id) const {
         return config_.data_dir / "mods" / PathOf(id);
+    }
+    /// <data>/mods (or $EMUDEN_MODS_DIR): per-title console mods (e.g. switch2/<TITLE_ID>/).
+    fs::path TitleModsDir() const {
+        if (const std::string env = GetEnv("EMUDEN_MODS_DIR"); !env.empty()) {
+            return PathFromUtf8(env);
+        }
+        return config_.data_dir / "mods";
     }
     static fs::path PathOf(const std::string& id);
 

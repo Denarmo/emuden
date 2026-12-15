@@ -5,10 +5,12 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "delta_skin.h"
 #include "den/gfx/canvas.h"
 #include "den/input/input.h"
 #include "den/player/session.h"
@@ -36,6 +38,9 @@ public:
     gfx::Rect GameRoom() const {
         return layout_.game_room;
     }
+    const std::vector<gfx::Rect>& SkinScreens() const {
+        return layout_.skin_screens;
+    }
 
     player::TouchState State() const;
 
@@ -44,6 +49,8 @@ public:
         bool open_menu = false;
         bool toggle_fast = false;
         bool swap_screens = false;
+        bool quick_save = false;
+        bool quick_load = false;
     };
 
     InputAction HandleEvent(const input::Event& event, float scale);
@@ -63,6 +70,9 @@ private:
     bool fast_forward_ = false;
     bool touch_woken_ = false;
     std::string system_id_;
+    std::string last_skin_choice_;
+    std::optional<DeltaSkinPackage> cached_skin_;
+    std::filesystem::path cached_skin_path_;
     gfx::Rect last_area_{};
     float safe_l_ = -1, safe_t_ = -1, safe_r_ = -1, safe_b_ = -1;
     bool last_dual_ = false;

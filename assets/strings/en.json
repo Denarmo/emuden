@@ -78,6 +78,15 @@
 
   "core.needed_title": "Core needed",
   "core.needed_message": "{} games need the {} core. Download it now?",
+  "core.game_core_message": "{} supports this game. Download it now, or play with {}?",
+  "core.play_with": "Play with {}",
+  "core.suggest_title_one": "Use {} for this game?",
+  "core.suggest_title_many": "Choose a core for this game",
+  "core.suggest_message_one": "{} supports this game. Choosing it saves {} as the core for this game in its settings, or you can keep {}.",
+  "core.suggest_message_many": "This game is supported by {}. Choosing one saves it as the core for this game in its settings, or you can keep {}.",
+  "core.use_core": "Use {}",
+  "core.use_core_download": "Use {} (Download)",
+  "core.keep_default": "Keep {}",
   "engine.needed_message": "{} games run in their own engine. Download it now?",
   "core.download": "Download",
 

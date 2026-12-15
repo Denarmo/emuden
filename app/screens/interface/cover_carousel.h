@@ -59,6 +59,7 @@ public:
     bool OnNav(input::Nav nav) override;
     gfx::Rect FocusRect() const override;
     bool WantsDrag(float x, float y) const override;
+    bool WantsSwipe(float x, float y) const override;
     void DragTo(float x, float y) override;
 
 protected:

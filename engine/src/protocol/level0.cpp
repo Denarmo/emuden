@@ -5,6 +5,7 @@
 // the session is over when the process ends. An app of its own (Android) is handed the game
 // to view instead, and the session is over once this app's window is back in front.
 
+#include "den/base/files.h"
 #include "den/base/log.h"
 #include "den/platform/apps.h"
 #include "den/platform/child.h"
@@ -32,6 +33,9 @@ public:
     }
     void Kill() override {
         child_->Kill();
+    }
+    void AllowForeground() override {
+        child_->AllowForeground();
     }
 
 private:
@@ -94,6 +98,15 @@ Result<std::unique_ptr<Link>> OpenLink(const Install& install, const LaunchReque
     pal::ChildDesc desc;
     desc.executable = install.executable;
     desc.args = args;
+    const std::filesystem::path mods_dir =
+        !request.mods_dir.empty()
+            ? request.mods_dir
+            : ((request.system == "switch2" || request.system == "switch") && !context.data_dir.empty()
+                   ? context.data_dir / "mods"
+                   : std::filesystem::path());
+    if (!mods_dir.empty()) {
+        desc.env.emplace_back("EMUDEN_MODS_DIR", PathToUtf8(mods_dir));
+    }
     auto child = pal::StartChild(desc);
     if (!child) {
         return child.status();

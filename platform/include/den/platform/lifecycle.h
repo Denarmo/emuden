@@ -23,4 +23,10 @@ bool EventPumpHeld();
 /// Subtle tactile pulse when the user presses a touch control (no-op on desktop).
 void HapticTick();
 
+enum class TrimLevel { None, Moderate, Aggressive };
+/// Returns and clears any pending OS/lifecycle memory trim request. Main thread.
+TrimLevel TakeTrimRequest();
+/// Returns freed heap pages to the OS where supported (mallopt(M_PURGE) / malloc_trim).
+void TrimHeap();
+
 } // namespace den::pal

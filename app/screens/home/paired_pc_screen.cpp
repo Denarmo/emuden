@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Paired PC tab content and dedicated Paired PC screen:
+// Displays a paired PC's remote games/apps fetched from /applist as playable tiles alongside
+// Refresh Apps, Network Auto-Tune, Stream Settings, and Unpair actions.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "den/app/app.h"
+#include "den/app/frame.h"
+#include "den/app/game_widgets.h"
+#include "den/app/games.h"
+#include "den/app/launch.h"
+#include "den/app/pages.h"
+#include "den/app/registry.h"
+#include "den/app/strings.h"
+#include "den/base/files.h"
+#include "den/platform/pal.h"
+#include "den/platform/refresh.h"
+#include "den/streaming/moonlight_protocol.h"
+#include "den/streaming/network_quality.h"
+#include "den/streaming/types.h"
+#include "page_widths.h"
+
+namespace den::app {
+
+namespace artemis {
+
+std::filesystem::path StreamingDir() {
+    return Svc().data_dir / "streaming";
+}
+
+std::filesystem::path HostStorePath() {
+    return StreamingDir() / "hosts.json";
+}
+
+std::filesystem::path HostShortcutsDir() {
+    return StreamingDir() / "shortcuts";
+}
+
+streaming::ClientCapabilities LocalClientCaps() {
+    streaming::ClientCapabilities caps;
+    const pal::Caps& pal_caps = pal::GetCaps();
+    caps.is_handheld = pal_caps.handheld;
+    int hz = pal_caps.handheld ? 120 : 60;
+    if (Svc().window) {
+        int w = 0, h = 0;
+        Svc().window->PixelSize(w, h);
+        if (w >= 640 && h >= 360) {
+            caps.display_width = w;
+            caps.display_height = h;
+        }
+        const pal::RefreshRates rates = pal::MainRefreshRates(*Svc().window);
+        if (rates.current >= 24.0f) {
+            hz = static_cast<int>(std::lround(rates.current));
+        } else if (!rates.available.empty()) {
+            const float peak = *std::max_element(rates.available.begin(), rates.available.end());
+            if (peak >= 24.0f) {
+                hz = static_cast<int>(std::lround(peak));
+            }
+        }
+    }
+    caps.display_refresh_hz = std::clamp(hz, 30, 240);
+    caps.supports_hdr = true;
+    caps.supports_av1 = true;
+    caps.supports_hevc = true;
+    caps.supports_h264 = true;
+    return caps;
+}
+
+streaming::StreamSettings ReadConsoleStreamSettings() {
+    store::Settings* s = Svc().settings;
+    streaming::StreamSettings cfg;
+    if (!s) {
+        return cfg;
+    }
+    const bool auto_q = s->GetString("console.pcstream.auto_quality", "true") != "false";
+    if (!s->GetBool("console.pcstream.defaults_v2", false)) {
+        if (auto_q) {
+            // Migrate away from older ApplyRecommendedSettings writes that pinned fps/resolution/hdr.
+            s->SetString("console.pcstream.fps", "auto");
+            s->SetString("console.pcstream.resolution", "auto");
+            s->SetString("console.pcstream.bitrate", "0");
+            s->SetString("console.pcstream.hdr", "false");
+        }
+        s->SetBool("console.pcstream.defaults_v2", true);
+    }
+    cfg.auto_quality = auto_q;
+    cfg.quality_preset = streaming::ParseQualityPreset(s->GetString("console.pcstream.quality_preset", "auto"));
+    cfg.resolution = s->GetString("console.pcstream.resolution", "auto");
+    cfg.fps = s->GetString("console.pcstream.fps", "auto");
+    cfg.codec = streaming::ParseCodec(s->GetString("console.pcstream.codec", "auto"));
+    cfg.hdr = s->GetString("console.pcstream.hdr", "false") == "true";
+    cfg.bitrate_kbps =
+        static_cast<int>(std::strtol(s->GetString("console.pcstream.bitrate", "0").c_str(), nullptr, 10));
+    cfg.virtual_display = s->GetString("console.pcstream.virtual_display", "true") != "false";
+    cfg.audio_mode = streaming::ParseAudioMode(s->GetString("console.pcstream.audio_mode", "stereo"));
+    cfg.frame_pacing =
+        streaming::ParseFramePacingMode(s->GetString("console.pcstream.frame_pacing", "warp_low_latency"));
+    // Touchscreen defaults to Trackpad (Natural) rather than Direct Touch.
+    cfg.trackpad_mode = streaming::ParseTrackpadMode(s->GetString("console.pcstream.trackpad_mode", "natural"));
+    return cfg;
+}
+
+void ApplyRecommendedSettings(const streaming::ResolvedStreamProfile& profile) {
+    store::Settings* s = Svc().settings;
+    if (!s) {
+        return;
+    }
+    // Keep auto resolution/fps/bitrate intact so future sessions follow the live display and link;
+    // leave HDR untouched (default off).
+    s->SetString("console.pcstream.auto_quality", "true");
+    s->SetString("console.pcstream.resolution", "auto");
+    s->SetString("console.pcstream.fps", "auto");
+    s->SetString("console.pcstream.bitrate", "0");
+    s->SetString("console.pcstream.codec", streaming::ToString(profile.codec));
+    s->SetString("console.pcstream.frame_pacing", streaming::ToString(profile.frame_pacing));
+    s->SetString("console.pcstream.virtual_display", profile.virtual_display ? "true" : "false");
+    s->SetBool("console.pcstream.defaults_v2", true);
+}
+
+std::vector<streaming::HostProfile> LoadSavedHosts() {
+    return streaming::LoadHostStore(HostStorePath());
+}
+
+std::optional<streaming::HostProfile> FindPairedHost(const std::string& host_id) {
+    for (const streaming::HostProfile& host : LoadSavedHosts()) {
+        if (host.paired && host.id == host_id) {
+            return host;
+        }
+    }
+    return std::nullopt;
+}
+
+void UpsertSavedHost(const streaming::HostProfile& host) {
+    std::vector<streaming::HostProfile> hosts = LoadSavedHosts();
+    bool updated = false;
+    for (streaming::HostProfile& existing : hosts) {
+        if (existing.address == host.address || (!host.id.empty() && existing.id == host.id)) {
+            existing = host;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        hosts.push_back(host);
+    }
+    (void)streaming::SaveHostStore(HostStorePath(), hosts);
+    (void)streaming::WriteHostShortcutFile(HostShortcutsDir(), host);
+    TouchGames();
+}
+
+void RemoveSavedHostByAddress(const std::string& address) {
+    std::vector<streaming::HostProfile> hosts = LoadSavedHosts();
+    std::erase_if(hosts, [&](const streaming::HostProfile& h) { return h.address == address; });
+    (void)streaming::SaveHostStore(HostStorePath(), hosts);
+    TouchGames();
+}
+
+void StartNetworkProbeForHost(const streaming::HostProfile& host, bool apply_settings) {
+    const streaming::ClientCapabilities caps = LocalClientCaps();
+    const streaming::StreamSettings stream_cfg = ReadConsoleStreamSettings();
+    auto metrics_out = std::make_shared<streaming::NetworkMetrics>();
+    auto profile_out = std::make_shared<streaming::ResolvedStreamProfile>();
+    Svc().stage->Toast("Probing network quality to " + host.name + "...", 2.0f);
+
+    Svc().jobs->Run(
+        "artemis.probe",
+        [host, caps, stream_cfg, metrics_out, profile_out](Job&) {
+            streaming::ProbeConfig cfg;
+            cfg.host_address = host.address;
+            cfg.port = host.http_port;
+            *metrics_out = streaming::ProbeHostNetwork(cfg);
+            *profile_out = streaming::SelectOptimalProfile(*metrics_out, caps, stream_cfg);
+            return Status{};
+        },
+        [host, apply_settings, metrics_out, profile_out](Job&) {
+            streaming::HostProfile updated = host;
+            if (metrics_out->probe_succeeded) {
+                updated.last_rtt_ms = metrics_out->min_rtt_ms;
+                updated.last_tier = streaming::ToString(profile_out->tier);
+                UpsertSavedHost(updated);
+            }
+            if (apply_settings) {
+                ApplyRecommendedSettings(*profile_out);
+            }
+            if (metrics_out->probe_succeeded) {
+                Svc().stage->Toast(
+                    std::format("{} ({:.1f} ms): {}", streaming::TierLabel(profile_out->tier),
+                                metrics_out->min_rtt_ms, profile_out->summary),
+                    4.0f);
+            } else {
+                Svc().stage->Toast("Host did not reply to probe; applied safe " +
+                                       streaming::TierLabel(profile_out->tier) + " profile.",
+                                   3.5f);
+            }
+            RebuildTop();
+        });
+}
+
+void RefreshPairedHostApps(const streaming::HostProfile& host) {
+    const std::filesystem::path dir = StreamingDir();
+    auto apps_out = std::make_shared<std::vector<streaming::RemoteApp>>();
+    auto error_out = std::make_shared<std::string>();
+    Svc().stage->Toast("Refreshing apps from " + host.name + "...", 2.0f);
+
+    Svc().jobs->Run(
+        "artemis.applist",
+        [host, dir, apps_out, error_out](Job&) {
+            auto id = streaming::LoadOrCreateClientIdentity(dir);
+            if (!id) {
+                *error_out = id.error();
+                return Status{};
+            }
+            auto fetched = streaming::FetchAppList(host, *id);
+            if (!fetched) {
+                *error_out = fetched.error();
+                return Status{};
+            }
+            *apps_out = fetched.take();
+            return Status{};
+        },
+        [host, apps_out, error_out](Job&) {
+            if (!error_out->empty()) {
+                Svc().stage->Toast("Could not refresh apps: " + *error_out, 4.0f);
+                return;
+            }
+            streaming::HostProfile updated = host;
+            updated.apps = *apps_out;
+            if (!updated.apps.empty()) {
+                updated.default_app_id = updated.apps.front().id;
+                updated.default_app_name = updated.apps.front().title;
+            }
+            UpsertSavedHost(updated);
+            Svc().stage->Toast(std::format("Loaded {} app(s) from {}.", updated.apps.size(), updated.name), 3.0f);
+            RebuildTop();
+        });
+}
+
+void UnpairSavedHost(const streaming::HostProfile& host, std::function<void()> on_done) {
+    Svc().stage->Confirm(
+        "Unpair " + host.name + "?",
+        "Unpairs this PC and removes its tab from EmuDEN. You can pair it again later from PC Streaming.",
+        "Unpair",
+        [host, on_done = std::move(on_done)] {
+            const std::filesystem::path dir = StreamingDir();
+            Svc().jobs->Run(
+                "artemis.unpair",
+                [host, dir](Job&) {
+                    if (auto id = streaming::LoadOrCreateClientIdentity(dir)) {
+                        streaming::UnpairHost(host, id->unique_id);
+                    }
+                    return Status{};
+                },
+                [host, on_done](Job&) {
+                    RemoveSavedHostByAddress(host.address);
+                    Svc().stage->Toast("Unpaired " + host.name + ".", 2.5f);
+                    if (on_done) {
+                        on_done();
+                    }
+                    RebuildTop();
+                });
+        });
+}
+
+void LaunchPairedHostApp(const streaming::HostProfile& host, int app_id, const std::string& app_title) {
+    const std::string title = app_title.empty() ? "Desktop" : app_title;
+    streaming::HostProfile saved = host;
+    saved.default_app_id = app_id;
+    saved.default_app_name = title;
+    UpsertSavedHost(saved);
+
+    Svc().stage->Push("artemis_stream",
+                      {{"host_id", host.id},
+                       {"app_id", std::to_string(app_id)},
+                       {"app_title", title}});
+}
+
+std::string HostStatusSummary(const streaming::HostProfile& host) {
+    std::string line = host.address;
+    if (host.last_rtt_ms > 0.0) {
+        line += std::format("  \xC2\xB7  {:.1f} ms", host.last_rtt_ms);
+    }
+    if (host.supports_apollo_virtual_display) {
+        line += "  \xC2\xB7  Apollo Virtual Display";
+    }
+    line += std::format("  \xC2\xB7  {} app{}", host.apps.size(), host.apps.size() == 1 ? "" : "s");
+    return line;
+}
+
+void BuildPairedPcTabContent(
+    ui::Node* parent,
+    const streaming::HostProfile& host,
+    float room_width,
+    bool list_view,
+    std::function<void(const std::string& title, const std::string& subtitle)> on_focus_info,
+    std::function<void()> on_unpaired) {
+    // Action bar: Refresh Apps, Network Auto-Tune, Stream Settings, Unpair.
+    ui::Node* actions = parent->Add(ui::MakeShelf(10));
+    actions->id = "paired_pc.actions." + host.id;
+    actions->SetPadding(6, 4);
+
+    auto add_btn = [&](const std::string& id, const std::string& text, std::function<void()> fn) {
+        auto* btn = actions->Emplace<ui::Button>(text, std::move(fn));
+        btn->id = id;
+        btn->height = 40;
+    };
+    add_btn("paired_pc.refresh." + host.id, Tr("artemis.refresh_apps"),
+            [host] { RefreshPairedHostApps(host); });
+    add_btn("paired_pc.tune." + host.id, Tr("artemis.auto_tune"),
+            [host] { StartNetworkProbeForHost(host, true); });
+    add_btn("paired_pc.settings." + host.id, Tr("artemis.stream_settings"),
+            [] { Svc().stage->Push("console", {{"system", "pcstream"}}); });
+    add_btn("paired_pc.unpair." + host.id, Tr("artemis.unpair"),
+            [host, on_unpaired] { UnpairSavedHost(host, on_unpaired); });
+
+    std::vector<streaming::RemoteApp> apps = host.apps;
+    if (apps.empty()) {
+        auto* hint = parent->Emplace<ui::Label>(Tr("artemis.no_apps"));
+        hint->tone = ui::Tone::Dim;
+        streaming::RemoteApp desktop;
+        desktop.id = host.default_app_id;
+        desktop.title = host.default_app_name.empty() ? "Desktop" : host.default_app_name;
+        apps.push_back(std::move(desktop));
+    }
+
+    if (list_view) {
+        ui::Node* list = parent->Add(ui::MakeList(6));
+        list->id = "paired_pc.apps." + host.id;
+        list->pad_right = Svc().theme->margin;
+        list->pad_bottom = 24;
+        for (const streaming::RemoteApp& app : apps) {
+            ui::RowSpec spec;
+            spec.kind = ui::RowSpec::Kind::Value;
+            spec.id = std::format("paired_pc.app.{}.{}", host.id, app.id);
+            spec.label = app.title;
+            const std::string badge = app.hdr_supported ? "HDR10 · Stream" : "Stream";
+            spec.value = [badge] { return badge; };
+            spec.action = [host, app] { LaunchPairedHostApp(host, app.id, app.title); };
+            auto* row = list->Emplace<ui::Row>(std::move(spec));
+            row->id = std::format("paired_pc.app.{}.{}", host.id, app.id);
+            if (on_focus_info) {
+                row->on_focus = [on_focus_info, host, app] {
+                    on_focus_info(app.title, host.name + "  \xC2\xB7  " + host.address);
+                };
+            }
+        }
+        return;
+    }
+
+    const int columns = GridColumns(room_width);
+    ui::Node* grid = parent->Add(ui::MakeList(14));
+    grid->id = "paired_pc.apps." + host.id;
+    grid->pad_top = 8;
+    grid->pad_left = 10;
+    grid->pad_bottom = 24;
+    grid->scroll_margin = 30;
+
+    ui::Node* row = nullptr;
+    int in_row = 0;
+    for (const streaming::RemoteApp& app : apps) {
+        if (!row || in_row == columns) {
+            row = grid->Add(ui::MakeBox(ui::Axis::Row, 18));
+            row->align = ui::Align::Start;
+            in_row = 0;
+        }
+        auto* tile = row->Emplace<ui::Tile>(app.title, std::string(), GRID_COVER_W, GRID_COVER_H);
+        tile->id = std::format("paired_pc.app.{}.{}", host.id, app.id);
+        tile->badge = app.hdr_supported ? "HDR" : (host.supports_apollo_virtual_display ? "Apollo" : "PC");
+        tile->on_activate = [host, app] { LaunchPairedHostApp(host, app.id, app.title); };
+        if (on_focus_info) {
+            tile->on_focus = [on_focus_info, host, app] {
+                std::string sub = host.name + "  \xC2\xB7  " + host.address;
+                if (app.hdr_supported) {
+                    sub += "  \xC2\xB7  HDR10";
+                }
+                on_focus_info(app.title, sub);
+            };
+        }
+        ++in_row;
+    }
+}
+
+} // namespace artemis
+
+namespace {
+
+class PairedPcScreen final : public ui::Page {
+public:
+    void Build() override {
+        revision_ = GamesRevision();
+        const std::string host_id = Param("host");
+        const auto host = artemis::FindPairedHost(host_id);
+        if (!host) {
+            ui::Node* content = BuildLevelFrame(*this, Tr("artemis.title"));
+            content->Emplace<ui::Label>("This PC is no longer paired.")->tone = ui::Tone::Dim;
+            return;
+        }
+
+        ui::Node* content = BuildLevelFrame(*this, host->name);
+        content->gap = 10;
+        auto* sub = content->Emplace<ui::Label>(artemis::HostStatusSummary(*host));
+        sub->tone = ui::Tone::Dim;
+        const float room = PageWidth() - 2 * Svc().theme->margin - 10;
+        artemis::BuildPairedPcTabContent(
+            content, *host, room, false, nullptr,
+            [] {
+                if (Svc().stage->Depth() > 1) {
+                    Svc().stage->Pop();
+                } else {
+                    Svc().stage->Replace("home");
+                }
+            });
+    }
+
+    void Update(ui::Context&) override {
+        if (GamesRevision() != revision_) {
+            Rebuild();
+        }
+    }
+
+    bool OnNav(input::Nav nav) override {
+        if (nav != input::Nav::Back) {
+            return false;
+        }
+        if (GetStage().Depth() > 1) {
+            GetStage().Pop();
+        } else {
+            GetStage().Replace("home");
+        }
+        return true;
+    }
+
+    std::vector<ui::Hint> Hints() const override {
+        return {{input::Nav::Confirm, Tr("hint.start")}, {input::Nav::Back, Tr("common.back")}};
+    }
+
+private:
+    std::uint64_t revision_ = 0;
+};
+
+} // namespace
+
+DEN_REGISTER_SCREEN("paired_pc", PairedPcScreen);
+
+} // namespace den::app

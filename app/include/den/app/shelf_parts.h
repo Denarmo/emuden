@@ -63,6 +63,11 @@ gfx::Texture ProceduralSpine(ui::Context& ctx, const library::Entry& game, const
                              const LoadedFaces* faces, gfx::Color console_color,
                              std::string_view console_label);
 
+/// The front of a cartridge or card that has no photograph (`object.drawn_face`), drawn once
+/// per mould and plastic: the plastic, the label's paper or foil and the console's moulded
+/// lettering, so it goes on the mould and through the shader as a photographed front does.
+gfx::Texture DrawnCartFace(ui::Context& ctx, const GameObject& object);
+
 /// Shelf's object of a game, standing still, slightly turned, in its rect: for a page that
 /// shows the game when Shelf is the Home interface.
 std::unique_ptr<ui::Node> MakeShelfPreview(const library::Entry& game, float width, float height);

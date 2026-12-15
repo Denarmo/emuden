@@ -196,7 +196,7 @@ final class EngineApps {
     /** Starts a game in the engine: section 3 of the protocol. */
     static String play(Activity activity, String pkg, String cert, String path, int port, String token,
                        String session, boolean fullscreen, int display, String cover,
-                       String gpuDriver, String gpuDriverId) {
+                       String gpuDriver, String gpuDriverId, String modsZip) {
         String installed = query(activity, pkg);
         if (installed.isEmpty()) {
             return "error:The engine app is not installed";
@@ -245,10 +245,28 @@ final class EngineApps {
             intent.putExtra(EXTRA + "GPU_DRIVER", driverUri)
                     .putExtra(EXTRA + "GPU_DRIVER_ID", gpuDriverId);
         }
+        if (modsZip != null && !modsZip.isEmpty() && new File(modsZip).isFile()) {
+            Uri modsUri = GameProvider.uriFor(activity, new File(modsZip));
+            if (clip == null) {
+                clip = ClipData.newRawUri("mods", modsUri);
+            } else {
+                clip.addItem(new ClipData.Item(modsUri));
+            }
+            intent.putExtra(EXTRA + "MODS_URI", modsUri);
+            activity.grantUriPermission(pkg, modsUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        }
         if (clip != null) {
             intent.setClipData(clip);
         }
-        return start(activity, intent, display, true);
+        String started = start(activity, intent, display, true);
+        if (started.isEmpty()) {
+            // Raise EmuDEN's translucent loading overlay immediately while EmuDEN is still in
+            // the foreground (avoiding Android 10+ background activity launch blocks).
+            int targetDisplay = display == DISPLAY_SECOND ? SecondScreen.otherDisplayId(activity)
+                    : display == DISPLAY_MAIN ? SecondScreen.ownDisplayId(activity) : -1;
+            EngineMenuActivity.showImmediate(activity, targetDisplay);
+        }
+        return started;
     }
 
     /**

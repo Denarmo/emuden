@@ -141,6 +141,8 @@ public:
     /// Lays what was drawn onto the canvas over `clip`, its opacity going smoothly from `top`
     /// to `bottom`. When `blur_px > 0`, applies a progressive distance-dependent reflection blur.
     void End(Canvas& canvas, float top = 1.0f, float bottom = 1.0f, float blur_px = 0.0f);
+    /// Releases the offscreen colour/depth render targets; recreated lazily on next Begin().
+    void TrimTargets();
 
     /// Projects a point in canvas 3D space using the same camera as `Begin`.
     static ProjectedPoint Project(float canvas_w, float canvas_h, float x, float y, float z,

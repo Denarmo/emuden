@@ -99,8 +99,13 @@ void Watch(float dt) {
     if (b.runner == BootRunner::Engine) {
         if (!svc.engine->Running() && b.since_start > 0.6f) {
             b.end = Boot::End::Back; // it did not start; the toast says why
-        } else if (b.since_start >= ENGINE_TAKES && b.draw.t >= b.draw.Times().logo_end) {
-            Finish(); // its window has the display; nothing of this one is seen
+        } else if (b.draw.t >= b.draw.Times().logo_end) {
+            const engine::Control* control = svc.engine->Control();
+            if (control != nullptr && !control->Playing()) {
+                b.end = Boot::End::Reveal; // reveal EngineRunningScreen's live loading view
+            } else if (b.since_start >= ENGINE_TAKES) {
+                Finish(); // its window has the display; nothing of this one is seen
+            }
         }
         return;
     }
@@ -118,10 +123,15 @@ void Watch(float dt) {
     bool ready = false;
     if (snap.state == player::State::Running && snap.game_id == b.draw.game.id) {
         if (snap.external) {
-            if (b.since_start >= ENGINE_TAKES && b.draw.t >= b.draw.Times().logo_end) {
-                Finish();
-                return;
+            if (b.draw.t >= b.draw.Times().logo_end) {
+                if (snap.engine_loading) {
+                    // Smoothly cross-fade from the boot logo into PlayerScreen's live animated loading UI.
+                    b.end = Boot::End::Reveal;
+                } else {
+                    Finish();
+                }
             }
+            return;
         } else if (snap.frames > b.last_frames) {
             const bool same = snap.frame_width == b.last_w && snap.frame_height == b.last_h;
             b.steady = same ? b.steady + static_cast<int>(snap.frames - b.last_frames) : 0;
@@ -218,26 +228,32 @@ void AfterDraw(int width, int height) {
 
 bool Filter(const input::Event& event) {
     Boot& b = Get();
-    if (!b.active || b.end != Boot::End::None) {
+    if (!b.active || b.end == Boot::End::Back) {
         return false;
     }
+    const bool can_skip = b.end == Boot::End::None;
     using Type = input::Event::Type;
     switch (event.type) {
     case Type::Nav:
-        if (!event.repeat && event.nav != input::Nav::None) {
+        if (can_skip && !event.repeat && event.nav != input::Nav::None) {
             Skip(b.last_wait);
         }
         return true;
     case Type::Key:
-        if (event.down && !event.repeat) {
+        if (can_skip && event.down && !event.repeat) {
             Skip(b.last_wait);
         }
         return true;
     case Type::PointerDown:
-        Skip(b.last_wait);
+    case Type::FingerDown:
+        if (can_skip) {
+            Skip(b.last_wait);
+        }
         return true;
     case Type::PointerMove:
     case Type::PointerUp:
+    case Type::FingerMove:
+    case Type::FingerUp:
     case Type::Wheel:
     case Type::Text:
         return true;

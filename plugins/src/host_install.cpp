@@ -216,7 +216,8 @@ Status RealHost::DoInstall(Job& job, const std::string& system, const std::strin
     bool have_core = false;
     bool engine_app = false;
     bool builtin_engine = false;
-    std::vector<std::pair<Component, Download>> companions; // cores chosen for listed games
+    std::vector<std::pair<Component, Download>> companions; // libretro cores chosen for listed games
+    std::vector<Component> engine_companions;               // installed engine apps with an update available
     {
         std::lock_guard lock(mutex_);
         const Found found = Find(system);
@@ -289,11 +290,23 @@ Status RealHost::DoInstall(Job& job, const std::string& system, const std::strin
         }
         for (const std::string& id : found.system->cores) {
             const Component* other = manifest.FindComponent(id);
-            const Download* other_download = other != nullptr ? other->DownloadFor(deps_.platform_key) : nullptr;
-            if (other != nullptr && other->type == TYPE_CORE && other->id != core.id && !other->games.Empty() &&
-                other_download != nullptr && !CoreGood(*found.loaded, *other) &&
-                !BlockedFor(views_, origin, other_download->sha256)) {
-                companions.emplace_back(*other, *other_download);
+            if (other == nullptr || other->id == core.id || other->games.Empty()) {
+                continue;
+            }
+            if (other->type == TYPE_CORE) {
+                const Download* other_download = other->DownloadFor(deps_.platform_key);
+                if (other_download == nullptr || BlockedFor(views_, origin, other_download->sha256)) {
+                    continue;
+                }
+                const CoreRecord* other_record = ledger_.Find(LedgerKey(*found.loaded, *other));
+                const bool stale = other_record != nullptr && other_download->file.empty() &&
+                                   other_record->download_sha256 != other_download->sha256;
+                if (!CoreGood(*found.loaded, *other) || stale) {
+                    companions.emplace_back(*other, *other_download);
+                }
+            } else if (other->type == TYPE_ENGINE_APP && core_id.empty() &&
+                       EngineAppGood(*found.loaded, *other) && EngineAppUpdate(*found.loaded, *other)) {
+                engine_companions.push_back(*other);
             }
         }
         const std::string key = LedgerKey(loaded, core);
@@ -319,6 +332,11 @@ Status RealHost::DoInstall(Job& job, const std::string& system, const std::strin
             continue;
         }
         InstallSystemFiles(job, loaded, other.id, result);
+    }
+    for (const Component& other : engine_companions) {
+        if (const Status status = InstallEngineApp(job, loaded, other, {}); !status.ok) {
+            result.notes.push_back(other.name + " could not be updated: " + status.error);
+        }
     }
     job.SetProgress(1.0f);
     return result;

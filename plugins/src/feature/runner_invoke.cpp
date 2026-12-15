@@ -64,7 +64,18 @@ int Runner::ProgressThunk(lua_State* L) {
     Runner& runner = Runner::Of(L);
     const auto found = runner.progress_fns_.find(static_cast<int>(lua_tointeger(L, lua_upvalueindex(1))));
     if (found != runner.progress_fns_.end()) {
-        found->second(luaL_optnumber(L, 1, 0), luaL_optnumber(L, 2, 0));
+        if (lua_gettop(L) >= 3) {
+            const double fraction = luaL_optnumber(L, 1, -1);
+            const double received = luaL_optnumber(L, 2, 0);
+            const double total = luaL_optnumber(L, 3, 0);
+            if (received > 0.0 || total > 0.0) {
+                found->second(received, total);
+            } else {
+                found->second(fraction, 0.0);
+            }
+        } else {
+            found->second(luaL_optnumber(L, 1, 0), luaL_optnumber(L, 2, 0));
+        }
     }
     return 0;
 }

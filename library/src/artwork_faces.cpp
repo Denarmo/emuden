@@ -26,6 +26,13 @@ GameFaces Artwork::Faces(const Entry& entry, const SystemDef* system, const std:
     if (system == nullptr || (system->launchbox.empty() && system->libretro_thumbnails.empty())) {
         return faces;
     }
+    // A Switch game's own picture is its square icon, which a box cannot show: the box's
+    // front comes from the database (kept with the other covers, asked once).
+    if (system->scanner == "switch2") {
+        if (ArtworkResult front; ResolveLaunchBox(entry, *system, stopping, front)) {
+            faces.front = PathToUtf8(front.path);
+        }
+    }
     const std::string original = entry.original_name.empty() ? entry.name : entry.original_name;
     const fs::path stem =
         cache_dir_ / "launchbox-faces" / PathFromUtf8(system->id) / PathFromUtf8(CacheFileName(original));

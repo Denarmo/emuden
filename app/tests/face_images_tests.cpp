@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -191,4 +193,75 @@ TEST_CASE("DetectRegion parses standard USA, Europe and Japan ROM tags") {
     CHECK(DetectRegion("Chrono Trigger (Japan)") == GameRegion::Japan);
     CHECK(DetectRegion("Sonic the Hedgehog (USA, Europe)") == GameRegion::Usa);
     CHECK(DetectRegion("Homebrew Demo") == GameRegion::Default);
+}
+
+TEST_CASE("DrawCartFace draws a front that reads like a cartridge photograph") {
+    const Color plastic{160, 159, 168, 255};
+    const Rect label{0.125f, 0.285f, 0.75f, 0.58f};
+    const ImageData face = DrawCartFace(plastic, 0.877f, label, false, 256);
+    REQUIRE(face.height == 256);
+    CHECK(face.width == 225);
+    CHECK(face.rgba.size() == static_cast<std::size_t>(face.width) * face.height * 4);
+    CHECK(AlphaAt(face, 0, 0) == 255);
+    CHECK(AlphaAt(face, face.width - 1, face.height - 1) == 255);
+
+    // Read back as a photograph would be: the same plastic, proportions and label.
+    const CartReading reading = ReadCart(face);
+    CHECK_FALSE(reading.label_only);
+    CHECK(std::fabs(reading.aspect - 0.877f) < 0.01f);
+    CHECK(std::abs(static_cast<int>(reading.plastic.r) - plastic.r) <= 24);
+    CHECK(std::abs(static_cast<int>(reading.plastic.b) - plastic.b) <= 24);
+    CHECK(std::fabs(reading.label.x - label.x) < 0.03f);
+    CHECK(std::fabs(reading.label.y - label.y) < 0.03f);
+    CHECK(std::fabs(reading.label.w - label.w) < 0.03f);
+    CHECK(std::fabs(reading.label.h - label.h) < 0.03f);
+
+    // The same inputs draw the same face (it is cached by them).
+    CHECK(DrawCartFace(plastic, 0.877f, label, false, 256).rgba == face.rgba);
+
+    // Console-specific pocket (Game Boy DMG) relief: crisp grip grooves, oval pill bevel, foil border, arrow.
+    const ImageData gb = DrawCartFace(plastic, 0.877f, label, true, 256, "pocket");
+    const CartReading gb_reading = ReadCart(gb);
+    CHECK_FALSE(gb_reading.label_only);
+    CHECK(std::fabs(gb_reading.aspect - 0.877f) < 0.01f);
+    const auto luma_at = [&](const ImageData& im, float u, float v) {
+        const int x = std::clamp(static_cast<int>(u * im.width), 0, im.width - 1);
+        const int y = std::clamp(static_cast<int>(v * im.height), 0, im.height - 1);
+        const std::size_t i = (static_cast<std::size_t>(y) * im.width + x) * 4;
+        return 0.299f * im.rgba[i] + 0.587f * im.rgba[i + 1] + 0.114f * im.rgba[i + 2];
+    };
+    // Grip groove trough at v=0.080 is noticeably darker than smooth plastic right next to the label.
+    CHECK(luma_at(gb, 0.05f, 0.080f) + 12.0f < luma_at(gb, 0.06f, 0.35f));
+    // Sunken oval pill top inner wall shadows darker than its lit bottom inner wall.
+    CHECK(luma_at(gb, 0.485f, 0.060f) + 10.0f < luma_at(gb, 0.485f, 0.228f));
+
+    // Switch / Switch 2 card relief: recessed label well and bottom insertion arrow.
+    const Rect sw_label{0.085f, 0.105f, 0.830f, 0.770f};
+    const ImageData sw = DrawCartFace({200, 40, 50, 255}, 0.677f, sw_label, false, 256, "switch");
+    CHECK(sw.height == 256);
+    CHECK(sw.width == 173);
+    CHECK(luma_at(sw, 0.50f, 0.925f) < luma_at(sw, 0.20f, 0.93f));
+}
+
+TEST_CASE("EmbossMask sinks lettering into the plastic in its own colour") {
+    ImageData im = MakeImage(40, 20, {150, 150, 150, 255});
+    const ImageData before = im;
+    TextBitmap empty;
+    EmbossMask(im, empty, 20, 10);
+    CHECK(im.rgba == before.rgba);
+
+    TextBitmap mask;
+    mask.width = 10;
+    mask.height = 6;
+    mask.alpha.assign(60, std::uint8_t{255});
+    EmbossMask(im, mask, 20, 10); // covers x 15..24, y 7..12
+    const auto red = [&](int x, int y) { return im.rgba[(static_cast<std::size_t>(y) * im.width + x) * 4]; };
+    CHECK(red(2, 2) == 150);
+    CHECK(red(19, 9) < 150);            // the letters' floor
+    CHECK(red(15, 7) < red(19, 9));     // the wall away from the light
+    CHECK(red(24, 12) > 150);           // the wall facing it
+    const std::size_t i = (static_cast<std::size_t>(9) * im.width + 19) * 4;
+    CHECK(im.rgba[i] == im.rgba[i + 1]);
+    CHECK(im.rgba[i + 1] == im.rgba[i + 2]);
+    CHECK(im.rgba[i + 3] == 255);
 }

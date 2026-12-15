@@ -377,8 +377,8 @@ void Page::Pointer(const input::Event& event, float scale, double time) {
                 break;
             }
             const bool horizontal = std::fabs(x - press_x_) > std::fabs(y - press_y_);
-            if (horizontal && press_node_ && press_node_->WantsDrag(press_x_, press_y_)) {
-                // A slider taken by its track: the value follows the finger, nothing scrolls.
+            if (horizontal && press_node_ && press_node_->WantsSwipe(press_x_, press_y_)) {
+                // A slider or carousel swipe: the selection follows the finger, nothing scrolls.
                 value_node_ = press_node_;
                 SetFocus(press_node_, false);
                 value_node_->DragTo(x, y);

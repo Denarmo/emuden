@@ -134,7 +134,9 @@ std::string PlayerJson() {
     return std::format(
         "{{\"state\":\"{}\",\"game\":{},\"core\":{},\"frames\":{},\"fps\":{:.2f},\"core_fps\":{:.3f},"
         "\"display_fps\":{:.2f},\"fast_forward\":{},\"rewinding\":{},\"can_rewind\":{},\"rewind_states\":{},"
-        "\"capturing\":{},\"game_buttons\":[{},{},{},{}],\"active_family\":\"{}\",\"pads\":[{}],"
+        "\"capturing\":{},\"engine_loading\":{},\"loading\":{{\"active\":{},\"stage\":{},\"text\":{},"
+        "\"done\":{},\"total\":{},\"progress\":{:.4f},\"indeterminate\":{},\"finished\":{}}},"
+        "\"game_buttons\":[{},{},{},{}],\"active_family\":\"{}\",\"pads\":[{}],"
         "\"audio\":{{\"sample_rate\":{:.0f},\"frames_queued\":{},\"frames_dropped\":{},\"overruns\":{},"
         "\"underruns\":{},\"frames_starved\":{},\"refills\":{},\"target_ms\":{:.1f},\"queue_ms\":{:.1f},\"queue_avg_ms\":{:.1f},"
         "\"queue_min_ms\":{:.1f},\"queue_max_ms\":{:.1f},\"ratio\":{:.5f},\"ratio_min\":{:.5f},"
@@ -142,6 +144,8 @@ std::string PlayerJson() {
         "\"display_hz\":{:.2f},\"steady\":{},\"black_now\":{}}}}}",
         StateName(s.state), Quoted(s.game_id), Quoted(s.core_name), s.frames, s.measured_fps, s.core_fps,
         svc.fps, s.fast_forward, s.rewinding, s.can_rewind, s.rewind_states, s.audio_capturing,
+        s.engine_loading, s.loading.active, Quoted(s.loading.stage), Quoted(s.loading.text),
+        s.loading.done, s.loading.total, s.loading.progress, s.loading.indeterminate, s.loading.finished,
         s.game_buttons[0], s.game_buttons[1], s.game_buttons[2], s.game_buttons[3],
         input::FamilyName(svc.input->ActiveFamily()), pads, a.sample_rate, a.frames_queued,
         a.frames_dropped, a.overruns, a.underruns, a.frames_starved, a.refills, a.target_ms, a.queue_ms, a.queue_avg_ms,

@@ -427,6 +427,32 @@ bool VideoCommand(unsigned command, void* data, bool* handled) {
     case RETRO_ENVIRONMENT_GET_TARGET_REFRESH_RATE:
         *static_cast<float*>(data) = 60.0f;
         return true;
+    case RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS:
+        if (!data) {
+            return false;
+        }
+        *static_cast<unsigned*>(data) =
+            g_core->video_views_available ? RETRO_VIDEO_VIEWS_STATUS_PRESENTS : 0u;
+        return true;
+    case RETRO_ENVIRONMENT_SET_VIDEO_VIEWS: {
+        g_core->video_views.clear();
+        g_core->video_views_set = true;
+        if (const auto* vv = static_cast<const retro_video_views*>(data); vv && vv->views && vv->num_views > 0) {
+            const unsigned count = std::min(vv->num_views, 4u);
+            g_core->video_views.reserve(count);
+            for (unsigned i = 0; i < count; ++i) {
+                const retro_video_view& src = vv->views[i];
+                VideoView view;
+                view.x = src.x;
+                view.y = src.y;
+                view.width = src.width;
+                view.height = src.height;
+                view.aspect_ratio = src.aspect_ratio;
+                g_core->video_views.push_back(view);
+            }
+        }
+        return true;
+    }
     default:
         *handled = false;
         return false;

@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "den/app/app.h"
+#include "den/app/registry.h"
 #include "den/base/files.h"
 #include "den/base/log.h"
 #include "den/gfx/device.h"
@@ -36,12 +37,15 @@ std::string LabelCover(const library::Entry& game, const LoadedFaces* faces, boo
 
 } // namespace
 
+bool g_shelf_renderer_used = false;
+
 gfx::Renderer3D* ShelfRenderer() {
     static gfx::Renderer3D renderer;
     static int state = 0; // 0 not tried, 1 ready, -1 failed
     if (state == 0) {
         const Status status = renderer.Init(*Svc().device);
         state = status.ok ? 1 : -1;
+        g_shelf_renderer_used = state > 0;
         if (!status.ok) {
             log::Warn("interface", "3D layout drawn flat: {}", status.error);
         }
@@ -121,6 +125,14 @@ std::optional<GameObject> OwnObject(const GameObject& look, const LoadedFaces& f
         o.metallic_shell = choice.metallic_gold;
         o.glossy_shell = choice.translucent || look.smoke;
         own = std::move(o);
+    } else if (cart) {
+        // No photograph that fits (or only a bare label scan): the same photo-mapped mould,
+        // finish and laminated label as a photographed cartridge, with its front drawn
+        // (DrawnCartFace) and the cover laid on the label, so both look alike on the shelf.
+        GameObject o = look.WithPhoto(look.shell, look.aspect);
+        o.drawn_face = true;
+        o.glossy_shell = look.smoke;
+        own = std::move(o);
     } else if ((look.shape == "case" || look.shape == "jewel") && faces.cover_aspect > 0) {
         own = look.WithCover(faces.cover_aspect);
     }
@@ -160,8 +172,8 @@ gfx::Material ShelfMaterial(ui::Context& ctx, const library::Entry& game, const 
     //    their bare label scan when available (including a ROM hack's own custom sticker scan),
     //    falling back cleanly to the game's cover.
     std::string cover = LabelCover(game, faces, full);
-    if (!box && !object.photo && faces != nullptr && faces->cart_is_label && !faces->faces.cart.empty() &&
-        (!hack || !faces->faces.base_game)) {
+    if (!box && (!object.photo || object.drawn_face) && faces != nullptr && faces->cart_is_label &&
+        !faces->faces.cart.empty() && (!hack || !faces->faces.base_game)) {
         cover = faces->faces.cart;
     }
     m.cover = cover.empty() ? gfx::Texture{} : ctx.textures->Get(cover, 1024);
@@ -170,7 +182,10 @@ gfx::Material ShelfMaterial(ui::Context& ctx, const library::Entry& game, const 
         m.label_uv = gfx::CoverUv(m.cover.width, m.cover.height, gfx::Rect{0, 0, aspect * 100, 100});
         if (!full && m.cover.height > 0 && aspect > 0) {
             const float image_aspect = static_cast<float>(m.cover.width) / static_cast<float>(m.cover.height);
-            if (image_aspect < aspect * 0.8f) {
+            if (object.style == "switch" && image_aspect < aspect) {
+                // Keep the top Nintendo Switch / Switch 2 banner intact on the game card label.
+                m.label_uv.y = 0.0f;
+            } else if (image_aspect < aspect * 0.8f) {
                 m.label_uv.y = (1.0f - m.label_uv.h) * 0.22f;
             }
         }
@@ -200,17 +215,24 @@ gfx::Material ShelfMaterial(ui::Context& ctx, const library::Entry& game, const 
         if (!m.spine_art) {
             m.spine_art = ProceduralSpine(ctx, game, object, faces, console_color, console_label);
         }
-    } else if (faces != nullptr) {
-        if (object.photo) {
+    } else {
+        if (object.drawn_face) {
+            // Drawn front: the cover goes on the label (`sticker`) with the laminated finish.
+            m.cart_art = DrawnCartFace(ctx, object);
+            m.photo_label = object.label;
+            m.sticker = object.CoverRect();
+        } else if (faces != nullptr && object.photo) {
             m.cart_art = art(faces->faces.cart, 1024);
             m.back_art = art(faces->faces.cart_back, 512);
             m.photo_label = (faces->cart_label.w > 0.14f && faces->cart_label.h > 0.14f) ? faces->cart_label
                                                                                          : object.label;
-        } else if (!beside_box && (object.shape == "case" || object.shape == "jewel")) {
+        } else if (faces != nullptr && !beside_box && (object.shape == "case" || object.shape == "jewel")) {
             m.back_art = art(faces->faces.back, 1024);
             m.spine_art = art(faces->faces.spine, 512);
         }
-        m.disc_art = art(faces->faces.disc, 512);
+        if (faces != nullptr) {
+            m.disc_art = art(faces->faces.disc, 512);
+        }
     }
     if (!box && !beside_box && (object.shape == "case" || object.shape == "jewel") && !m.spine_art) {
         m.spine_art = ProceduralSpine(ctx, game, object, faces, console_color, console_label);
@@ -237,5 +259,13 @@ gfx::Material DiscMaterial(ui::Context& ctx, const library::Entry& game, const G
     m.shell = (object.dark_disc && !object.umd) ? gfx::Color{24, 24, 28, 255} : gfx::Color{226, 227, 232, 255};
     return m;
 }
+
+DEN_REGISTER_TRIM([](bool aggressive) {
+    if (aggressive && g_shelf_renderer_used) {
+        if (gfx::Renderer3D* renderer = ShelfRenderer()) {
+            renderer->TrimTargets();
+        }
+    }
+});
 
 } // namespace den::app

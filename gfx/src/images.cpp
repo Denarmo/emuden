@@ -5,6 +5,7 @@
 #include <deque>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_HDR
@@ -88,25 +89,40 @@ struct TextureCache::Impl {
         State state = State::Unknown;
         Texture texture;
         std::uint64_t used = 0;
+        std::size_t bytes = 0;
+    };
+    struct Decoded {
+        std::string path;
+        std::uint64_t generation = 0;
+        Result<ImageData> image = Status::Fail("");
     };
     // Shared with decode jobs, which may outlive the cache.
     struct Inbox {
         std::mutex mutex;
-        std::deque<std::pair<std::string, Result<ImageData>>> done;
+        std::deque<Decoded> done;
     };
     Device* device;
     Jobs* jobs;
     std::unordered_map<std::string, Entry> entries;
     std::shared_ptr<Inbox> inbox = std::make_shared<Inbox>();
     std::uint64_t frame = 0;
+    std::uint64_t generation = 0;
     std::size_t capacity = 400;
+    bool suspended = false;
+
+    void DestroyEntry(Entry& entry) {
+        device->DestroyTexture(entry.texture);
+        entry.bytes = 0;
+    }
 
     void Upload(Entry& entry, const ImageData& image) {
-        device->DestroyTexture(entry.texture);
+        DestroyEntry(entry);
         entry.texture = device->CreateTexture(image.width, image.height, PixelFormat::Rgba8,
                                               image.rgba.data(), true, true);
         entry.state = State::Ready;
         entry.used = frame;
+        entry.bytes = static_cast<std::size_t>(std::max(0, image.width)) *
+                      static_cast<std::size_t>(std::max(0, image.height)) * 4u;
     }
 };
 
@@ -117,7 +133,7 @@ TextureCache::TextureCache(Device& device, Jobs& jobs) : impl_(std::make_unique<
 
 TextureCache::~TextureCache() {
     for (auto& [key, entry] : impl_->entries) {
-        impl_->device->DestroyTexture(entry.texture);
+        impl_->DestroyEntry(entry);
     }
 }
 
@@ -125,17 +141,26 @@ Texture TextureCache::Get(const std::string& path, int max_side) {
     if (path.empty()) {
         return {};
     }
+    if (impl_->suspended) {
+        const auto it = impl_->entries.find(path);
+        if (it != impl_->entries.end() && it->second.state == State::Ready) {
+            it->second.used = impl_->frame;
+            return it->second.texture;
+        }
+        return {};
+    }
     Impl::Entry& entry = impl_->entries[path];
     entry.used = impl_->frame;
     if (entry.state == State::Unknown) {
         entry.state = State::Loading;
-        impl_->jobs->Run("decode image", [inbox = impl_->inbox, path, max_side](Job&) {
+        const std::uint64_t gen = impl_->generation;
+        impl_->jobs->Run("decode image", [inbox = impl_->inbox, path, max_side, gen](Job&) {
             Result<ImageData> image = LoadImageFile(PathFromUtf8(path));
             if (image) {
                 ShrinkImage(*image, max_side);
             }
             std::lock_guard lock(inbox->mutex);
-            inbox->done.emplace_back(path, std::move(image));
+            inbox->done.push_back(Impl::Decoded{path, gen, std::move(image)});
             return Status{};
         });
     }
@@ -148,13 +173,16 @@ TextureCache::State TextureCache::StateOf(const std::string& path) const {
 }
 
 void TextureCache::Put(const std::string& key, const ImageData& image) {
+    if (impl_->suspended || key.empty()) {
+        return;
+    }
     impl_->Upload(impl_->entries[key], image);
 }
 
 void TextureCache::Forget(const std::string& path) {
     const auto it = impl_->entries.find(path);
     if (it != impl_->entries.end()) {
-        impl_->device->DestroyTexture(it->second.texture);
+        impl_->DestroyEntry(it->second);
         impl_->entries.erase(it);
     }
 }
@@ -162,7 +190,7 @@ void TextureCache::Forget(const std::string& path) {
 void TextureCache::Pump() {
     ++impl_->frame;
     for (int budget = 4; budget > 0; --budget) {
-        std::pair<std::string, Result<ImageData>> item{"", Status::Fail("")};
+        Impl::Decoded item;
         {
             std::lock_guard lock(impl_->inbox->mutex);
             if (impl_->inbox->done.empty()) {
@@ -171,12 +199,21 @@ void TextureCache::Pump() {
             item = std::move(impl_->inbox->done.front());
             impl_->inbox->done.pop_front();
         }
-        const auto it = impl_->entries.find(item.first);
+        if (item.generation != impl_->generation) {
+            continue;
+        }
+        const auto it = impl_->entries.find(item.path);
         if (it == impl_->entries.end()) {
             continue;
         }
-        if (item.second) {
-            impl_->Upload(it->second, *item.second);
+        if (impl_->suspended) {
+            if (it->second.state == State::Loading) {
+                impl_->entries.erase(it);
+            }
+            continue;
+        }
+        if (item.image) {
+            impl_->Upload(it->second, *item.image);
         } else {
             it->second.state = State::Failed;
         }
@@ -185,13 +222,88 @@ void TextureCache::Pump() {
         // Drop the ready textures that were not asked for in the last ten seconds or so.
         for (auto it = impl_->entries.begin(); it != impl_->entries.end();) {
             if (it->second.state == State::Ready && impl_->frame - it->second.used > 600) {
-                impl_->device->DestroyTexture(it->second.texture);
+                impl_->DestroyEntry(it->second);
                 it = impl_->entries.erase(it);
             } else {
                 ++it;
             }
         }
     }
+}
+
+void TextureCache::Trim(bool aggressive) {
+    if (aggressive) {
+        for (auto& [key, entry] : impl_->entries) {
+            impl_->DestroyEntry(entry);
+        }
+        impl_->entries.clear();
+        {
+            std::lock_guard lock(impl_->inbox->mutex);
+            impl_->inbox->done.clear();
+        }
+        ++impl_->generation;
+        return;
+    }
+    constexpr std::uint64_t STALE_FRAMES = 60;
+    constexpr std::size_t SOFT_CAP = 64;
+    for (auto it = impl_->entries.begin(); it != impl_->entries.end();) {
+        const State state = it->second.state;
+        const bool stale = impl_->frame > it->second.used && impl_->frame - it->second.used > STALE_FRAMES;
+        if ((state == State::Ready || state == State::Failed) && stale) {
+            impl_->DestroyEntry(it->second);
+            it = impl_->entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::vector<std::unordered_map<std::string, Impl::Entry>::iterator> ready;
+    ready.reserve(impl_->entries.size());
+    for (auto it = impl_->entries.begin(); it != impl_->entries.end(); ++it) {
+        if (it->second.state == State::Ready) {
+            ready.push_back(it);
+        }
+    }
+    if (ready.size() > SOFT_CAP) {
+        std::sort(ready.begin(), ready.end(),
+                  [](const auto& a, const auto& b) { return a->second.used < b->second.used; });
+        const std::size_t drop = ready.size() - SOFT_CAP;
+        for (std::size_t i = 0; i < drop; ++i) {
+            impl_->DestroyEntry(ready[i]->second);
+            impl_->entries.erase(ready[i]);
+        }
+    }
+}
+
+void TextureCache::SetSuspended(bool suspended) {
+    impl_->suspended = suspended;
+}
+
+bool TextureCache::Suspended() const {
+    return impl_->suspended;
+}
+
+std::size_t TextureCache::Size() const {
+    return impl_->entries.size();
+}
+
+std::size_t TextureCache::ReadyCount() const {
+    std::size_t count = 0;
+    for (const auto& [key, entry] : impl_->entries) {
+        if (entry.state == State::Ready) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::size_t TextureCache::TextureBytes() const {
+    std::size_t total = 0;
+    for (const auto& [key, entry] : impl_->entries) {
+        if (entry.state == State::Ready) {
+            total += entry.bytes;
+        }
+    }
+    return total;
 }
 
 } // namespace den::gfx

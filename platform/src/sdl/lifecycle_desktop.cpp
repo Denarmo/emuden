@@ -4,11 +4,16 @@
 // The desktop: the main window is always there, and the system has no media volume an app
 // should move.
 
+#include <atomic>
+
+#include <SDL3/SDL.h>
+
 #include "../lifecycle_native.h"
 #include "den/platform/audio.h"
 #include "den/platform/lifecycle.h"
 
 #ifdef __linux__
+#include <malloc.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -20,6 +25,27 @@
 #endif
 
 namespace den::pal {
+
+namespace {
+
+std::atomic<int> g_trim_request{0};
+
+void RequestTrim(bool aggressive) {
+    const int want = aggressive ? 2 : 1;
+    int cur = g_trim_request.load(std::memory_order_relaxed);
+    while (cur < want &&
+           !g_trim_request.compare_exchange_weak(cur, want, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
+
+bool Watch(void*, SDL_Event* event) {
+    if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND || event->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+        RequestTrim(true);
+    }
+    return true;
+}
+
+} // namespace
 
 #ifdef __linux__
 namespace {
@@ -73,7 +99,9 @@ void LifecycleBeforeInit() {
 #endif
 }
 
-void LifecycleAfterInit() {}
+void LifecycleAfterInit() {
+    SDL_AddEventWatch(Watch, nullptr);
+}
 
 SafeInsets PlatformSafeInsets() {
     return {};
@@ -82,6 +110,17 @@ SafeInsets PlatformSafeInsets() {
 void SetPlatformOrientation(Orientation) {}
 
 void HapticTick() {}
+
+TrimLevel TakeTrimRequest() {
+    const int level = g_trim_request.exchange(0, std::memory_order_acq_rel);
+    return level >= 2 ? TrimLevel::Aggressive : (level == 1 ? TrimLevel::Moderate : TrimLevel::None);
+}
+
+void TrimHeap() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
 
 bool MainWindowHidden() {
     return false;

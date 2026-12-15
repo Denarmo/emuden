@@ -94,7 +94,7 @@ Status Play(const PlayRequest& request) {
     const jmethodID method =
         call.Method("enginePlay", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;"
                                   "Ljava/lang/String;ZILjava/lang/String;Ljava/lang/String;Ljava/lang/String;"
-                                  ")Ljava/lang/String;");
+                                  "Ljava/lang/String;)Ljava/lang/String;");
     if (!method) {
         return Status::Fail("This build cannot start engine apps.");
     }
@@ -107,11 +107,12 @@ Status Play(const PlayRequest& request) {
     jstring cover = env->NewStringUTF(PathToUtf8(request.cover).c_str());
     jstring gpu_driver = env->NewStringUTF(PathToUtf8(request.gpu_driver).c_str());
     jstring gpu_driver_id = env->NewStringUTF(request.gpu_driver_id.c_str());
+    jstring mods_zip = env->NewStringUTF(PathToUtf8(request.mods_zip).c_str());
     jobject answer = env->CallStaticObjectMethod(call.activity_class, method, package, cert, content,
                                                  static_cast<jint>(request.port), token, session,
                                                  request.fullscreen ? JNI_TRUE : JNI_FALSE, Where(request.display),
-                                                 cover, gpu_driver, gpu_driver_id);
-    for (jstring text : {package, cert, content, token, session, cover, gpu_driver, gpu_driver_id}) {
+                                                 cover, gpu_driver, gpu_driver_id, mods_zip);
+    for (jstring text : {package, cert, content, token, session, cover, gpu_driver, gpu_driver_id, mods_zip}) {
         env->DeleteLocalRef(text);
     }
     return Answer(call, answer);

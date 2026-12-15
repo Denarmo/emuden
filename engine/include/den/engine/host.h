@@ -35,7 +35,7 @@ struct Install {
     std::string core_id;              // the plugin component it comes from (engine apps)
     std::string package;              // Android: the app's package name
     std::string cert_sha256;          // Android: its pinned signing certificate
-    std::vector<std::string> args;    // desktop: more arguments after "--ecp stdio"
+    std::vector<std::string> args;    // desktop: level-0 argument template ("{content}") or extra args after "--ecp stdio"
     /// An engine that is started by someone else (a test, a tool): the host listens on
     /// loopback and calls this with the port and token the engine connects with.
     std::function<void(int port, const std::string& token)> attach;
@@ -64,6 +64,10 @@ struct LaunchRequest {
     /// Android GPU driver archive shared via FileProvider when launching an engine app.
     std::filesystem::path gpu_driver;
     std::string gpu_driver_id;
+    /// Desktop: root mods directory passed as EMUDEN_MODS_DIR to child engine processes.
+    std::filesystem::path mods_dir;
+    /// Android: staged active-mods zip archive shared via MODS_URI when launching an engine app.
+    std::filesystem::path mods_zip;
     /// The engine to use; empty: the one Find gives for the system.
     std::optional<Install> install;
     /// Level 2: setting values by key (as text), sent with the launch.
@@ -93,6 +97,11 @@ struct Event {
     double seconds = 0; // how long it ran (Exited)
     double progress = -1;
     std::string message;
+    std::string stage;
+    int done = 0;
+    int total = 0;
+    bool indeterminate = false;
+    bool finished = false;
 };
 
 /// What the host does by itself around a session, so no screen has to.

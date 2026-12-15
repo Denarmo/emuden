@@ -360,11 +360,26 @@ Console RealHost::Describe(const Loaded& loaded, const SystemDef& system) const 
             for (const Component* files : loaded.manifest.SystemFilesFor(core->id, deps_.platform_key)) {
                 console.update_available = console.update_available || !SystemFilesGood(loaded.manifest, *files);
             }
-            // A core chosen for some games (GBA DS) that came after the console was installed.
+            // A core chosen for some games (GBA DS) that came after the console was installed, or
+            // received an updated download, plus any already-installed game-matched engine app.
             for (const std::string& id : system.cores) {
                 const Component* other = loaded.manifest.FindComponent(id);
-                if (other != nullptr && other != core && other->type == TYPE_CORE && !other->games.Empty() &&
-                    other->DownloadFor(deps_.platform_key) != nullptr && !CoreGood(loaded, *other)) {
+                if (other == nullptr || other == core || other->games.Empty()) {
+                    continue;
+                }
+                if (other->type == TYPE_CORE) {
+                    const Download* other_download = other->DownloadFor(deps_.platform_key);
+                    if (other_download == nullptr) {
+                        continue;
+                    }
+                    const CoreRecord* other_record = ledger_.Find(LedgerKey(loaded, *other));
+                    const bool stale = other_record != nullptr && other_download->file.empty() &&
+                                       other_record->download_sha256 != other_download->sha256;
+                    if (!CoreGood(loaded, *other) || stale) {
+                        console.update_available = true;
+                    }
+                } else if (other->type == TYPE_ENGINE_APP && EngineAppGood(loaded, *other) &&
+                           EngineAppUpdate(loaded, *other)) {
                     console.update_available = true;
                 }
             }
@@ -482,8 +497,11 @@ void RealHost::LoadManifests() {
         std::size_t count = 0;
         const BundledManifest* bundled = BundledManifests(count);
         for (std::size_t i = 0; i < count; ++i) {
-            Result<Manifest> manifest = ParseManifest(
-                std::string_view(reinterpret_cast<const char*>(bundled[i].data), bundled[i].size));
+            const std::string_view sv(reinterpret_cast<const char*>(bundled[i].data), bundled[i].size);
+            if (IsFeatureManifest(sv)) {
+                continue;
+            }
+            Result<Manifest> manifest = ParseManifest(sv);
             if (manifest) {
                 AddManifest(manifest.take(), false, views_[0].address);
             } else {

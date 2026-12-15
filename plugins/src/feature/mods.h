@@ -157,4 +157,105 @@ bool IsLayerName(std::string_view name);
 /// disable_environment (it could not be switched off per game).
 Result<std::string> RewriteLayerManifest(std::string_view text, std::string_view library_path);
 
+// --- Per-title console mods (Switch 2 / Switch Atmosphere-style directory layout) ---
+
+inline constexpr std::size_t MAX_TITLE_MOD_FILES = 4096;
+inline constexpr std::uint64_t MAX_TITLE_MOD_BYTES = 2ull << 30; // 2 GiB per mod install
+inline constexpr std::size_t MAX_TITLE_SUBMODS = 128;
+
+/// Supported title-mod system id ("switch2" or "switch").
+bool IsTitleModSystem(std::string_view system);
+/// Normalizes "switch2:0400..." / "switch:0100..." / "0400..." to 16-char uppercase hex.
+Result<std::string> NormalizeTitleId(std::string_view raw);
+/// A safe per-title mod folder id: [A-Za-z0-9][A-Za-z0-9._-]{0,79}, no trailing '.' or ' '.
+bool IsModId(std::string_view mod_id);
+
+struct ModSubmodEntry {
+    std::string archive_path; // exact ZipEntry::name inside the archive
+    std::string dest_path;    // normalized relative path inside <mod_id>/ (e.g. "romfs/a.bin")
+};
+
+struct ModSubmod {
+    std::string id;
+    std::string name;
+    std::size_t file_count = 0;
+    std::uint64_t total_size = 0;
+    bool has_romfs = false;
+    bool has_exefs = false;
+    bool has_patches = false;
+    std::vector<ModSubmodEntry> entries;
+};
+
+struct ModArchiveInfo {
+    std::string format;            // "zip" or "7z"
+    std::string detected_title_id; // 16-char uppercase hex if found in atmosphere/contents/<tid>/
+    std::size_t total_files = 0;
+    std::uint64_t total_size = 0;
+    std::vector<ModSubmod> submods;
+};
+
+/// Inspects a .zip or .7z mod archive, rejecting unsafe paths (.. / absolute / symlinks / encrypted)
+/// and discovering selectable Atmosphere-style sub-mods (romfs/, exefs/, patches/, .ips, .pchtxt).
+Result<ModArchiveInfo> InspectModArchive(const fs::path& archive);
+
+struct InstalledTitleMod {
+    std::string mod_id;
+    std::string name;
+    std::string version;
+    std::string source;
+    bool enabled = true;
+    std::int64_t installed_at = 0;
+    std::vector<std::string> selected_submods;
+    std::vector<std::string> available_submods;
+    std::string archive; // relative to title dir (e.g. ".archives/<mod_id>.zip"), or empty
+    bool can_change_mods = false;
+};
+
+struct TitleModInstallOrder {
+    std::string system;
+    std::string title_id;
+    std::string mod_id;
+    std::string name;
+    std::string version;
+    std::string source;
+    fs::path archive_path;
+    std::vector<std::string> selected_submods; // empty = select all sub-mods in the archive
+    std::int64_t time = 0;
+};
+
+struct TitleModInstallResult {
+    std::string mod_id;
+    std::string title_id;
+    bool enabled = true;
+    std::size_t files_extracted = 0;
+    std::vector<std::string> selected_submods;
+    std::vector<std::string> available_submods;
+};
+
+/// Manages Atmosphere-style per-title mods under <root>/<system>/<TITLE_ID_UPPER_HEX>/
+/// with enabled.json (load order + metadata) and per-mod .disabled markers.
+class TitleModStore {
+public:
+    explicit TitleModStore(fs::path root) : root_(std::move(root)) {}
+
+    Result<std::vector<InstalledTitleMod>> ListInstalled(const std::string& system,
+                                                         const std::string& title_id) const;
+    Result<TitleModInstallResult> InstallArchive(const TitleModInstallOrder& order,
+                                                 const std::function<bool()>& cancelled = {});
+    Status SetEnabled(const std::string& system, const std::string& title_id,
+                      const std::string& mod_id, bool enabled);
+    Result<TitleModInstallResult> UpdateSelection(const std::string& system, const std::string& title_id,
+                                                  const std::string& mod_id,
+                                                  const std::vector<std::string>& selected_submods,
+                                                  const std::function<bool()>& cancelled = {});
+    Status Uninstall(const std::string& system, const std::string& title_id,
+                     const std::string& mod_id);
+
+    /// Directory for a normalized title: <root>/<system>/<TITLE_ID_UPPER_HEX>.
+    Result<fs::path> TitleDir(const std::string& system, const std::string& title_id) const;
+
+private:
+    fs::path root_;
+};
+
 } // namespace den::plugins::feature::mods

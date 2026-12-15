@@ -85,7 +85,7 @@ void EngineImpl::SetActive(const std::string& id) {
         remote_games_.clear();
         game_synced_.clear();
     }
-    Touch();
+    TouchRemoteGames();
     if (!id.empty()) {
         SyncNow();
     }
@@ -128,8 +128,12 @@ bool EngineImpl::UploadGames() const {
 }
 
 void EngineImpl::SetUploadGames(bool on) {
+    const bool was = UploadGames();
     config_.settings->SetBool("sync.upload_games", on);
     Touch();
+    if (on && !was && !Active().empty()) {
+        SyncNow();
+    }
 }
 
 fs::path EngineImpl::GamesFolder() const {

@@ -515,3 +515,61 @@ TEST_CASE("an interface manifest may hold quick settings layouts instead of a Ho
     REQUIRE(index->plugins.size() == 1);
     CHECK(index->plugins[0].needs == std::vector<std::string>{"kind.interface", "quick_settings.1"});
 }
+
+TEST_CASE("bundled emuden.switch2.mods is discovered, trusted, and opens pre-scoped to a specific game") {
+    const fs::path bundled_assets =
+        fs::path(DEN_PLUGINS_FIXTURES).parent_path().parent_path().parent_path() / "assets" / "plugins";
+    REQUIRE(fs::is_directory(bundled_assets / "emuden.switch2.mods"));
+
+    Fixture f;
+    f.services->games = {
+        {"switch2:0400486024DEC000", "The Legend of Zelda: Ocarina of Time", "switch2", "", "", 1000},
+        {"switch2:0400C3F00006E000", "Mario Kart World", "switch2", "", "", 1000},
+    };
+    f.web.files["https://gamebanana.com/apiv11/Mod/Index?_nPage=1&_nPerpage=15&_aFilters%5BGeneric_Game%5D=26242&_sSort=Generic_MostLiked"] =
+        R"({"_aRecords":[{"_idRow":739361,"_sName":"Playable Zelda","_sVersion":"1.0","_nLikeCount":250,"_aSubmitter":{"_sName":"Modder"}}],"_aMetadata":{"_nRecordCount":1,"_bIsComplete":true}})";
+    f.web.files["https://gamebanana.com/apiv11/Mod/Index?_nPage=1&_nPerpage=15&_aFilters%5BGeneric_Game%5D=22152&_sSort=Generic_MostLiked"] =
+        R"({"_aRecords":[{"_idRow":736981,"_sName":"Dixie Kong","_sVersion":"2.1","_nLikeCount":400,"_aSubmitter":{"_sName":"MKDev"}}],"_aMetadata":{"_nRecordCount":1,"_bIsComplete":true}})";
+
+    const auto host = f.MakeHost(bundled_assets);
+    const std::string id = "emuden.switch2.mods";
+    const std::optional<FeaturePlugin> plugin = Find(*host, id);
+    REQUIRE(plugin.has_value());
+    CHECK(plugin->installed);
+    CHECK(plugin->trust == FeaturePlugin::Trust::Official);
+    CHECK_FALSE(plugin->needs_consent);
+    CHECK(plugin->kind == KIND_FEATURE);
+
+    // Open pre-scoped to OoT Switch 2 (as from the X-button game options menu).
+    const JsonValue oot_arg = JsonObject({
+        {"game_id", JsonString("switch2:0400486024DEC000")},
+        {"title_id", JsonString("0400486024DEC000")},
+        {"game_name", JsonString("The Legend of Zelda: Ocarina of Time")},
+        {"system", JsonString("switch2")},
+    });
+    REQUIRE(host->Open(id, oot_arg).ok);
+    std::vector<PageModel> pages = SettledPages(*host, id);
+    REQUIRE(pages.size() == 1);
+    CHECK(pages[0].title == "The Legend of Zelda: Ocarina of Time");
+    const Element* grid = FindType(pages[0], ElementType::Grid);
+    REQUIRE(grid != nullptr);
+    REQUIRE(grid->items.size() == 1);
+    CHECK(grid->items[0].title == "Playable Zelda");
+
+    // Re-opening pre-scoped to a different game while warm switches directly to that game.
+    host->Close(id);
+    const JsonValue mkw_arg = JsonObject({
+        {"game_id", JsonString("switch2:0400C3F00006E000")},
+        {"title_id", JsonString("0400C3F00006E000")},
+        {"game_name", JsonString("Mario Kart World")},
+        {"system", JsonString("switch2")},
+    });
+    REQUIRE(host->Open(id, mkw_arg).ok);
+    pages = SettledPages(*host, id);
+    REQUIRE(pages.size() == 1);
+    CHECK(pages[0].title == "Mario Kart World");
+    grid = FindType(pages[0], ElementType::Grid);
+    REQUIRE(grid != nullptr);
+    REQUIRE(grid->items.size() == 1);
+    CHECK(grid->items[0].title == "Dixie Kong");
+}

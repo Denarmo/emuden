@@ -63,6 +63,14 @@ struct VideoFrame {
     std::uint64_t serial = 0;
 };
 
+struct VideoView {
+    unsigned x = 0;
+    unsigned y = 0;
+    unsigned width = 0;
+    unsigned height = 0;
+    float aspect_ratio = 0.0f;
+};
+
 struct AvInfo {
     double fps = 60.0;
     double sample_rate = 44100.0;
@@ -208,6 +216,14 @@ public:
     std::string GetOption(const std::string& key) const;
     /// Every option the core declared so far, in its order. Ask after LoadGame.
     std::vector<OptionInfo> Options() const;
+
+    /// Reports whether the host can currently present multiple video views (2-screen mode)
+    /// when the core queries RETRO_ENVIRONMENT_GET_VIDEO_VIEWS_STATUS.
+    void SetVideoViewsAvailable(bool available);
+    /// True once the core has called RETRO_ENVIRONMENT_SET_VIDEO_VIEWS (even with 0 views).
+    bool HasVideoViews() const;
+    /// Active video views last declared via RETRO_ENVIRONMENT_SET_VIDEO_VIEWS.
+    const std::vector<VideoView>& VideoViews() const;
 
     struct Impl;
 

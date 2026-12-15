@@ -22,12 +22,15 @@ HeroView::HeroView(std::shared_ptr<const InterfaceSpec> spec) : GameView(std::mo
 HeroView::Geometry HeroView::Measure() const {
     const ui::Theme& theme = Theme();
     Geometry g;
-    const float strip_h = std::max(rect.h * spec_->hero.strip, theme.text_small * 6);
+    const bool portrait = rect.h > rect.w * 1.05f;
+    const float strip_h = portrait
+                              ? std::clamp(rect.h * 0.21f, 82.0f, 118.0f)
+                              : std::max(rect.h * spec_->hero.strip, theme.text_small * 6);
     g.strip = gfx::Rect{rect.x, rect.Bottom() - strip_h, rect.w, strip_h};
-    g.hero = gfx::Rect{rect.x, rect.y, rect.w, std::max(40.0f, rect.h - strip_h - 14)};
-    g.thumb_h = strip_h - 18;
+    g.hero = gfx::Rect{rect.x, rect.y, rect.w, std::max(40.0f, rect.h - strip_h - (portrait ? 10.0f : 14.0f))};
+    g.thumb_h = strip_h - 14;
     g.thumb_w = g.thumb_h * aspect_;
-    g.gap = std::clamp(spec_->spacing * 0.4f, 6.0f, 20.0f);
+    g.gap = std::clamp(spec_->spacing * 0.4f, 6.0f, portrait ? 12.0f : 20.0f);
     return g;
 }
 
@@ -110,8 +113,10 @@ void HeroView::DrawContent(ui::Context& ctx) {
     const ui::Theme& theme = *ctx.theme;
     const library::Entry& game = games_[index_];
     const bool wide = g.hero.w >= g.hero.h * 1.25f;
-    const float name_size = theme.text_title * (wide ? 1.25f : 1.0f);
-    const float details = name_size * 1.3f * 3 + theme.text_body * 1.4f + theme.text_small * 2.8f;
+    const float name_size = wide ? theme.text_title * 1.25f : std::max(20.0f, theme.text_title - 4.0f);
+    const int max_lines = wide ? 3 : 2;
+    const float details = name_size * 1.3f * static_cast<float>(max_lines) + theme.text_body * 1.4f +
+                          theme.text_small * 2.8f;
 
     gfx::Rect art, text;
     if (wide) {
@@ -120,9 +125,9 @@ void HeroView::DrawContent(ui::Context& ctx) {
         text = gfx::Rect{art.Right() + 36, g.hero.y + std::max(10.0f, (g.hero.h - details) * 0.4f),
                          g.hero.Right() - art.Right() - 46, details};
     } else {
-        const float h = std::max(60.0f, g.hero.h - details - 10);
-        art = gfx::Rect{g.hero.x + 10, g.hero.y + 6, g.hero.w - 20, h};
-        text = gfx::Rect{g.hero.x + 10, art.Bottom() + 12, g.hero.w - 20, details};
+        const float h = std::max(80.0f, g.hero.h - details - 10);
+        art = gfx::Rect{g.hero.x + 12, g.hero.y + 4, g.hero.w - 24, h};
+        text = gfx::Rect{g.hero.x + 12, art.Bottom() + 10, g.hero.w - 24, details};
     }
     DrawFeature(ctx, art, true);
     // The console above the name, in the interface's accent.
@@ -130,8 +135,8 @@ void HeroView::DrawContent(ui::Context& ctx) {
     const float cw = ctx.Text().Measure(console, theme.text_small, gfx::FONT_BOLD);
     canvas.DrawText(console, wide ? text.x : text.CenterX() - cw * 0.5f, text.y, theme.text_small, spec_->accent,
                     gfx::FONT_BOLD);
-    text.y += theme.text_small * 1.6f;
-    DrawDetails(ctx, text, !wide, 3, name_size);
+    text.y += theme.text_small * 1.55f;
+    DrawDetails(ctx, text, !wide, max_lines, name_size);
 
     canvas.FillRect(g.strip, theme.page.WithAlpha(0.35f), theme.radius);
     canvas.PushClip(g.strip);
