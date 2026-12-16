@@ -28,6 +28,8 @@
 
 namespace den::streaming {
 
+constexpr std::uint16_t kEmudenDiscoveryPort = 47968;
+
 struct DiscoveredHost {
     std::string name;
     std::string address;
@@ -38,6 +40,7 @@ struct DiscoveredHost {
     bool is_emuden_host = false;
     std::uint16_t rom_port = 0;
     bool paired = false;
+    bool auto_pair_lan = false;
 };
 
 struct ServerInfo {
@@ -62,6 +65,7 @@ struct ServerInfo {
     std::string gpu_name;
     std::string optimal_summary;
     int max_fps = 120;
+    bool auto_pair_lan = false;
 };
 
 struct PairResponse {
@@ -110,6 +114,10 @@ std::vector<std::uint8_t> BuildMdnsServiceQuery(std::string_view service_name,
 
 /// Parses an mDNS response packet and extracts any `_nvstream._tcp.local` hosts found.
 std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8_t> packet);
+
+/// Parses a direct `EMUDEN_HOST_V1\n{...}` UDP discovery reply packet.
+std::optional<DiscoveredHost> ParseEmudenDiscoveryResponse(std::span<const std::uint8_t> packet,
+                                                           std::uint32_t sender_ip = 0);
 
 /// Broadcasts mDNS queries on the LAN and collects responding Sunshine/Apollo/GFE hosts
 /// up to `timeout_ms` (run on a worker thread / Job).

@@ -22,7 +22,8 @@ struct HostConfig {
     bool isolate_virtual_display = true;
     bool serve_lan_roms = true;
     bool expose_steam_library = true;
-    bool auto_approve_lan_pin = false;
+    bool auto_approve_lan_pin = true;
+    int config_version = 2;
     int max_bitrate_kbps = 120000;
     int target_fps_cap = 120;
     std::string preferred_codec = "auto"; // auto, av1, hevc, h264

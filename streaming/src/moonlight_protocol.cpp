@@ -13,6 +13,7 @@
 
 #include "den/base/files.h"
 #include "den/base/hash.h"
+#include "den/base/json.h"
 #include "den/platform/artemis_crypto.h"
 #include "den/platform/net.h"
 #include "den/platform/pal.h"
@@ -350,6 +351,7 @@ std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8
     struct TxtMeta {
         bool is_apollo = false;
         bool is_emuden_host = false;
+        bool auto_pair_lan = false;
         std::uint16_t http_port = 0;
         std::uint16_t https_port = 0;
         std::uint16_t rom_port = 0;
@@ -367,6 +369,8 @@ std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8
         if (low == "emuden_host=1" || low == "emuden_host=true") {
             meta.is_emuden_host = true;
             meta.is_apollo = true;
+        } else if (low == "auto_pair_lan=1" || low == "auto_pair_lan=true") {
+            meta.auto_pair_lan = true;
         } else if (low.starts_with("http_port=")) {
             const int p = ParseInt(low.substr(10), 0);
             if (p > 0 && p <= 65535) {
@@ -476,6 +480,7 @@ std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8
         host.name = suffix != std::string::npos ? srv.instance.substr(0, suffix) : srv.instance;
         host.is_apollo = meta.is_apollo || is_emuden_svc;
         host.is_emuden_host = meta.is_emuden_host || is_emuden_svc;
+        host.auto_pair_lan = meta.auto_pair_lan;
         hosts.push_back(std::move(host));
     }
 
@@ -499,6 +504,56 @@ std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8
     return hosts;
 }
 
+std::optional<DiscoveredHost> ParseEmudenDiscoveryResponse(std::span<const std::uint8_t> packet,
+                                                           std::uint32_t sender_ip) {
+    constexpr std::string_view kPrefix = "EMUDEN_HOST_V1\n";
+    if (packet.size() <= kPrefix.size()) {
+        return std::nullopt;
+    }
+    const std::string_view text(reinterpret_cast<const char*>(packet.data()), packet.size());
+    if (!text.starts_with(kPrefix)) {
+        return std::nullopt;
+    }
+    const auto parsed = ParseJson(text.substr(kPrefix.size()));
+    if (!parsed || parsed->kind != JsonValue::Kind::Object) {
+        return std::nullopt;
+    }
+
+    auto bval = [&](std::string_view key, bool fb) {
+        const JsonValue* v = parsed->Find(key);
+        return (v && v->kind == JsonValue::Kind::Bool) ? v->boolean : fb;
+    };
+    auto u16val = [&](std::string_view key, std::uint16_t fb) -> std::uint16_t {
+        const JsonValue* v = parsed->Find(key);
+        if (!v || v->kind != JsonValue::Kind::Number) {
+            return fb;
+        }
+        const int n = static_cast<int>(v->number);
+        return (n > 0 && n <= 65535) ? static_cast<std::uint16_t>(n) : fb;
+    };
+
+    DiscoveredHost host;
+    host.name = Trim(parsed->String("host_name"));
+    host.unique_id = Trim(parsed->String("unique_id"));
+    host.address = Trim(parsed->String("address"));
+    if ((host.address.empty() || host.address == "127.0.0.1") && sender_ip != 0) {
+        host.address = pal::net::Address{sender_ip, 0}.ToString();
+    }
+    if (host.address.empty()) {
+        return std::nullopt;
+    }
+    if (host.name.empty()) {
+        host.name = host.address;
+    }
+    host.http_port = u16val("http_port", 47989);
+    host.https_port = u16val("https_port", static_cast<std::uint16_t>(host.http_port > 5 ? host.http_port - 5 : 47984));
+    host.rom_port = u16val("rom_port", 0);
+    host.is_emuden_host = bval("is_emuden_host", true);
+    host.is_apollo = bval("is_apollo", true) || bval("virtual_display_ready", false);
+    host.auto_pair_lan = bval("auto_pair_lan", false);
+    return host;
+}
+
 std::vector<DiscoveredHost> DiscoverLanHosts(int timeout_ms) {
     auto sock = pal::net::OpenUdp(0, false);
     if (!sock) {
@@ -506,21 +561,40 @@ std::vector<DiscoveredHost> DiscoverLanHosts(int timeout_ms) {
     }
     const std::vector<std::uint8_t> nv_query = BuildMdnsNvStreamQuery(0x4152);
     const std::vector<std::uint8_t> den_query = BuildMdnsServiceQuery("_emuden-host._tcp.local", 0x4544);
-    (*sock)->SendTo({MDNS_MULTICAST_IPV4, MDNS_PORT}, nv_query);
-    (*sock)->SendTo({MDNS_MULTICAST_IPV4, MDNS_PORT}, den_query);
-    for (const pal::net::Interface& iface : pal::net::LocalInterfaces()) {
-        if (iface.broadcast != 0) {
-            (*sock)->SendTo({iface.broadcast, MDNS_PORT}, nv_query);
-            (*sock)->SendTo({iface.broadcast, MDNS_PORT}, den_query);
+    const std::string disc_magic = "EMUDEN_DISCOVER_V1";
+    const std::vector<std::uint8_t> disc_probe(disc_magic.begin(), disc_magic.end());
+    const std::vector<pal::net::Interface> ifaces = pal::net::LocalInterfaces();
+
+    auto send_probe_burst = [&] {
+        (*sock)->SendTo({MDNS_MULTICAST_IPV4, MDNS_PORT}, nv_query);
+        (*sock)->SendTo({MDNS_MULTICAST_IPV4, MDNS_PORT}, den_query);
+        (*sock)->SendTo({0xFFFFFFFFu, kEmudenDiscoveryPort}, disc_probe);
+        for (const pal::net::Interface& iface : ifaces) {
+            if (iface.broadcast != 0) {
+                (*sock)->SendTo({iface.broadcast, MDNS_PORT}, nv_query);
+                (*sock)->SendTo({iface.broadcast, MDNS_PORT}, den_query);
+                (*sock)->SendTo({iface.broadcast, kEmudenDiscoveryPort}, disc_probe);
+            }
         }
-    }
+    };
+    send_probe_burst();
+    bool second_burst_sent = false;
 
     std::vector<DiscoveredHost> found;
     const double start = pal::NowSeconds();
     const double limit = std::clamp(timeout_ms, 100, 5000) / 1000.0;
     while (pal::NowSeconds() - start < limit) {
+        if (!second_burst_sent && limit >= 0.5 && (pal::NowSeconds() - start) >= 0.30) {
+            send_probe_burst();
+            second_burst_sent = true;
+        }
         while (auto dgram = (*sock)->Receive()) {
-            std::vector<DiscoveredHost> parsed = ParseMdnsNvStreamResponse(dgram->data);
+            std::vector<DiscoveredHost> parsed;
+            if (auto direct = ParseEmudenDiscoveryResponse(dgram->data, dgram->from.ip)) {
+                parsed.push_back(std::move(*direct));
+            } else {
+                parsed = ParseMdnsNvStreamResponse(dgram->data);
+            }
             for (DiscoveredHost& host : parsed) {
                 if (host.address.empty() && dgram->from.ip != 0) {
                     host.address = pal::net::Address{dgram->from.ip, 0}.ToString();
@@ -538,6 +612,15 @@ std::vector<DiscoveredHost> DiscoverLanHosts(int timeout_ms) {
                         if (host.rom_port != 0) {
                             existing->rom_port = host.rom_port;
                         }
+                    }
+                    if (host.is_apollo) {
+                        existing->is_apollo = true;
+                    }
+                    if (host.auto_pair_lan) {
+                        existing->auto_pair_lan = true;
+                    }
+                    if (!host.unique_id.empty() && existing->unique_id.empty()) {
+                        existing->unique_id = host.unique_id;
                     }
                 } else {
                     found.push_back(std::move(host));
@@ -595,6 +678,7 @@ Result<ServerInfo> ParseServerInfoXml(std::string_view xml) {
     info.gpu_name = XmlTagText(xml, "EmuDENGpu");
     info.optimal_summary = XmlTagText(xml, "EmuDENOptimalSummary");
     info.max_fps = std::clamp(ParseInt(XmlTagText(xml, "EmuDENMaxFps"), 120), 30, 240);
+    info.auto_pair_lan = xml_bool(XmlTagText(xml, "EmuDENAutoPairLan"));
     if (info.is_emuden_host) {
         info.supports_apollo_virtual_display = info.supports_apollo_virtual_display || info.virtual_display_capable;
     }
@@ -1053,9 +1137,6 @@ Result<PairResult> PairWithHost(const HostProfile& host,
     if (host.address.empty()) {
         return Status::Fail("Host PC address is empty.");
     }
-    if (pin.size() != 4 || !std::all_of(pin.begin(), pin.end(), [](char c) { return c >= '0' && c <= '9'; })) {
-        return Status::Fail("Pairing PIN must be a 4-digit number.");
-    }
     if (identity.cert_pem.empty() || identity.key_pem.empty() || identity.unique_id.empty()) {
         return Status::Fail("Missing client RSA certificate or private key for pairing.");
     }
@@ -1132,14 +1213,23 @@ Result<PairResult> PairWithHost(const HostProfile& host,
     const bool use_sha256 = (major_ver >= 7);
     const std::size_t hash_len = use_sha256 ? 32u : 20u;
 
+    std::string effective_pin(pin);
+    if (info->auto_pair_lan) {
+        effective_pin = "0000";
+    } else if (effective_pin.size() != 4 ||
+               !std::all_of(effective_pin.begin(), effective_pin.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        return Status::Fail("Pairing PIN must be a 4-digit number.");
+    }
+
     auto fail_and_unpair = [&](std::string msg) -> Result<PairResult> {
         UnpairHost(result.host, identity.unique_id, custom_transport);
         return Status::Fail(std::move(msg));
     };
 
-    // Stage 1: getservercert (60-second timeout — triggers the PIN popup in Sunshine/Apollo Web UI
-    // and blocks until the user submits the 4-digit PIN!).
-    report(1, "Waiting for PIN entry in Apollo / Sunshine Web UI...");
+    // Stage 1: getservercert (auto-approved on local network for EmuDEN Host, or 60-second PIN prompt
+    // on Apollo/Sunshine Web UI).
+    report(1, info->auto_pair_lan ? "Auto-pairing on local network (no PIN required)..."
+                                  : "Waiting for PIN entry in Apollo / Sunshine Web UI...");
     auto salt = pal::artemis::RandomBytes(16);
     if (!salt || salt->size() != 16) {
         return Status::Fail("Could not generate pairing salt.");
@@ -1179,11 +1269,11 @@ Result<PairResult> PairWithHost(const HostProfile& host,
         return fail_and_unpair("Host returned an invalid X.509 certificate: " + server_cert_sig.error());
     }
 
-    // Derive AES-128 key = Hash(salt_16B || pin_ascii)[0..16].
+    // Derive AES-128 key = Hash(salt_16B || effective_pin_ascii)[0..16].
     std::vector<std::uint8_t> salted_pin;
-    salted_pin.reserve(salt->size() + pin.size());
+    salted_pin.reserve(salt->size() + effective_pin.size());
     salted_pin.insert(salted_pin.end(), salt->begin(), salt->end());
-    for (const char c : pin) {
+    for (const char c : effective_pin) {
         salted_pin.push_back(static_cast<std::uint8_t>(c));
     }
     const std::vector<std::uint8_t> pin_hash = PairingHash(use_sha256, salted_pin);

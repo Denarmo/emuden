@@ -167,6 +167,28 @@ bool IsLocalhostIp(std::string_view ip) {
     return ip == "127.0.0.1" || ip == "::1";
 }
 
+bool IsSameLanOrPrivateIp(std::string_view ip_str, std::uint32_t local_ip_host) {
+    if (ip_str == "::1") {
+        return true;
+    }
+    in_addr parsed{};
+    const std::string s(ip_str);
+    if (inet_pton(AF_INET, s.c_str(), &parsed) != 1) {
+        return false;
+    }
+    const std::uint32_t ip = ntohl(parsed.s_addr);
+    if ((ip & 0xFF000000u) == 0x7F000000u) return true; // 127.0.0.0/8
+    if ((ip & 0xFF000000u) == 0x0A000000u) return true; // 10.0.0.0/8
+    if ((ip & 0xFFF00000u) == 0xAC100000u) return true; // 172.16.0.0/12
+    if ((ip & 0xFFFF0000u) == 0xC0A80000u) return true; // 192.168.0.0/16
+    if ((ip & 0xFFFF0000u) == 0xA9FE0000u) return true; // 169.254.0.0/16
+    if (local_ip_host != 0 && local_ip_host != 0x7F000001u &&
+        (ip & 0xFFFFFF00u) == (local_ip_host & 0xFFFFFF00u)) {
+        return true;
+    }
+    return false;
+}
+
 bool SendAllTcp(SOCKET s, const void* data, std::size_t len) {
     const auto* p = static_cast<const char*>(data);
     std::size_t off = 0;
@@ -635,22 +657,49 @@ struct HostServer::Impl {
 
     void RunMdnsResponderLoop() {
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-        if (s == INVALID_SOCKET) {
-            return;
+        if (s != INVALID_SOCKET) {
+            int reuse = 1;
+            setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+            sockaddr_in bind_addr{};
+            bind_addr.sin_family = AF_INET;
+            bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            bind_addr.sin_port = htons(5353);
+            if (bind(s, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0) {
+                ip_mreq mreq{};
+                mreq.imr_multiaddr.s_addr = htonl(0xE00000FBu); // 224.0.0.251
+                mreq.imr_interface.s_addr =
+                    (local_ip_host != 0 && local_ip_host != 0x7F000001u) ? htonl(local_ip_host) : htonl(INADDR_ANY);
+                if (setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq)) != 0 &&
+                    mreq.imr_interface.s_addr != htonl(INADDR_ANY)) {
+                    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+                    setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+                }
+            }
+            if (local_ip_host != 0 && local_ip_host != 0x7F000001u) {
+                in_addr iface{};
+                iface.s_addr = htonl(local_ip_host);
+                setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&iface), sizeof(iface));
+            }
         }
-        int reuse = 1;
-        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-        sockaddr_in bind_addr{};
-        bind_addr.sin_family = AF_INET;
-        bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        bind_addr.sin_port = htons(5353);
-        if (bind(s, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) {
-            // Fallback to non-5353 socket if mDNS port is exclusively held, still send periodic announcements.
-        } else {
-            ip_mreq mreq{};
-            mreq.imr_multiaddr.s_addr = htonl(0xE00000FBu); // 224.0.0.251
-            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-            setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+
+        // Dedicated EmuDEN LAN UDP discovery socket (works on Android even without MulticastLock/mDNS).
+        SOCKET disc_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (disc_sock != INVALID_SOCKET) {
+            int reuse = 1;
+            int bcast = 1;
+            setsockopt(disc_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+            setsockopt(disc_sock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bcast), sizeof(bcast));
+            sockaddr_in daddr{};
+            daddr.sin_family = AF_INET;
+            daddr.sin_addr.s_addr = htonl(INADDR_ANY);
+            daddr.sin_port = htons(kEmudenDiscoveryPort);
+            if (bind(disc_sock, reinterpret_cast<const sockaddr*>(&daddr), sizeof(daddr)) != 0) {
+                closesocket(disc_sock);
+                disc_sock = INVALID_SOCKET;
+            }
+        }
+        if (s == INVALID_SOCKET && disc_sock == INVALID_SOCKET) {
+            return;
         }
 
         sockaddr_in mcast{};
@@ -658,7 +707,10 @@ struct HostServer::Impl {
         mcast.sin_addr.s_addr = htonl(0xE00000FBu);
         mcast.sin_port = htons(5353);
 
-        auto broadcast_announcement = [&](std::uint16_t tx_id) {
+        auto broadcast_announcement = [&](std::uint16_t tx_id, const sockaddr_in* unicast_to = nullptr) {
+            if (s == INVALID_SOCKET) {
+                return;
+            }
             const auto pkt = BuildHostMdnsAnnouncement(
                 config.host_name,
                 local_ip_host,
@@ -666,9 +718,40 @@ struct HostServer::Impl {
                 active_https_port,
                 active_rom_port,
                 vdisplay ? vdisplay->IsVirtualDisplayAvailable() : false,
-                tx_id);
+                tx_id,
+                config.auto_approve_lan_pin);
+            if (unicast_to) {
+                sendto(s, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
+                       reinterpret_cast<const sockaddr*>(unicast_to), sizeof(*unicast_to));
+            }
             sendto(s, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
                    reinterpret_cast<const sockaddr*>(&mcast), sizeof(mcast));
+        };
+
+        auto reply_direct_discovery = [&](const sockaddr_in& from) {
+            if (disc_sock == INVALID_SOCKET) {
+                return;
+            }
+            char ip_buf[64]{};
+            inet_ntop(AF_INET, &from.sin_addr, ip_buf, sizeof(ip_buf));
+            const bool allow_auto =
+                config.auto_approve_lan_pin && IsSameLanOrPrivateIp(ip_buf, local_ip_host);
+            const bool vd_ready = vdisplay && vdisplay->IsVirtualDisplayAvailable();
+            const JsonValue payload = JsonObject({
+                {"host_name", JsonString(config.host_name)},
+                {"unique_id", JsonString(config.unique_id)},
+                {"address", JsonString(local_ip)},
+                {"http_port", JsonNumber(active_http_port)},
+                {"https_port", JsonNumber(active_https_port)},
+                {"rom_port", JsonNumber(active_rom_port)},
+                {"is_emuden_host", JsonBool(true)},
+                {"is_apollo", JsonBool(true)},
+                {"virtual_display_ready", JsonBool(vd_ready)},
+                {"auto_pair_lan", JsonBool(allow_auto)},
+            });
+            const std::string reply = std::string(kEmudenDiscoveryReplyPrefix) + WriteJson(payload);
+            sendto(disc_sock, reply.data(), static_cast<int>(reply.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&from), sizeof(from));
         };
 
         broadcast_announcement(0);
@@ -677,17 +760,37 @@ struct HostServer::Impl {
         while (!stop_requested.load()) {
             fd_set fds;
             FD_ZERO(&fds);
-            FD_SET(s, &fds);
+            if (s != INVALID_SOCKET) {
+                FD_SET(s, &fds);
+            }
+            if (disc_sock != INVALID_SOCKET) {
+                FD_SET(disc_sock, &fds);
+            }
             timeval tv{0, 250000};
             if (select(0, &fds, nullptr, nullptr, &tv) > 0) {
-                sockaddr_in from{};
-                int flen = sizeof(from);
-                const int n = recvfrom(s, reinterpret_cast<char*>(rx.data()), static_cast<int>(rx.size()), 0,
-                                       reinterpret_cast<sockaddr*>(&from), &flen);
-                if (n > 0) {
-                    std::uint16_t tx_id = 0;
-                    if (IsRelevantMdnsQuery(std::span<const std::uint8_t>(rx.data(), static_cast<std::size_t>(n)), tx_id)) {
-                        broadcast_announcement(tx_id);
+                if (s != INVALID_SOCKET && FD_ISSET(s, &fds)) {
+                    sockaddr_in from{};
+                    int flen = sizeof(from);
+                    const int n = recvfrom(s, reinterpret_cast<char*>(rx.data()), static_cast<int>(rx.size()), 0,
+                                           reinterpret_cast<sockaddr*>(&from), &flen);
+                    if (n > 0) {
+                        std::uint16_t tx_id = 0;
+                        if (IsRelevantMdnsQuery(
+                                std::span<const std::uint8_t>(rx.data(), static_cast<std::size_t>(n)), tx_id)) {
+                            broadcast_announcement(tx_id, &from);
+                        }
+                    }
+                }
+                if (disc_sock != INVALID_SOCKET && FD_ISSET(disc_sock, &fds)) {
+                    sockaddr_in from{};
+                    int flen = sizeof(from);
+                    const int n = recvfrom(disc_sock, reinterpret_cast<char*>(rx.data()), static_cast<int>(rx.size()), 0,
+                                           reinterpret_cast<sockaddr*>(&from), &flen);
+                    if (n > 0) {
+                        const std::string_view msg(reinterpret_cast<const char*>(rx.data()), static_cast<std::size_t>(n));
+                        if (msg.starts_with(kEmudenDiscoveryMagic)) {
+                            reply_direct_discovery(from);
+                        }
                     }
                 }
             }
@@ -697,7 +800,12 @@ struct HostServer::Impl {
                 last_announce = now;
             }
         }
-        closesocket(s);
+        if (s != INVALID_SOCKET) {
+            closesocket(s);
+        }
+        if (disc_sock != INVALID_SOCKET) {
+            closesocket(disc_sock);
+        }
     }
 
     std::string BuildStatusJsonString() const {
@@ -872,8 +980,9 @@ Status HostServer::Start() {
         const std::string uid = get("uniqueid");
 
         if (req.path == "/pair") {
-            const std::string xml = impl_->pairing->HandlePairRequest(
-                params, req.client_address, true, impl_->config.auto_approve_lan_pin);
+            const bool allow_auto =
+                impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, impl_->local_ip_host);
+            const std::string xml = impl_->pairing->HandlePairRequest(params, req.client_address, true, allow_auto);
             impl_->WriteStatusFile();
             return HttpServerResponse::Text(200, "application/xml", xml);
         }
@@ -1039,6 +1148,8 @@ Status HostServer::Start() {
             p.gpu_name = impl_->hw_probe.gpu_name;
             p.optimal_summary = impl_->optimal.summary;
             p.max_fps = impl_->config.target_fps_cap;
+            p.auto_pair_lan =
+                impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, impl_->local_ip_host);
             {
                 std::lock_guard lock(impl_->session_mutex);
                 if (impl_->session && impl_->session->active) {
@@ -1050,8 +1161,9 @@ Status HostServer::Start() {
 
         if (req.path == "/pair") {
             impl_->WriteStatusFile();
-            const std::string xml = impl_->pairing->HandlePairRequest(
-                params, req.client_address, false, impl_->config.auto_approve_lan_pin);
+            const bool allow_auto =
+                impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, impl_->local_ip_host);
+            const std::string xml = impl_->pairing->HandlePairRequest(params, req.client_address, false, allow_auto);
             impl_->WriteStatusFile();
             return HttpServerResponse::Text(200, "application/xml", xml);
         }

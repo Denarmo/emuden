@@ -94,7 +94,14 @@ HostConfig LoadOrCreateHostConfig(const std::filesystem::path& user_data_dir) {
             cfg.isolate_virtual_display = BoolVal(*parsed, "isolate_virtual_display", true);
             cfg.serve_lan_roms = BoolVal(*parsed, "serve_lan_roms", true);
             cfg.expose_steam_library = BoolVal(*parsed, "expose_steam_library", true);
-            cfg.auto_approve_lan_pin = BoolVal(*parsed, "auto_approve_lan_pin", false);
+            const int ver = static_cast<int>(NumVal(*parsed, "config_version", 1));
+            cfg.auto_approve_lan_pin = BoolVal(*parsed, "auto_approve_lan_pin", true);
+            cfg.config_version = ver;
+            if (ver < 2) {
+                cfg.auto_approve_lan_pin = true;
+                cfg.config_version = 2;
+                dirty = true;
+            }
             cfg.max_bitrate_kbps =
                 std::clamp(static_cast<int>(NumVal(*parsed, "max_bitrate_kbps", 120000)), 5000, 250000);
             cfg.target_fps_cap = std::clamp(static_cast<int>(NumVal(*parsed, "target_fps_cap", 120)), 30, 240);
@@ -139,6 +146,7 @@ Status SaveHostConfig(const std::filesystem::path& user_data_dir, const HostConf
         {"serve_lan_roms", JsonBool(cfg.serve_lan_roms)},
         {"expose_steam_library", JsonBool(cfg.expose_steam_library)},
         {"auto_approve_lan_pin", JsonBool(cfg.auto_approve_lan_pin)},
+        {"config_version", JsonNumber(cfg.config_version)},
         {"max_bitrate_kbps", JsonNumber(cfg.max_bitrate_kbps)},
         {"target_fps_cap", JsonNumber(cfg.target_fps_cap)},
         {"preferred_codec", JsonString(cfg.preferred_codec)},

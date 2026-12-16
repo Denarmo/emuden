@@ -304,6 +304,60 @@ TEST_CASE("IndexLocalRoms reads library/cache.json and root folders without dupl
     CHECK(indexed[1].portable_path == "games/snes/Super Metroid.sfc");
 }
 
+TEST_CASE("HostConfig v1 migrates to v2 with PIN-free LAN pairing enabled") {
+    TempDir tmp;
+    const std::filesystem::path cfg_dir = tmp.dir / "host";
+    std::filesystem::create_directories(cfg_dir);
+    const JsonValue legacy = JsonObject({
+        {"host_name", JsonString("OldHost")},
+        {"unique_id", JsonString("legacy-id")},
+        {"auto_approve_lan_pin", JsonBool(false)},
+    });
+    REQUIRE(WriteFileAtomic(cfg_dir / "host_config.json", WriteJson(legacy) + "\n"));
+
+    const HostConfig loaded = LoadOrCreateHostConfig(tmp.dir);
+    CHECK(loaded.config_version == 2);
+    CHECK(loaded.auto_approve_lan_pin);
+
+    // Explicit user opt-out in v2 must be preserved on subsequent loads.
+    HostConfig updated = loaded;
+    updated.auto_approve_lan_pin = false;
+    REQUIRE(SaveHostConfig(tmp.dir, updated).ok);
+    const HostConfig reloaded = LoadOrCreateHostConfig(tmp.dir);
+    CHECK(reloaded.config_version == 2);
+    CHECK_FALSE(reloaded.auto_approve_lan_pin);
+}
+
+TEST_CASE("ParseEmudenDiscoveryResponse parses EMUDEN_HOST_V1 packet and falls back to sender IP") {
+    const JsonValue payload = JsonObject({
+        {"host_name", JsonString("DENA-PC")},
+        {"unique_id", JsonString("uid-dena")},
+        {"address", JsonString("127.0.0.1")},
+        {"http_port", JsonNumber(47989)},
+        {"https_port", JsonNumber(47984)},
+        {"rom_port", JsonNumber(47970)},
+        {"is_emuden_host", JsonBool(true)},
+        {"is_apollo", JsonBool(true)},
+        {"virtual_display_ready", JsonBool(true)},
+        {"auto_pair_lan", JsonBool(true)},
+    });
+    const std::string raw = std::string(kEmudenDiscoveryReplyPrefix) + WriteJson(payload);
+    const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size());
+
+    // 192.168.68.56 in host order = 0xC0A84438u
+    const auto parsed = streaming::ParseEmudenDiscoveryResponse(bytes, 0xC0A84438u);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->name == "DENA-PC");
+    CHECK(parsed->unique_id == "uid-dena");
+    CHECK(parsed->address == "192.168.68.56");
+    CHECK(parsed->http_port == 47989);
+    CHECK(parsed->https_port == 47984);
+    CHECK(parsed->rom_port == 47970);
+    CHECK(parsed->is_emuden_host);
+    CHECK(parsed->is_apollo);
+    CHECK(parsed->auto_pair_lan);
+}
+
 #ifdef _WIN32
 TEST_CASE("Windows pairing store and SChannel TLS server complete 5-stage pairing with PairWithHost") {
     TempDir tmp;
@@ -385,6 +439,75 @@ TEST_CASE("Windows pairing store and SChannel TLS server complete 5-stage pairin
     CHECK(pair_res->host.rom_port == 47970);
     CHECK_FALSE(pair_res->apps.empty());
     CHECK(pair_res->apps.front().title == "Desktop");
+
+    http_srv.Stop();
+    https_srv.Stop();
+}
+
+TEST_CASE("Zero-PIN LAN pairing succeeds without SubmitPin when host advertises EmuDENAutoPairLan") {
+    TempDir tmp;
+    PairingStore store(tmp.dir / "host");
+    REQUIRE(store.Initialize().ok);
+
+    WinHttpServer http_srv;
+    WinHttpServer https_srv;
+
+    REQUIRE(https_srv.Start(
+        0, true, store.Identity().cert_pem, store.Identity().key_pem,
+        [&](const HttpServerRequest& req) -> HttpServerResponse {
+            const auto params = ParseQueryString(req.query);
+            if (req.path == "/pair") {
+                return HttpServerResponse::Text(
+                    200, "application/xml", store.HandlePairRequest(params, req.client_address, true, true));
+            }
+            if (req.path == "/applist") {
+                const auto cat = BuildHostAppCatalog(std::nullopt, false);
+                return HttpServerResponse::Text(200, "application/xml", FormatAppListXml(cat));
+            }
+            return HttpServerResponse::Text(404, "text/plain", "not found");
+        }).ok);
+    const std::uint16_t https_port = https_srv.Port();
+    REQUIRE(https_port != 0);
+
+    REQUIRE(http_srv.Start(
+        0, false, {}, {},
+        [&](const HttpServerRequest& req) -> HttpServerResponse {
+            const auto params = ParseQueryString(req.query);
+            if (req.path == "/serverinfo") {
+                ServerInfoParams p;
+                p.hostname = "LanAutoHost";
+                p.unique_id = "host-auto-1";
+                p.https_port = https_port;
+                p.rom_port = 47970;
+                p.virtual_display_capable = true;
+                p.auto_pair_lan = true;
+                return HttpServerResponse::Text(200, "application/xml", BuildServerInfoXml(p));
+            }
+            if (req.path == "/pair") {
+                return HttpServerResponse::Text(
+                    200, "application/xml", store.HandlePairRequest(params, req.client_address, false, true));
+            }
+            return HttpServerResponse::Text(404, "text/plain", "not found");
+        }).ok);
+    const std::uint16_t http_port = http_srv.Port();
+    REQUIRE(http_port != 0);
+
+    auto identity = streaming::LoadOrCreateClientIdentity(tmp.dir / "client");
+    REQUIRE(identity.ok());
+
+    streaming::HostProfile target;
+    target.id = "loop-auto";
+    target.name = "LanAutoHost";
+    target.address = "127.0.0.1";
+    target.http_port = http_port;
+    target.https_port = https_port;
+
+    // Deliberately pass a non-0000 PIN and never call store.SubmitPin(): auto_pair_lan handles it.
+    auto pair_res = streaming::PairWithHost(target, *identity, "9876");
+    REQUIRE(pair_res.ok());
+    CHECK(pair_res->host.paired);
+    CHECK(pair_res->host.is_emuden_host);
+    CHECK_FALSE(pair_res->apps.empty());
 
     http_srv.Stop();
     https_srv.Stop();

@@ -64,6 +64,7 @@ struct ArtemisUiState {
     std::string pairing_status;
     std::string last_pair_error;
     bool pairing_in_progress = false;
+    bool auto_discover_done = false;
     bool has_probe = false;
     std::string local_host_status_json;
     std::uint64_t revision = 0;
@@ -149,7 +150,7 @@ void BumpUiRevision() {
 
 void StartDiscoverJob() {
     auto found = std::make_shared<std::vector<streaming::DiscoveredHost>>();
-    Svc().stage->Toast("Scanning LAN for Apollo / Sunshine PCs...", 2.0f);
+    Svc().stage->Toast("Scanning LAN for EmuDEN Host, Apollo & Sunshine PCs...", 2.0f);
     Svc().jobs->Run(
         "artemis.discover",
         [found](Job&) {
@@ -163,7 +164,7 @@ void StartDiscoverJob() {
                 ++UiState().revision;
             }
             if (found->empty()) {
-                Svc().stage->Toast("No PCs found via mDNS. Use Add PC by IP address.", 3.0f);
+                Svc().stage->Toast("No PCs found on LAN. Use Add PC by IP address.", 3.0f);
             } else {
                 Svc().stage->Toast(std::format("Found {} streaming PC(s) on LAN.", found->size()), 2.5f);
             }
@@ -176,7 +177,8 @@ void StartPairAndAddHost(const std::string& address_input,
                          std::uint16_t http_port = 47989,
                          std::uint16_t https_port = 47984,
                          std::uint16_t rom_port = 0,
-                         bool is_emuden_host = false) {
+                         bool is_emuden_host = false,
+                         bool auto_pair_lan = false) {
     const std::string address = Trim(address_input);
     if (address.empty()) {
         return;
@@ -189,7 +191,8 @@ void StartPairAndAddHost(const std::string& address_input,
         }
     }
 
-    const std::string pin = streaming::GeneratePairingPin();
+    const bool direct_lan_auto = auto_pair_lan || is_emuden_host;
+    const std::string pin = direct_lan_auto ? std::string("0000") : streaming::GeneratePairingPin();
     streaming::HostProfile draft;
     draft.address = address;
     draft.name = known_name.empty() ? address : known_name;
@@ -211,14 +214,20 @@ void StartPairAndAddHost(const std::string& address_input,
 
     {
         std::lock_guard lock(UiState().mutex);
-        UiState().active_pin = pin;
+        UiState().active_pin = direct_lan_auto ? std::string() : pin;
         UiState().active_pin_host = draft.name;
-        UiState().pairing_status = "Stage 1/5: Waiting for PIN entry in Apollo / Sunshine Web UI...";
+        UiState().pairing_status = direct_lan_auto
+                                       ? "Pairing automatically on local network..."
+                                       : "Stage 1/5: Waiting for PIN entry in Apollo / Sunshine Web UI...";
         UiState().last_pair_error.clear();
         UiState().pairing_in_progress = true;
         ++UiState().revision;
     }
-    Svc().stage->Toast("Pairing PIN " + pin + " — enter on Apollo/Sunshine Web UI for " + draft.name, 8.0f);
+    if (direct_lan_auto) {
+        Svc().stage->Toast("Pairing with " + draft.name + " on local network...", 4.0f);
+    } else {
+        Svc().stage->Toast("Pairing PIN " + pin + " — enter on Apollo/Sunshine Web UI for " + draft.name, 8.0f);
+    }
     RebuildTop();
 
     const std::filesystem::path streaming_dir = artemis::StreamingDir();
@@ -234,6 +243,9 @@ void StartPairAndAddHost(const std::string& address_input,
             }
             auto progress = [](int stage, std::string_view text) {
                 std::lock_guard lock(UiState().mutex);
+                if (text.find("no PIN required") != std::string_view::npos) {
+                    UiState().active_pin.clear();
+                }
                 if (stage >= 1 && stage <= 5) {
                     UiState().pairing_status = std::format("Stage {}/5: {}", stage, text);
                 } else {
@@ -310,7 +322,7 @@ public:
         std::vector<ui::RowSpec> top_rows;
         top_rows.push_back(ActionRow(
             "artemis.discover", Tr("artemis.discover_lan"), StartDiscoverJob,
-            "Scans your local network (_nvstream._tcp.local) for Apollo, Sunshine and GeForce PCs"));
+            "Scans your local network for EmuDEN Host, Apollo, Sunshine and GeForce PCs"));
         top_rows.push_back(ActionRow(
             "artemis.add_ip", Tr("artemis.add_ip"),
             [] {
@@ -542,9 +554,11 @@ public:
                     "artemis.unpaired." + host.id, host.name, [addr = host.address] { return addr + " · Not paired"; },
                     [host] {
                         StartPairAndAddHost(host.address, host.name, host.http_port, host.https_port, host.rom_port,
-                                            host.is_emuden_host);
+                                            host.is_emuden_host, host.is_emuden_host);
                     });
-                row.description = "Select to start the 4-digit PIN pairing handshake with Apollo / Sunshine";
+                row.description = host.is_emuden_host
+                                      ? "Select to pair automatically on your local network (no PIN required)"
+                                      : "Select to start the 4-digit PIN pairing handshake with Apollo / Sunshine";
                 unpaired_rows.push_back(std::move(row));
 
                 unpaired_rows.push_back(ActionRow(
@@ -564,9 +578,17 @@ public:
 
         // Discovered LAN hosts section.
         std::vector<streaming::DiscoveredHost> discovered;
+        bool trigger_auto_discover = false;
         {
             std::lock_guard lock(UiState().mutex);
             discovered = UiState().discovered;
+            if (discovered.empty() && !UiState().auto_discover_done) {
+                UiState().auto_discover_done = true;
+                trigger_auto_discover = true;
+            }
+        }
+        if (trigger_auto_discover) {
+            StartDiscoverJob();
         }
         if (!discovered.empty()) {
             auto disc_heading = ui::MakeHeading(Tr("artemis.discovered_pcs"));
@@ -585,9 +607,11 @@ public:
                     "artemis.found." + d.address, d.name, [tag] { return tag; },
                     [d] {
                         StartPairAndAddHost(d.address, d.name, d.http_port, d.https_port, d.rom_port,
-                                            d.is_emuden_host);
+                                            d.is_emuden_host, d.auto_pair_lan);
                     });
-                row.description = "Select to pair with a 4-digit PIN and add as its own tab";
+                row.description = (d.auto_pair_lan || d.is_emuden_host)
+                                      ? "Select to pair automatically on this network (no PIN required) and add as its own tab"
+                                      : "Select to pair with a 4-digit PIN and add as its own tab";
                 disc_rows.push_back(std::move(row));
             }
             AddRows(list, std::move(disc_rows));

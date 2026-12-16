@@ -14,6 +14,10 @@
 
 namespace den::host {
 
+constexpr std::uint16_t kEmudenDiscoveryPort = 47968;
+constexpr std::string_view kEmudenDiscoveryMagic = "EMUDEN_DISCOVER";
+constexpr std::string_view kEmudenDiscoveryReplyPrefix = "EMUDEN_HOST_V1\n";
+
 struct ServerInfoParams {
     std::string hostname;
     std::string unique_id;
@@ -30,6 +34,7 @@ struct ServerInfoParams {
     std::string gpu_name;
     std::string optimal_summary;
     int max_fps = 120;
+    bool auto_pair_lan = false;
 };
 
 struct RtspAnnounceParams {
@@ -65,7 +70,8 @@ std::vector<std::uint8_t> BuildHostMdnsAnnouncement(std::string_view host_name,
                                                     std::uint16_t https_port,
                                                     std::uint16_t rom_port,
                                                     bool virtual_display_capable,
-                                                    std::uint16_t transaction_id = 0);
+                                                    std::uint16_t transaction_id = 0,
+                                                    bool auto_pair_lan = true);
 
 /// Checks whether a DNS query packet asks about `_nvstream._tcp` or `_emuden-host._tcp`.
 bool IsRelevantMdnsQuery(std::span<const std::uint8_t> packet, std::uint16_t& out_tx_id);

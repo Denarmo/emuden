@@ -229,6 +229,7 @@ std::string BuildServerInfoXml(const ServerInfoParams& p) {
         "  <EmuDENGpu>{}</EmuDENGpu>\n"
         "  <EmuDENOptimalSummary>{}</EmuDENOptimalSummary>\n"
         "  <EmuDENMaxFps>{}</EmuDENMaxFps>\n"
+        "  <EmuDENAutoPairLan>{}</EmuDENAutoPairLan>\n"
         "</root>\n",
         XmlEsc(p.hostname),
         XmlEsc(p.unique_id),
@@ -248,7 +249,8 @@ std::string BuildServerInfoXml(const ServerInfoParams& p) {
         p.rom_port,
         XmlEsc(p.gpu_name),
         XmlEsc(p.optimal_summary),
-        p.max_fps);
+        p.max_fps,
+        p.auto_pair_lan ? 1 : 0);
 }
 
 std::map<std::string, std::string> ParseQueryString(std::string_view query) {
@@ -277,7 +279,8 @@ std::vector<std::uint8_t> BuildHostMdnsAnnouncement(std::string_view host_name,
                                                     std::uint16_t https_port,
                                                     std::uint16_t rom_port,
                                                     bool virtual_display_capable,
-                                                    std::uint16_t transaction_id) {
+                                                    std::uint16_t transaction_id,
+                                                    bool auto_pair_lan) {
     const std::string label = SanitizeMdnsLabel(host_name);
     const std::string target_host = label + ".local";
     const std::string nv_instance = label + "._nvstream._tcp.local";
@@ -287,6 +290,7 @@ std::vector<std::uint8_t> BuildHostMdnsAnnouncement(std::string_view host_name,
         "emuden_host=1",
         virtual_display_capable ? "apollo=1" : "apollo=0",
         virtual_display_capable ? "virtual_display=1" : "virtual_display=0",
+        auto_pair_lan ? "auto_pair_lan=1" : "auto_pair_lan=0",
         std::format("http_port={}", http_port),
         std::format("https_port={}", https_port),
         std::format("rom_port={}", rom_port),
