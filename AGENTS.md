@@ -60,6 +60,7 @@ engine `Denarmo/emuden-switch2`. "DEN" stands for Denarmo (the owner), not a den
   window you open, and kill only processes you started.
 - In a test, activate a Steam or PC-store tile, open a web link, or change per-game or per-console
   settings on a device (they sync to every device).
+- Never turn off Wireless debugging (`adb_wifi_enabled`) or disable wireless ADB on an Android handheld when done.
 
 ## Devices
 
