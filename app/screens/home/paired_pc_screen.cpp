@@ -55,51 +55,99 @@ std::filesystem::path HostCoverFile(const streaming::HostProfile& host, int app_
     return StreamingDir() / "covers" / host.id / (std::to_string(app_id) + ".jpg");
 }
 
-void StartCoverFetchJob(const streaming::HostProfile& host, std::vector<int> missing_app_ids) {
+std::mutex& CoverCacheMutex() {
     static std::mutex mu;
+    return mu;
+}
+
+std::set<std::string>& AttemptedCoverKeys() {
+    static std::set<std::string> attempted;
+    return attempted;
+}
+
+void ClearAttemptedCoversForHost(const std::string& host_id) {
+    const std::string prefix = host_id + ":";
+    std::lock_guard lock(CoverCacheMutex());
+    std::erase_if(AttemptedCoverKeys(), [&](const std::string& k) { return k.starts_with(prefix); });
+}
+
+void StartCoverFetchJob(const streaming::HostProfile& host, std::vector<streaming::RemoteApp> missing_apps) {
     static std::set<std::string> inflight;
-    if (missing_app_ids.empty() || !Svc().jobs) {
+    if (missing_apps.empty() || !Svc().jobs) {
         return;
     }
     {
-        std::lock_guard lock(mu);
-        if (!inflight.insert(host.id).second) {
+        std::lock_guard lock(CoverCacheMutex());
+        std::erase_if(missing_apps, [&](const streaming::RemoteApp& a) {
+            return AttemptedCoverKeys().contains(host.id + ":" + std::to_string(a.id));
+        });
+        if (missing_apps.empty() || !inflight.insert(host.id).second) {
             return;
+        }
+        for (const streaming::RemoteApp& a : missing_apps) {
+            AttemptedCoverKeys().insert(host.id + ":" + std::to_string(a.id));
         }
     }
     const std::filesystem::path dir = StreamingDir();
+    auto fetched_any = std::make_shared<bool>(false);
     Svc().jobs->Run(
         "artemis.covers",
-        [host, dir, ids = std::move(missing_app_ids)](Job& job) {
+        [host, dir, apps = std::move(missing_apps), fetched_any](Job& job) {
             auto identity = streaming::LoadOrCreateClientIdentity(dir);
-            if (!identity) {
-                return Status{};
-            }
-            for (const int app_id : ids) {
+            for (const streaming::RemoteApp& app : apps) {
                 if (job.CancelRequested()) {
                     break;
                 }
-                const std::filesystem::path dest = dir / "covers" / host.id / (std::to_string(app_id) + ".jpg");
+                const std::filesystem::path dest = dir / "covers" / host.id / (std::to_string(app.id) + ".jpg");
                 std::error_code ec;
                 if (std::filesystem::is_regular_file(dest, ec)) {
                     continue;
                 }
-                if (auto bytes = streaming::FetchAppAsset(host, *identity, app_id)) {
-                    if (!bytes->empty()) {
-                        std::filesystem::create_directories(dest.parent_path(), ec);
-                        const std::string_view view(reinterpret_cast<const char*>(bytes->data()), bytes->size());
-                        (void)WriteFileAtomic(dest, view);
+                std::string payload;
+                if (identity && app.has_cover) {
+                    if (auto bytes = streaming::FetchAppAsset(host, *identity, app.id)) {
+                        if (bytes->size() >= 512) {
+                            payload.assign(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+                        }
+                    }
+                }
+                if (payload.empty() && !app.steam_appid.empty()) {
+                    const std::string urls[] = {
+                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
+                            app.steam_appid + "/library_600x900_2x.jpg",
+                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
+                            app.steam_appid + "/library_600x900.jpg",
+                        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/" +
+                            app.steam_appid + "/header.jpg",
+                    };
+                    for (const std::string& url : urls) {
+                        pal::HttpRequest req;
+                        req.url = url;
+                        req.timeout_seconds = 8;
+                        const pal::HttpResponse res = pal::HttpGet(req);
+                        if (res.status == 200 && res.body.size() >= 512) {
+                            payload = res.body;
+                            break;
+                        }
+                    }
+                }
+                if (!payload.empty()) {
+                    std::filesystem::create_directories(dest.parent_path(), ec);
+                    if (WriteFileAtomic(dest, payload)) {
+                        *fetched_any = true;
                     }
                 }
             }
             return Status{};
         },
-        [host_id = host.id](Job&) {
+        [host_id = host.id, fetched_any](Job&) {
             {
-                std::lock_guard lock(mu);
+                std::lock_guard lock(CoverCacheMutex());
                 inflight.erase(host_id);
             }
-            RebuildTop();
+            if (*fetched_any) {
+                RebuildTop();
+            }
         });
 }
 
@@ -297,6 +345,7 @@ void RefreshPairedHostApps(const streaming::HostProfile& host) {
                 updated.default_app_name = updated.apps.front().title;
             }
             UpsertSavedHost(updated);
+            ClearAttemptedCoversForHost(updated.id);
             Svc().stage->Toast(std::format("Loaded {} app(s) from {}.", updated.apps.size(), updated.name), 3.0f);
             RebuildTop();
         });
@@ -395,11 +444,12 @@ void BuildPairedPcTabContent(
     }
 
     // Queue missing Steam cover downloads asynchronously so box art populates live.
-    std::vector<int> missing_covers;
+    std::vector<streaming::RemoteApp> missing_covers;
     std::error_code ec;
     for (const streaming::RemoteApp& app : apps) {
-        if (app.has_cover && !std::filesystem::is_regular_file(HostCoverFile(host, app.id), ec)) {
-            missing_covers.push_back(app.id);
+        if ((app.has_cover || (app.is_steam && !app.steam_appid.empty())) &&
+            !std::filesystem::is_regular_file(HostCoverFile(host, app.id), ec)) {
+            missing_covers.push_back(app);
         }
     }
     if (!missing_covers.empty()) {

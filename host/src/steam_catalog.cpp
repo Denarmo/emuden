@@ -132,23 +132,76 @@ std::filesystem::path FindSteamCoverArt(const std::filesystem::path& steam_root,
     }
     const std::filesystem::path cache_dir = steam_root / "appcache" / "librarycache";
     const std::string id(steam_appid);
+    std::error_code ec;
+    auto is_usable_file = [&](const std::filesystem::path& p) {
+        return std::filesystem::is_regular_file(p, ec) && std::filesystem::file_size(p, ec) >= 512;
+    };
+
     const std::filesystem::path candidates[] = {
         cache_dir / (id + "_library_600x900.jpg"),
         cache_dir / id / "library_600x900.jpg",
         cache_dir / (id + "_library_capsule.jpg"),
         cache_dir / id / "library_capsule.jpg",
-        cache_dir / (id + "_header.jpg"),
-        cache_dir / id / "header.jpg",
         cache_dir / (id + "_library_600x900.png"),
         cache_dir / id / "library_600x900.png",
+        cache_dir / (id + "_header.jpg"),
+        cache_dir / id / "header.jpg",
     };
-    std::error_code ec;
     for (const std::filesystem::path& p : candidates) {
-        if (std::filesystem::is_regular_file(p, ec)) {
+        if (is_usable_file(p)) {
             return p;
         }
     }
-    return {};
+
+    // Modern Steam stores localized assets under appcache/librarycache/<appid>/<sha1>/<asset>.jpg
+    const std::filesystem::path app_dir = cache_dir / id;
+    if (!std::filesystem::is_directory(app_dir, ec)) {
+        return {};
+    }
+    static constexpr std::string_view kPriorityNames[] = {
+        "library_600x900_2x.jpg",
+        "library_600x900_2x.png",
+        "library_600x900.jpg",
+        "library_600x900.png",
+        "library_capsule_2x.jpg",
+        "library_capsule_2x.png",
+        "library_capsule.jpg",
+        "library_capsule.png",
+        "library_header.jpg",
+        "library_header.png",
+        "header.jpg",
+        "header.png",
+    };
+    int best_rank = static_cast<int>(std::size(kPriorityNames));
+    std::filesystem::path best_path;
+    auto consider = [&](const std::filesystem::path& p) {
+        if (!is_usable_file(p)) {
+            return;
+        }
+        const std::string fname = ToLower(PathToUtf8(p.filename()));
+        for (int rank = 0; rank < best_rank; ++rank) {
+            if (fname == kPriorityNames[rank]) {
+                best_rank = rank;
+                best_path = p;
+                break;
+            }
+        }
+    };
+    for (const auto& entry : std::filesystem::directory_iterator(
+             app_dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (entry.is_regular_file(ec)) {
+            consider(entry.path());
+        } else if (entry.is_directory(ec)) {
+            std::error_code sub_ec;
+            for (const auto& sub : std::filesystem::directory_iterator(
+                     entry.path(), std::filesystem::directory_options::skip_permission_denied, sub_ec)) {
+                if (sub.is_regular_file(sub_ec)) {
+                    consider(sub.path());
+                }
+            }
+        }
+    }
+    return best_path;
 }
 
 std::vector<HostAppEntry> BuildHostAppCatalog(const std::optional<std::filesystem::path>& steam_root,

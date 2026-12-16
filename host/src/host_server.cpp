@@ -544,7 +544,7 @@ struct HostServer::Impl {
             if (low_target.find("audio") != std::string::npos) {
                 if (!session->audio) {
                     session->audio = std::make_unique<AudioCapturePipeline>();
-                    (void)session->audio->Start({2, 160000, 0, client_ip});
+                    (void)session->audio->ReservePort(0, client_ip);
                 }
                 const std::uint16_t port = session->audio->BoundPort();
                 return BuildRtspOkResponse(
@@ -556,14 +556,7 @@ struct HostServer::Impl {
             if (low_target.find("video") != std::string::npos) {
                 if (!session->video) {
                     session->video = std::make_unique<VideoCapturePipeline>();
-                    VideoStreamParams vp;
-                    vp.width = session->width;
-                    vp.height = session->height;
-                    vp.fps = session->fps;
-                    vp.codec = session->codec;
-                    vp.bitrate_kbps = session->bitrate_kbps;
-                    vp.client_ip = client_ip;
-                    (void)session->video->Start(vp);
+                    (void)session->video->ReservePort(0, client_ip);
                 }
                 const std::uint16_t port = session->video->BoundPort();
                 return BuildRtspOkResponse(
@@ -825,14 +818,22 @@ struct HostServer::Impl {
         std::string active_client;
         bool streaming_now = false;
         double enc_fps = 0.0;
+        VideoPipelineStats vstats;
+        int s_width = 0;
+        int s_height = 0;
+        int s_fps = 0;
         {
             std::lock_guard lock(const_cast<std::mutex&>(session_mutex));
             if (session && session->active) {
                 streaming_now = true;
                 active_app = session->app.title;
                 active_client = session->client_ip;
+                s_width = session->width;
+                s_height = session->height;
+                s_fps = session->fps;
                 if (session->video) {
-                    enc_fps = session->video->Stats().encoded_fps;
+                    vstats = session->video->Stats();
+                    enc_fps = vstats.encoded_fps;
                 }
             }
         }
@@ -863,6 +864,14 @@ struct HostServer::Impl {
             {"active_app", JsonString(active_app)},
             {"active_client", JsonString(active_client)},
             {"encoded_fps", JsonNumber(enc_fps)},
+            {"frames_encoded", JsonNumber(static_cast<double>(vstats.frames_encoded))},
+            {"packets_sent", JsonNumber(static_cast<double>(vstats.packets_sent))},
+            {"active_codec", JsonString(vstats.active_codec)},
+            {"client_video_ping", JsonBool(vstats.client_ping_received)},
+            {"stream_width", JsonNumber(s_width)},
+            {"stream_height", JsonNumber(s_height)},
+            {"stream_fps", JsonNumber(s_fps)},
+            {"video_error", JsonString(vstats.last_error)},
             {"pending_pair", JsonObject({
                 {"active", JsonBool(pending.active)},
                 {"unique_id", JsonString(pending.unique_id)},
@@ -1002,10 +1011,19 @@ Status HostServer::Start() {
         if (req.path == "/appasset") {
             const int app_id = std::atoi(get("appid").c_str());
             for (const HostAppEntry& app : impl_->AppCatalogSnapshot()) {
-                if (app.id == app_id && !app.cover_path.empty()) {
-                    if (const auto bytes = ReadBinaryFile(app.cover_path)) {
-                        return HttpServerResponse::Bytes(200, "image/jpeg", *bytes);
+                if (app.id == app_id) {
+                    std::filesystem::path cover = app.cover_path;
+                    if (cover.empty() && !app.steam_appid.empty() && impl_->steam_root) {
+                        cover = FindSteamCoverArt(*impl_->steam_root, app.steam_appid);
                     }
+                    if (!cover.empty()) {
+                        if (const auto bytes = ReadBinaryFile(cover)) {
+                            const bool is_png = bytes->size() >= 8 && (*bytes)[0] == 0x89 && (*bytes)[1] == 'P' &&
+                                                (*bytes)[2] == 'N' && (*bytes)[3] == 'G';
+                            return HttpServerResponse::Bytes(200, is_png ? "image/png" : "image/jpeg", *bytes);
+                        }
+                    }
+                    break;
                 }
             }
             return HttpServerResponse::Text(404, "text/plain", "Asset not found");

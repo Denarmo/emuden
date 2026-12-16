@@ -23,8 +23,10 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <format>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -157,6 +159,7 @@ struct VideoCapturePipeline::Impl {
     SOCKET udp_sock = INVALID_SOCKET;
     std::atomic<bool> stop{false};
     std::atomic<bool> idr_requested{true};
+    std::atomic<int> force_idr_burst{2};
     std::atomic<int> requested_bitrate_kbps{0};
 
     std::mutex endpoint_mutex;
@@ -169,6 +172,7 @@ struct VideoCapturePipeline::Impl {
     std::thread capture_thread;
     std::thread ping_thread;
 
+    static constexpr std::size_t kRingSize = 4;
     ComPtr<ID3D11Device> d3d_dev;
     ComPtr<ID3D11DeviceContext> d3d_ctx;
     ComPtr<ID3D11VideoDevice> video_dev;
@@ -177,8 +181,10 @@ struct VideoCapturePipeline::Impl {
     ComPtr<ID3D11VideoProcessor> vp;
     ComPtr<IDXGIOutput1> target_output;
     ComPtr<IDXGIOutputDuplication> duplication;
-    ComPtr<ID3D11Texture2D> nv12_tex;
-    ComPtr<ID3D11VideoProcessorOutputView> nv12_out_view;
+    std::array<ComPtr<ID3D11Texture2D>, kRingSize> nv12_ring;
+    std::array<ComPtr<ID3D11VideoProcessorOutputView>, kRingSize> nv12_out_views;
+    ComPtr<ID3D11Texture2D> nv12_staging;
+    std::size_t last_good_slot = 0;
 
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT dxgi_reset_token = 0;
@@ -187,6 +193,8 @@ struct VideoCapturePipeline::Impl {
     ComPtr<IMFMediaEventGenerator> async_events;
     bool is_async_mft = false;
     bool uses_d3d_input = false;
+    bool mft_caller_alloc = false;
+    int async_need_input = 0;
     streaming::Codec active_codec = streaming::Codec::H264;
 
     std::uint32_t frame_index = 1;
@@ -195,6 +203,38 @@ struct VideoCapturePipeline::Impl {
 
     ~Impl() {
         StopAll();
+    }
+
+    void SetError(std::string msg) {
+        log::Error("host", "{}", msg);
+        std::lock_guard lock(stats_mutex);
+        stats.last_error = std::move(msg);
+    }
+
+    void ReleaseMediaResources() {
+        if (encoder) {
+            encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            encoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        }
+        async_events.Reset();
+        codec_api.Reset();
+        encoder.Reset();
+        dxgi_mgr.Reset();
+        nv12_staging.Reset();
+        for (std::size_t i = 0; i < kRingSize; ++i) {
+            nv12_out_views[i].Reset();
+            nv12_ring[i].Reset();
+        }
+        duplication.Reset();
+        target_output.Reset();
+        vp.Reset();
+        vp_enum.Reset();
+        video_ctx.Reset();
+        video_dev.Reset();
+        d3d_ctx.Reset();
+        d3d_dev.Reset();
+        async_need_input = 0;
+        mft_caller_alloc = false;
     }
 
     void StopAll() {
@@ -209,24 +249,6 @@ struct VideoCapturePipeline::Impl {
         if (capture_thread.joinable()) {
             capture_thread.join();
         }
-        if (encoder) {
-            encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
-            encoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-        }
-        async_events.Reset();
-        codec_api.Reset();
-        encoder.Reset();
-        dxgi_mgr.Reset();
-        nv12_out_view.Reset();
-        nv12_tex.Reset();
-        duplication.Reset();
-        target_output.Reset();
-        vp.Reset();
-        vp_enum.Reset();
-        video_ctx.Reset();
-        video_dev.Reset();
-        d3d_ctx.Reset();
-        d3d_dev.Reset();
     }
 
     Status InitD3dAndDuplication() {
@@ -317,12 +339,20 @@ struct VideoCapturePipeline::Impl {
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER;
-        if (FAILED(d3d_dev->CreateTexture2D(&td, nullptr, &nv12_tex))) {
-            td.BindFlags = D3D11_BIND_RENDER_TARGET;
-            if (FAILED(d3d_dev->CreateTexture2D(&td, nullptr, &nv12_tex))) {
-                return Status::Fail("CreateTexture2D(NV12) failed.");
+        for (std::size_t i = 0; i < kRingSize; ++i) {
+            if (FAILED(d3d_dev->CreateTexture2D(&td, nullptr, &nv12_ring[i]))) {
+                td.BindFlags = D3D11_BIND_RENDER_TARGET;
+                if (FAILED(d3d_dev->CreateTexture2D(&td, nullptr, &nv12_ring[i]))) {
+                    return Status::Fail("CreateTexture2D(NV12) failed.");
+                }
             }
         }
+
+        D3D11_TEXTURE2D_DESC st_desc = td;
+        st_desc.Usage = D3D11_USAGE_STAGING;
+        st_desc.BindFlags = 0;
+        st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        (void)d3d_dev->CreateTexture2D(&st_desc, nullptr, &nv12_staging);
 
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
         cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
@@ -338,8 +368,11 @@ struct VideoCapturePipeline::Impl {
 
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
         ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        if (FAILED(video_dev->CreateVideoProcessorOutputView(nv12_tex.Get(), vp_enum.Get(), &ovd, &nv12_out_view))) {
-            return Status::Fail("CreateVideoProcessorOutputView failed.");
+        for (std::size_t i = 0; i < kRingSize; ++i) {
+            if (FAILED(video_dev->CreateVideoProcessorOutputView(nv12_ring[i].Get(), vp_enum.Get(), &ovd,
+                                                                &nv12_out_views[i]))) {
+                return Status::Fail("CreateVideoProcessorOutputView failed.");
+            }
         }
 
         if (FAILED(MFCreateDXGIDeviceManager(&dxgi_reset_token, &dxgi_mgr)) ||
@@ -349,37 +382,57 @@ struct VideoCapturePipeline::Impl {
         return {};
     }
 
-    bool TryConfigureMft(IMFActivate* act, streaming::Codec codec) {
+    bool TryConfigureMft(IMFActivate* act, streaming::Codec codec, std::string& out_diag) {
         ComPtr<IMFTransform> mft;
-        if (FAILED(act->ActivateObject(IID_PPV_ARGS(&mft)))) {
+        const HRESULT act_hr = act->ActivateObject(IID_PPV_ARGS(&mft));
+        if (FAILED(act_hr)) {
+            out_diag = std::format("ActivateObject=0x{:08X}", static_cast<unsigned>(act_hr));
             return false;
         }
+        is_async_mft = false;
+        async_events.Reset();
+        async_need_input = 0;
+        mft_caller_alloc = false;
+
         ComPtr<IMFAttributes> attrs;
         if (SUCCEEDED(mft->GetAttributes(&attrs))) {
             if (MFGetAttributeUINT32(attrs.Get(), MF_TRANSFORM_ASYNC, FALSE) == TRUE) {
                 attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
                 is_async_mft = true;
                 mft.As(&async_events);
-            } else {
-                is_async_mft = false;
-                async_events.Reset();
             }
         }
 
-        uses_d3d_input = SUCCEEDED(mft->ProcessMessage(
-            MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgi_mgr.Get())));
+        const HRESULT d3d_hr = mft->ProcessMessage(
+            MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgi_mgr.Get()));
+        uses_d3d_input = SUCCEEDED(d3d_hr);
 
+        const UINT32 bitrate_bps = static_cast<UINT32>(std::clamp(params.bitrate_kbps, 1000, 250000)) * 1000u;
         ComPtr<IMFMediaType> out_type;
         MFCreateMediaType(&out_type);
         out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         out_type->SetGUID(MF_MT_SUBTYPE, CodecToSubtype(codec));
-        out_type->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(params.bitrate_kbps) * 1000u);
+        out_type->SetUINT32(MF_MT_AVG_BITRATE, bitrate_bps);
         MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(params.width),
                            static_cast<UINT32>(params.height));
         MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(params.fps), 1);
+        MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        out_type->SetUINT32(MF_MT_MPEG2_PROFILE, codec == streaming::Codec::Hevc ? 1u : 100u);
-        if (FAILED(mft->SetOutputType(0, out_type.Get(), 0))) {
+        bool set_profile = false;
+        if (codec == streaming::Codec::H264) {
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, 100u);
+            set_profile = true;
+        } else if (codec == streaming::Codec::Hevc) {
+            out_type->SetUINT32(MF_MT_MPEG2_PROFILE, params.hdr ? 2u : 1u);
+            set_profile = true;
+        }
+        HRESULT out_hr = mft->SetOutputType(0, out_type.Get(), 0);
+        if (FAILED(out_hr) && set_profile) {
+            out_type->DeleteItem(MF_MT_MPEG2_PROFILE);
+            out_hr = mft->SetOutputType(0, out_type.Get(), 0);
+        }
+        if (FAILED(out_hr)) {
+            out_diag = std::format("SetOutputType=0x{:08X}", static_cast<unsigned>(out_hr));
             act->ShutdownObject();
             return false;
         }
@@ -389,12 +442,21 @@ struct VideoCapturePipeline::Impl {
         in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, static_cast<UINT32>(params.width),
-                          static_cast<UINT32>(params.height));
+                           static_cast<UINT32>(params.height));
         MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, static_cast<UINT32>(params.fps), 1);
+        MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        if (FAILED(mft->SetInputType(0, in_type.Get(), 0))) {
+        const HRESULT in_hr = mft->SetInputType(0, in_type.Get(), 0);
+        if (FAILED(in_hr)) {
+            out_diag = std::format("SetInputType=0x{:08X}", static_cast<unsigned>(in_hr));
             act->ShutdownObject();
             return false;
+        }
+
+        MFT_OUTPUT_STREAM_INFO osi{};
+        if (SUCCEEDED(mft->GetOutputStreamInfo(0, &osi))) {
+            mft_caller_alloc = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
+                                              MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) == 0;
         }
 
         encoder = mft;
@@ -413,18 +475,19 @@ struct VideoCapturePipeline::Impl {
             v.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
             codec_api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
 
-            v.ulVal = static_cast<ULONG>(params.bitrate_kbps) * 1000u;
+            v.ulVal = bitrate_bps;
             codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-            v.ulVal = static_cast<ULONG>(static_cast<double>(params.bitrate_kbps) * 1150.0);
+            v.ulVal = static_cast<ULONG>(static_cast<double>(bitrate_bps) * 1.15);
             codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
 
-            v.ulVal = static_cast<ULONG>(params.bitrate_kbps) * 1000u / static_cast<ULONG>(std::max(30, params.fps));
+            const ULONG buf_bytes = std::clamp<ULONG>(bitrate_bps / 8u, 2u * 1024u * 1024u, 16u * 1024u * 1024u);
+            v.ulVal = buf_bytes;
             codec_api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
             v.ulVal = 70;
             codec_api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
-            v.ulVal = static_cast<ULONG>(params.fps) * 10u; // 10s GOP; IDRs forced cleanly on request
+            v.ulVal = static_cast<ULONG>(std::max(30, params.fps)) * 5u;
             codec_api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
         }
 
@@ -435,14 +498,13 @@ struct VideoCapturePipeline::Impl {
 
     Status InitEncoder() {
         std::vector<streaming::Codec> order;
-        if (params.codec == streaming::Codec::Av1) {
+        if (params.codec == streaming::Codec::Auto) {
             order = {streaming::Codec::Av1, streaming::Codec::Hevc, streaming::Codec::H264};
-        } else if (params.codec == streaming::Codec::Hevc) {
-            order = {streaming::Codec::Hevc, streaming::Codec::H264};
         } else {
-            order = {streaming::Codec::H264, streaming::Codec::Hevc};
+            order = {params.codec};
         }
 
+        std::string last_diag;
         for (const streaming::Codec c : order) {
             MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, CodecToSubtype(c)};
             IMFActivate** acts = nullptr;
@@ -454,7 +516,7 @@ struct VideoCapturePipeline::Impl {
             }
             bool ok = false;
             for (UINT32 i = 0; i < count && !ok; ++i) {
-                if (acts[i] && TryConfigureMft(acts[i], c)) {
+                if (acts[i] && TryConfigureMft(acts[i], c, last_diag)) {
                     ok = true;
                 }
             }
@@ -467,36 +529,43 @@ struct VideoCapturePipeline::Impl {
             if (ok) {
                 std::lock_guard lock(stats_mutex);
                 stats.active_codec = streaming::ToString(active_codec);
+                stats.last_error.clear();
                 return {};
             }
         }
 
-        // Software MFT fallback (e.g., H264 MSFT) if no hardware MFT accepted the surface.
-        MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, MFVideoFormat_H264};
-        IMFActivate** acts = nullptr;
-        UINT32 count = 0;
-        if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
-                                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-                                nullptr, &out_info, &acts, &count))) {
-            bool ok = false;
-            for (UINT32 i = 0; i < count && !ok; ++i) {
-                if (acts[i] && TryConfigureMft(acts[i], streaming::Codec::H264)) {
-                    ok = true;
+        if (params.codec == streaming::Codec::H264 || params.codec == streaming::Codec::Auto) {
+            // Software MFT fallback (e.g., H264 MSFT) when requested codec is H264 or Auto.
+            MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, MFVideoFormat_H264};
+            IMFActivate** acts = nullptr;
+            UINT32 count = 0;
+            if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                                    MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                                    nullptr, &out_info, &acts, &count))) {
+                bool ok = false;
+                for (UINT32 i = 0; i < count && !ok; ++i) {
+                    if (acts[i] && TryConfigureMft(acts[i], streaming::Codec::H264, last_diag)) {
+                        ok = true;
+                    }
                 }
-            }
-            for (UINT32 i = 0; i < count; ++i) {
-                if (acts[i]) {
-                    acts[i]->Release();
+                for (UINT32 i = 0; i < count; ++i) {
+                    if (acts[i]) {
+                        acts[i]->Release();
+                    }
                 }
-            }
-            CoTaskMemFree(acts);
-            if (ok) {
-                std::lock_guard lock(stats_mutex);
-                stats.active_codec = "h264-sw";
-                return {};
+                CoTaskMemFree(acts);
+                if (ok) {
+                    std::lock_guard lock(stats_mutex);
+                    stats.active_codec = "h264-sw";
+                    stats.last_error.clear();
+                    return {};
+                }
             }
         }
-        return Status::Fail("Could not initialize any Media Foundation video encoder.");
+        return Status::Fail(last_diag.empty()
+                                ? std::format("No MFT encoder available for {}.", streaming::ToString(params.codec))
+                                : std::format("Encoder init failed for {}: {}", streaming::ToString(params.codec),
+                                              last_diag));
     }
 
     void PacketizeAndSendFrame(std::span<const std::uint8_t> bitstream,
@@ -619,70 +688,187 @@ struct VideoCapturePipeline::Impl {
         stats.packets_sent += sent_count;
     }
 
-    void DrainOutputSync(std::uint16_t latency_tenth_ms, std::uint32_t ts_90khz) {
+    bool ProcessMftOutputSample(IMFSample* sample, std::uint16_t latency_tenth_ms, std::uint32_t ts_90khz) {
+        if (!sample) {
+            return false;
+        }
+        ComPtr<IMFMediaBuffer> out_buf;
+        if (FAILED(sample->ConvertToContiguousBuffer(&out_buf))) {
+            return false;
+        }
+        BYTE* ptr = nullptr;
+        DWORD len = 0;
+        bool emitted = false;
+        if (SUCCEEDED(out_buf->Lock(&ptr, nullptr, &len)) && ptr && len > 0) {
+            UINT32 clean_point = 0;
+            const bool is_cp =
+                SUCCEEDED(sample->GetUINT32(MFSampleExtension_CleanPoint, &clean_point)) && clean_point != 0;
+            const std::span<const std::uint8_t> bytes(ptr, len);
+            const bool is_idr = is_cp || ContainsKeyframeNal(active_codec, bytes);
+            PacketizeAndSendFrame(bytes, is_idr, latency_tenth_ms, ts_90khz);
+            out_buf->Unlock();
+            emitted = true;
+        }
+        return emitted;
+    }
+
+    bool PullOneMftOutput(std::uint16_t latency_tenth_ms, std::uint32_t ts_90khz, bool& out_emitted) {
+        out_emitted = false;
         while (!stop.load()) {
-            MFT_OUTPUT_STREAM_INFO osi{};
-            if (FAILED(encoder->GetOutputStreamInfo(0, &osi))) {
-                break;
-            }
-            const bool caller_alloc = (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES |
-                                                      MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) == 0;
-            ComPtr<IMFSample> out_sample;
-            if (caller_alloc) {
-                MFCreateSample(&out_sample);
+            ComPtr<IMFSample> caller_sample;
+            if (mft_caller_alloc) {
+                MFT_OUTPUT_STREAM_INFO osi{};
+                if (FAILED(encoder->GetOutputStreamInfo(0, &osi))) {
+                    return false;
+                }
+                MFCreateSample(&caller_sample);
                 ComPtr<IMFMediaBuffer> buf;
                 MFCreateMemoryBuffer(std::max<DWORD>(osi.cbSize, 1024u * 1024u), &buf);
-                out_sample->AddBuffer(buf.Get());
+                caller_sample->AddBuffer(buf.Get());
             }
             MFT_OUTPUT_DATA_BUFFER odb{};
             odb.dwStreamID = 0;
-            odb.pSample = out_sample.Get();
+            odb.pSample = caller_sample.Get();
             DWORD status = 0;
             const HRESULT hr = encoder->ProcessOutput(0, 1, &odb, &status);
-            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-                break;
-            }
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                if (odb.pEvents) {
+                    odb.pEvents->Release();
+                }
                 ComPtr<IMFMediaType> nt;
                 if (SUCCEEDED(encoder->GetOutputAvailableType(0, 0, &nt))) {
                     encoder->SetOutputType(0, nt.Get(), 0);
                 }
                 continue;
             }
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (odb.pEvents) {
+                    odb.pEvents->Release();
+                }
+                return true;
+            }
             if (FAILED(hr) || !odb.pSample) {
                 if (odb.pEvents) {
                     odb.pEvents->Release();
                 }
-                break;
+                return false;
             }
-            ComPtr<IMFMediaBuffer> out_buf;
-            if (SUCCEEDED(odb.pSample->ConvertToContiguousBuffer(&out_buf))) {
-                BYTE* ptr = nullptr;
-                DWORD len = 0;
-                if (SUCCEEDED(out_buf->Lock(&ptr, nullptr, &len)) && ptr && len > 0) {
-                    UINT32 clean_point = 0;
-                    const bool is_cp =
-                        SUCCEEDED(odb.pSample->GetUINT32(MFSampleExtension_CleanPoint, &clean_point)) && clean_point != 0;
-                    const std::span<const std::uint8_t> bytes(ptr, len);
-                    const bool is_idr = is_cp || ContainsKeyframeNal(active_codec, bytes);
-                    PacketizeAndSendFrame(bytes, is_idr, latency_tenth_ms, ts_90khz);
-                    out_buf->Unlock();
-                }
+            if (ProcessMftOutputSample(odb.pSample, latency_tenth_ms, ts_90khz)) {
+                out_emitted = true;
             }
-            if (!caller_alloc) {
+            if (!mft_caller_alloc) {
                 odb.pSample->Release();
             }
             if (odb.pEvents) {
                 odb.pEvents->Release();
             }
+            return true;
+        }
+        return false;
+    }
+
+    bool DrainAsyncEvents(std::uint16_t latency_tenth_ms, std::uint32_t ts_90khz, bool& out_emitted) {
+        out_emitted = false;
+        if (!async_events) {
+            return false;
+        }
+        while (!stop.load()) {
+            ComPtr<IMFMediaEvent> ev;
+            const HRESULT hr = async_events->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+            if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+                return true;
+            }
+            if (FAILED(hr) || !ev) {
+                return false;
+            }
+            MediaEventType mt = MEUnknown;
+            ev->GetType(&mt);
+            if (mt == METransformNeedInput) {
+                ++async_need_input;
+            } else if (mt == METransformHaveOutput) {
+                bool emitted_one = false;
+                if (PullOneMftOutput(latency_tenth_ms, ts_90khz, emitted_one) && emitted_one) {
+                    out_emitted = true;
+                }
+            } else if (mt == MEError) {
+                HRESULT ev_hr = E_FAIL;
+                ev->GetStatus(&ev_hr);
+                SetError(std::format("MFT async MEError=0x{:08X}", static_cast<unsigned>(ev_hr)));
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void DrainOutputSync(std::uint16_t latency_tenth_ms, std::uint32_t ts_90khz) {
+        while (!stop.load()) {
+            bool emitted = false;
+            if (!PullOneMftOutput(latency_tenth_ms, ts_90khz, emitted) || !emitted) {
+                break;
+            }
         }
     }
 
-    bool SubmitNv12SampleToMft(std::uint64_t sample_time_100ns,
+    bool CopySlotToStagingMemory(std::size_t slot, IMFMediaBuffer* buf, DWORD nv12_sz) {
+        if (!nv12_staging || slot >= kRingSize || !nv12_ring[slot]) {
+            return false;
+        }
+        d3d_ctx->CopyResource(nv12_staging.Get(), nv12_ring[slot].Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d3d_ctx->Map(nv12_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            return false;
+        }
+        BYTE* dst = nullptr;
+        DWORD max_len = 0;
+        const bool locked = SUCCEEDED(buf->Lock(&dst, &max_len, nullptr)) && dst && max_len >= nv12_sz;
+        if (locked) {
+            const UINT w = static_cast<UINT>(params.width);
+            const UINT h = static_cast<UINT>(params.height);
+            const UINT uv_h = h / 2u;
+            const auto* src = static_cast<const BYTE*>(mapped.pData);
+            for (UINT y = 0; y < h; ++y) {
+                std::memcpy(dst + static_cast<std::size_t>(y) * w,
+                            src + static_cast<std::size_t>(y) * mapped.RowPitch, w);
+            }
+            BYTE* uv_dst = dst + static_cast<std::size_t>(w) * h;
+            const BYTE* uv_src = src + static_cast<std::size_t>(mapped.RowPitch) * h;
+            for (UINT y = 0; y < uv_h; ++y) {
+                std::memcpy(uv_dst + static_cast<std::size_t>(y) * w,
+                            uv_src + static_cast<std::size_t>(y) * mapped.RowPitch, w);
+            }
+            buf->Unlock();
+            buf->SetCurrentLength(nv12_sz);
+        }
+        d3d_ctx->Unmap(nv12_staging.Get(), 0);
+        return locked;
+    }
+
+    bool SubmitNv12SampleToMft(std::size_t slot,
+                              std::uint64_t sample_time_100ns,
                               std::uint64_t duration_100ns,
                               std::uint16_t latency_tenth_ms,
                               std::uint32_t ts_90khz) {
-        if (idr_requested.exchange(false) && codec_api) {
+        if (is_async_mft) {
+            bool dummy_emitted = false;
+            if (!DrainAsyncEvents(latency_tenth_ms, ts_90khz, dummy_emitted)) {
+                return false;
+            }
+            for (int wait = 0; wait < 20 && async_need_input <= 0 && !stop.load(); ++wait) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (!DrainAsyncEvents(latency_tenth_ms, ts_90khz, dummy_emitted)) {
+                    return false;
+                }
+            }
+            if (async_need_input <= 0) {
+                return false;
+            }
+        }
+
+        const bool want_idr = idr_requested.exchange(false) || (force_idr_burst.load() > 0);
+        if (want_idr && force_idr_burst.load() > 0) {
+            force_idr_burst.fetch_sub(1);
+        }
+        if (want_idr && codec_api) {
             VARIANT v{};
             v.vt = VT_UI4;
             v.ulVal = 1;
@@ -703,74 +889,44 @@ struct VideoCapturePipeline::Impl {
         MFCreateSample(&sample);
         ComPtr<IMFMediaBuffer> buf;
         if (uses_d3d_input) {
-            if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_tex.Get(), 0, FALSE, &buf))) {
+            if (slot >= kRingSize || !nv12_ring[slot] ||
+                FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12_ring[slot].Get(), 0, FALSE, &buf))) {
                 return false;
             }
         } else {
-            const std::size_t nv12_sz =
-                static_cast<std::size_t>(params.width) * static_cast<std::size_t>(params.height) * 3 / 2;
-            MFCreateMemoryBuffer(static_cast<DWORD>(nv12_sz), &buf);
+            const DWORD nv12_sz =
+                static_cast<DWORD>(static_cast<std::size_t>(params.width) * static_cast<std::size_t>(params.height) * 3 / 2);
+            if (FAILED(MFCreateMemoryBuffer(nv12_sz, &buf)) || !CopySlotToStagingMemory(slot, buf.Get(), nv12_sz)) {
+                return false;
+            }
         }
         sample->AddBuffer(buf.Get());
         sample->SetSampleTime(static_cast<LONGLONG>(sample_time_100ns));
         sample->SetSampleDuration(static_cast<LONGLONG>(duration_100ns));
 
-        if (!is_async_mft) {
-            if (SUCCEEDED(encoder->ProcessInput(0, sample.Get(), 0))) {
-                DrainOutputSync(latency_tenth_ms, ts_90khz);
-                return true;
-            }
+        const HRESULT in_hr = encoder->ProcessInput(0, sample.Get(), 0);
+        if (FAILED(in_hr)) {
+            SetError(std::format("MFT ProcessInput failed=0x{:08X}", static_cast<unsigned>(in_hr)));
             return false;
         }
 
-        if (!async_events) {
-            return false;
+        if (!is_async_mft) {
+            DrainOutputSync(latency_tenth_ms, ts_90khz);
+            return true;
         }
-        bool input_fed = false;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-        while (!stop.load() && std::chrono::steady_clock::now() < deadline) {
-            ComPtr<IMFMediaEvent> ev;
-            if (FAILED(async_events->GetEvent(0, &ev))) {
-                break;
-            }
-            MediaEventType mt = MEUnknown;
-            ev->GetType(&mt);
-            if (mt == METransformNeedInput && !input_fed) {
-                encoder->ProcessInput(0, sample.Get(), 0);
-                input_fed = true;
-            } else if (mt == METransformHaveOutput) {
-                MFT_OUTPUT_DATA_BUFFER odb{};
-                odb.dwStreamID = 0;
-                DWORD st = 0;
-                if (SUCCEEDED(encoder->ProcessOutput(0, 1, &odb, &st)) && odb.pSample) {
-                    ComPtr<IMFMediaBuffer> out_buf;
-                    if (SUCCEEDED(odb.pSample->ConvertToContiguousBuffer(&out_buf))) {
-                        BYTE* ptr = nullptr;
-                        DWORD len = 0;
-                        if (SUCCEEDED(out_buf->Lock(&ptr, nullptr, &len)) && ptr && len > 0) {
-                            UINT32 clean_point = 0;
-                            const bool is_cp = SUCCEEDED(odb.pSample->GetUINT32(MFSampleExtension_CleanPoint,
-                                                                                &clean_point)) &&
-                                               clean_point != 0;
-                            const std::span<const std::uint8_t> bytes(ptr, len);
-                            PacketizeAndSendFrame(bytes, is_cp || ContainsKeyframeNal(active_codec, bytes),
-                                                  latency_tenth_ms, ts_90khz);
-                            out_buf->Unlock();
-                        }
-                    }
-                    odb.pSample->Release();
-                }
-                if (odb.pEvents) {
-                    odb.pEvents->Release();
-                }
-                if (input_fed) {
-                    return true;
-                }
-            } else if (mt == MEError) {
+
+        --async_need_input;
+        for (int wait = 0; wait < 12 && !stop.load(); ++wait) {
+            bool emitted = false;
+            if (!DrainAsyncEvents(latency_tenth_ms, ts_90khz, emitted)) {
                 return false;
             }
+            if (emitted) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        return input_fed;
+        return true;
     }
 
     void RunPingThread() {
@@ -788,9 +944,24 @@ struct VideoCapturePipeline::Impl {
             const int n = recvfrom(udp_sock, buf.data(), static_cast<int>(buf.size()), 0,
                                    reinterpret_cast<sockaddr*>(&from), &flen);
             if (n > 0) {
-                std::lock_guard lock(endpoint_mutex);
-                client_addr = from;
-                has_client_addr = true;
+                bool changed = false;
+                {
+                    std::lock_guard lock(endpoint_mutex);
+                    if (!has_client_addr || client_addr.sin_addr.s_addr != from.sin_addr.s_addr ||
+                        client_addr.sin_port != from.sin_port) {
+                        changed = true;
+                    }
+                    client_addr = from;
+                    has_client_addr = true;
+                }
+                {
+                    std::lock_guard lock(stats_mutex);
+                    stats.client_ping_received = true;
+                }
+                if (changed) {
+                    force_idr_burst.store(2);
+                    idr_requested.store(true);
+                }
             }
         }
     }
@@ -803,6 +974,7 @@ struct VideoCapturePipeline::Impl {
         MFStartup(MF_VERSION, MFSTARTUP_LITE);
 
         const auto fail_exit = [&] {
+            ReleaseMediaResources();
             if (avrt_handle) {
                 AvRevertMmThreadCharacteristics(avrt_handle);
             }
@@ -813,8 +985,24 @@ struct VideoCapturePipeline::Impl {
             }
         };
 
-        if (!InitD3dAndDuplication().ok || !InitEncoder().ok) {
-            log::Error("host", "VideoCapturePipeline failed initializing DXGI/MFT pipeline.");
+        Status d3d_st = Status::Fail("D3D11 init failed.");
+        for (int attempt = 0; attempt < 3 && !stop.load(); ++attempt) {
+            d3d_st = InitD3dAndDuplication();
+            if (d3d_st.ok) {
+                break;
+            }
+            ReleaseMediaResources();
+            if (attempt + 1 < 3 && !stop.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            }
+        }
+        if (!d3d_st.ok) {
+            SetError(d3d_st.error);
+            fail_exit();
+            return;
+        }
+        if (const Status enc_st = InitEncoder(); !enc_st.ok) {
+            SetError(enc_st.error);
             fail_exit();
             return;
         }
@@ -825,13 +1013,14 @@ struct VideoCapturePipeline::Impl {
         std::uint64_t sample_pts = 0;
         bool has_converted_frame = false;
         auto fps_window_start = next_tick;
-        std::uint64_t fps_frames = 0;
+        std::uint64_t prev_encoded_frames = 0;
 
         while (!stop.load()) {
             const auto t0 = std::chrono::steady_clock::now();
             ComPtr<IDXGIResource> res;
             DXGI_OUTDUPL_FRAME_INFO fi{};
-            const HRESULT acr = duplication->AcquireNextFrame(8, &fi, &res);
+            const UINT acq_ms = has_converted_frame ? 8u : 50u;
+            const HRESULT acr = duplication->AcquireNextFrame(acq_ms, &fi, &res);
             if (acr == DXGI_ERROR_ACCESS_LOST) {
                 duplication.Reset();
                 if (FAILED(target_output->DuplicateOutput(d3d_dev.Get(), &duplication))) {
@@ -843,40 +1032,50 @@ struct VideoCapturePipeline::Impl {
             if (SUCCEEDED(acr)) {
                 ComPtr<ID3D11Texture2D> src_tex;
                 if (SUCCEEDED(res.As(&src_tex))) {
+                    const std::size_t write_slot = has_converted_frame ? ((last_good_slot + 1) % kRingSize) : 0;
                     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
                     ivd.FourCC = 0;
                     ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
                     ComPtr<ID3D11VideoProcessorInputView> in_view;
-                    if (SUCCEEDED(video_dev->CreateVideoProcessorInputView(src_tex.Get(), vp_enum.Get(), &ivd, &in_view))) {
+                    if (SUCCEEDED(video_dev->CreateVideoProcessorInputView(src_tex.Get(), vp_enum.Get(), &ivd, &in_view)) &&
+                        nv12_out_views[write_slot]) {
                         D3D11_VIDEO_PROCESSOR_STREAM stream{};
                         stream.Enable = TRUE;
                         stream.pInputSurface = in_view.Get();
-                        video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_view.Get(), 0, 1, &stream);
+                        video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
                         d3d_ctx->Flush();
+                        last_good_slot = write_slot;
                         has_converted_frame = true;
                     }
                 }
                 duplication->ReleaseFrame();
             }
 
-            if (has_converted_frame) {
+            bool ready_for_client = false;
+            {
+                std::lock_guard lock(endpoint_mutex);
+                ready_for_client = has_client_addr;
+            }
+
+            if (has_converted_frame && ready_for_client) {
                 const auto enc_start = std::chrono::steady_clock::now();
                 const auto elapsed_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(enc_start - t0).count();
                 const std::uint16_t tenth_ms = static_cast<std::uint16_t>(std::clamp<long long>(elapsed_us / 100, 1, 500));
                 const std::uint32_t ts90 = static_cast<std::uint32_t>((sample_pts * 9ULL) / 1000ULL);
-                SubmitNv12SampleToMft(sample_pts, frame_dur_100ns, tenth_ms, ts90);
-                sample_pts += frame_dur_100ns;
-                ++fps_frames;
+                if (SubmitNv12SampleToMft(last_good_slot, sample_pts, frame_dur_100ns, tenth_ms, ts90)) {
+                    sample_pts += frame_dur_100ns;
+                }
             }
 
             const auto now = std::chrono::steady_clock::now();
             if (now - fps_window_start >= std::chrono::seconds(1)) {
                 const double dt = std::chrono::duration<double>(now - fps_window_start).count();
                 std::lock_guard lock(stats_mutex);
-                stats.encoded_fps = static_cast<double>(fps_frames) / dt;
+                const std::uint64_t delta = stats.frames_encoded - prev_encoded_frames;
+                stats.encoded_fps = static_cast<double>(delta) / dt;
+                prev_encoded_frames = stats.frames_encoded;
                 fps_window_start = now;
-                fps_frames = 0;
             }
 
             next_tick += frame_interval;
@@ -897,13 +1096,14 @@ VideoCapturePipeline::~VideoCapturePipeline() {
     Stop();
 }
 
-Status VideoCapturePipeline::Start(const VideoStreamParams& params) {
+Status VideoCapturePipeline::ReservePort(std::uint16_t bind_port, std::string_view client_ip) {
     Stop();
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
     auto impl = std::make_unique<Impl>();
-    impl->params = params;
+    impl->params.video_bind_port = bind_port;
+    impl->params.client_ip = std::string(client_ip);
 
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) {
@@ -915,7 +1115,7 @@ Status VideoCapturePipeline::Start(const VideoStreamParams& params) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(params.video_bind_port);
+    addr.sin_port = htons(bind_port);
     if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
         closesocket(s);
         return Status::Fail("Failed binding UDP video stream socket.");
@@ -926,19 +1126,39 @@ Status VideoCapturePipeline::Start(const VideoStreamParams& params) {
         bound_port_.store(ntohs(bound.sin_port));
     }
 
-    if (!params.client_ip.empty()) {
+    if (!client_ip.empty()) {
         sockaddr_in ca{};
         ca.sin_family = AF_INET;
         ca.sin_port = htons(47998);
-        if (inet_pton(AF_INET, params.client_ip.c_str(), &ca.sin_addr) == 1) {
+        const std::string ip_s(client_ip);
+        if (inet_pton(AF_INET, ip_s.c_str(), &ca.sin_addr) == 1) {
             impl->client_addr = ca;
         }
     }
 
     impl->udp_sock = s;
     impl_ = std::move(impl);
-    running_.store(true);
+    running_.store(false);
     impl_->ping_thread = std::thread(&Impl::RunPingThread, impl_.get());
+    return {};
+}
+
+Status VideoCapturePipeline::Start(const VideoStreamParams& params) {
+    if (impl_ && impl_->udp_sock != INVALID_SOCKET && !running_.load()) {
+        impl_->params = params;
+        impl_->force_idr_burst.store(2);
+        impl_->idr_requested.store(true);
+        running_.store(true);
+        impl_->capture_thread = std::thread(&Impl::RunCaptureLoop, impl_.get());
+        return {};
+    }
+
+    const Status st = ReservePort(params.video_bind_port, params.client_ip);
+    if (!st.ok) {
+        return st;
+    }
+    impl_->params = params;
+    running_.store(true);
     impl_->capture_thread = std::thread(&Impl::RunCaptureLoop, impl_.get());
     return {};
 }

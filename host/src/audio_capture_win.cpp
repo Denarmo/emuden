@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -249,13 +250,15 @@ AudioCapturePipeline::~AudioCapturePipeline() {
     Stop();
 }
 
-Status AudioCapturePipeline::Start(const AudioStreamParams& params) {
+Status AudioCapturePipeline::ReservePort(std::uint16_t bind_port, std::string_view client_ip) {
     Stop();
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
 
     auto impl = std::make_unique<Impl>();
-    impl->params = params;
+    impl->params.audio_bind_port = bind_port;
+    impl->params.client_ip = std::string(client_ip);
+
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) {
         return Status::Fail("Failed creating UDP socket for audio stream.");
@@ -263,7 +266,7 @@ Status AudioCapturePipeline::Start(const AudioStreamParams& params) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(params.audio_bind_port);
+    addr.sin_port = htons(bind_port);
     if (bind(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
         closesocket(s);
         return Status::Fail("Failed binding UDP audio stream socket.");
@@ -276,8 +279,25 @@ Status AudioCapturePipeline::Start(const AudioStreamParams& params) {
 
     impl->udp_sock = s;
     impl_ = std::move(impl);
-    running_.store(true);
+    running_.store(false);
     impl_->ping_thread = std::thread(&Impl::RunPingThread, impl_.get());
+    return {};
+}
+
+Status AudioCapturePipeline::Start(const AudioStreamParams& params) {
+    if (impl_ && impl_->udp_sock != INVALID_SOCKET && !running_.load()) {
+        impl_->params = params;
+        running_.store(true);
+        impl_->audio_thread = std::thread(&Impl::RunAudioLoop, impl_.get());
+        return {};
+    }
+
+    const Status st = ReservePort(params.audio_bind_port, params.client_ip);
+    if (!st.ok) {
+        return st;
+    }
+    impl_->params = params;
+    running_.store(true);
     impl_->audio_thread = std::thread(&Impl::RunAudioLoop, impl_.get());
     return {};
 }

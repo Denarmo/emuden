@@ -27,6 +27,9 @@
 
 #ifdef _WIN32
 #include "den/host/tls_server_win.h"
+#include "den/host/video_capture_win.h"
+#include "den/platform/net.h"
+#include "den/platform/pal.h"
 #endif
 
 using namespace den;
@@ -101,7 +104,7 @@ TEST_CASE("steam catalog and serverinfo XML round-trip cleanly through client pa
     WriteFileAtomic(steamapps / "appmanifest_1245620.acf",
                     "\"AppState\"\n{\n  \"appid\" \"1245620\"\n  \"name\" \"ELDEN RING\"\n"
                     "  \"StateFlags\" \"4\"\n  \"installdir\" \"ELDEN RING\"\n}\n");
-    WriteFileAtomic(libcache / "1245620_library_600x900.jpg", "FAKE_JPEG_DATA");
+    WriteFileAtomic(libcache / "1245620_library_600x900.jpg", std::string(1024, '\xFF'));
 
     const std::vector<HostAppEntry> catalog = BuildHostAppCatalog(steam_root, true);
     REQUIRE(catalog.size() >= 3);
@@ -512,4 +515,130 @@ TEST_CASE("Zero-PIN LAN pairing succeeds without SubmitPin when host advertises 
     http_srv.Stop();
     https_srv.Stop();
 }
+
+TEST_CASE("VideoCapturePipeline emits real AV1 and HEVC IDR frames over UDP to ApolloVideoDepacketizer") {
+    const HostHardwareProbe hw = ProbeHostHardware();
+    std::vector<streaming::Codec> codecs_to_test;
+    if (hw.hw_av1) {
+        codecs_to_test.push_back(streaming::Codec::Av1);
+    }
+    if (hw.hw_hevc) {
+        codecs_to_test.push_back(streaming::Codec::Hevc);
+    }
+    if (codecs_to_test.empty()) {
+        codecs_to_test.push_back(streaming::Codec::H264);
+    }
+
+    for (const streaming::Codec codec : codecs_to_test) {
+        VideoCapturePipeline pipe;
+        REQUIRE(pipe.ReservePort(0, "127.0.0.1").ok);
+        const std::uint16_t port = pipe.BoundPort();
+        REQUIRE(port != 0);
+        CHECK_FALSE(pipe.Running());
+
+        VideoStreamParams vp;
+        vp.width = 1280;
+        vp.height = 720;
+        vp.fps = 60;
+        vp.codec = codec;
+        vp.bitrate_kbps = 20000;
+        vp.fec_percentage = 15;
+        vp.packet_size = 1392;
+        vp.client_ip = "127.0.0.1";
+        REQUIRE(pipe.Start(vp).ok);
+        CHECK(pipe.Running());
+        CHECK(pipe.BoundPort() == port);
+
+        auto sock_res = pal::net::OpenUdp(0, false);
+        REQUIRE(sock_res.ok());
+        auto client_sock = sock_res.take();
+        client_sock->SetReceiveBufferSize(2 * 1024 * 1024);
+
+        const pal::net::Address peer{0x7F000001u, port}; // 127.0.0.1
+        const std::vector<std::uint8_t> ping{'P', 'I', 'N', 'G'};
+        client_sock->SendTo(peer, ping);
+
+        streaming::ApolloVideoDepacketizer depacketizer(codec, 2);
+        bool got_idr = false;
+        std::size_t bitstream_bytes = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+        auto last_ping = std::chrono::steady_clock::now();
+
+        while (std::chrono::steady_clock::now() < deadline && !got_idr) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_ping >= std::chrono::milliseconds(250)) {
+                client_sock->SendTo(peer, ping);
+                last_ping = now;
+            }
+            while (auto dg = client_sock->Receive()) {
+                bool needs_idr = false;
+                auto frames = depacketizer.PushDatagram(dg->data, needs_idr);
+                for (const auto& df : frames) {
+                    if (df.is_idr && !df.bitstream.empty()) {
+                        got_idr = true;
+                        bitstream_bytes = df.bitstream.size();
+                        break;
+                    }
+                }
+                if (got_idr) {
+                    break;
+                }
+            }
+            if (!got_idr) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
+
+        const VideoPipelineStats stats = pipe.Stats();
+        pipe.Stop();
+
+        if (!got_idr &&
+            (stats.last_error.find("No active DXGI output") != std::string::npos ||
+             stats.last_error.find("IDXGIOutputDuplication failed") != std::string::npos)) {
+            WARN("Skipping live capture assertion on headless session: " << stats.last_error);
+            return;
+        }
+
+        INFO("codec=" << streaming::ToString(codec)
+                      << " active_codec=" << stats.active_codec
+                      << " ping_rx=" << stats.client_ping_received
+                      << " frames=" << stats.frames_encoded
+                      << " packets=" << stats.packets_sent
+                      << " last_error=" << stats.last_error);
+        CHECK(stats.client_ping_received);
+        CHECK(stats.active_codec == streaming::ToString(codec));
+        CHECK(stats.frames_encoded > 0);
+        CHECK(stats.packets_sent > 0);
+        REQUIRE(got_idr);
+        CHECK(bitstream_bytes > 0);
+    }
+}
 #endif
+
+TEST_CASE("FindSteamCoverArt resolves modern Steam hashed librarycache subfolders by portrait priority") {
+    TempDir tmp;
+    const std::filesystem::path lc = tmp.dir / "appcache" / "librarycache";
+    const std::string fake_img(1024, '\xFF');
+
+    // App 1422450: both hashed library_header and hashed library_600x900 exist -> must prefer library_600x900.
+    const std::filesystem::path app1_a = lc / "1422450" / "aaaa1111";
+    const std::filesystem::path app1_b = lc / "1422450" / "bbbb2222";
+    std::filesystem::create_directories(app1_a);
+    std::filesystem::create_directories(app1_b);
+    REQUIRE(WriteFileAtomic(app1_a / "library_header.jpg", fake_img));
+    REQUIRE(WriteFileAtomic(app1_b / "library_600x900.jpg", fake_img));
+
+    const std::filesystem::path found1 = FindSteamCoverArt(tmp.dir, "1422450");
+    CHECK(found1 == app1_b / "library_600x900.jpg");
+
+    // App 993090: no 600x900 exists, hashed library_capsule + header exist -> must prefer library_capsule.
+    const std::filesystem::path app2_a = lc / "993090" / "cccc3333";
+    const std::filesystem::path app2_b = lc / "993090" / "dddd4444";
+    std::filesystem::create_directories(app2_a);
+    std::filesystem::create_directories(app2_b);
+    REQUIRE(WriteFileAtomic(app2_a / "library_header.jpg", fake_img));
+    REQUIRE(WriteFileAtomic(app2_b / "library_capsule.jpg", fake_img));
+
+    const std::filesystem::path found2 = FindSteamCoverArt(tmp.dir, "993090");
+    CHECK(found2 == app2_b / "library_capsule.jpg");
+}

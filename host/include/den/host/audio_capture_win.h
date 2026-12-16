@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "den/base/result.h"
 
@@ -28,6 +29,7 @@ public:
     AudioCapturePipeline(const AudioCapturePipeline&) = delete;
     AudioCapturePipeline& operator=(const AudioCapturePipeline&) = delete;
 
+    Status ReservePort(std::uint16_t bind_port = 0, std::string_view client_ip = {});
     Status Start(const AudioStreamParams& params);
     void Stop();
 

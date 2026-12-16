@@ -33,6 +33,8 @@ struct VideoPipelineStats {
     std::uint64_t frames_encoded = 0;
     std::uint64_t packets_sent = 0;
     std::string active_codec;
+    bool client_ping_received = false;
+    std::string last_error;
 };
 
 /// Pure-GPU DXGI Desktop Duplication -> D3D11 VideoProcessor BGRA-to-NV12 -> HW Media Foundation
@@ -45,6 +47,7 @@ public:
     VideoCapturePipeline(const VideoCapturePipeline&) = delete;
     VideoCapturePipeline& operator=(const VideoCapturePipeline&) = delete;
 
+    Status ReservePort(std::uint16_t bind_port = 0, std::string_view client_ip = {});
     Status Start(const VideoStreamParams& params);
     void Stop();
 
