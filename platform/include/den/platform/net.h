@@ -45,6 +45,11 @@ public:
     };
     /// The next datagram that arrived, if any.
     virtual std::optional<Datagram> Receive() = 0;
+    /// Hints the OS socket receive buffer size (SO_RCVBUF); returns true if updated.
+    virtual bool SetReceiveBufferSize(int bytes) {
+        (void)bytes;
+        return false;
+    }
 };
 
 /// Binds every socket opened from now on to loopback instead of every interface. For tests: a

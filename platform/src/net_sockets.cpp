@@ -122,6 +122,19 @@ public:
         datagram.data.assign(buffer.begin(), buffer.begin() + got);
         return datagram;
     }
+    bool SetReceiveBufferSize(int bytes) override {
+        if (bytes <= 0) {
+            return false;
+        }
+        int sz = bytes;
+        while (sz >= 262144) {
+            if (setsockopt(socket_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&sz), sizeof(sz)) == 0) {
+                return true;
+            }
+            sz /= 2;
+        }
+        return false;
+    }
 
 private:
     SocketHandle socket_;

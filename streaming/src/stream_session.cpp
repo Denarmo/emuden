@@ -780,6 +780,9 @@ bool ParseApolloVideoPacket(std::span<const std::uint8_t> datagram, ParsedVideoP
         return false;
     }
     const std::uint8_t rtp_hdr = datagram[0];
+    if ((rtp_hdr & 0xC0u) != 0x80u) { // Require RTP v2; filters SS_PING / non-video packets
+        return false;
+    }
     const std::size_t rtp_size = (rtp_hdr & 0x10u) ? 16u : 12u; // FLAG_EXTENSION = 0x10
     if (datagram.size() < rtp_size + 16u) {
         return false;
@@ -795,6 +798,9 @@ bool ParseApolloVideoPacket(std::span<const std::uint8_t> datagram, ParsedVideoP
     out.extra_flags = nv[9];
     out.fec_block_index = static_cast<std::uint8_t>((nv[11] >> 4) & 0x03u);
     out.fec_block_count = static_cast<std::uint8_t>(((nv[11] >> 6) & 0x03u) + 1u);
+    if (out.fec_block_index >= out.fec_block_count) {
+        return false;
+    }
 
     const std::uint32_t fec_info = ReadLe32(nv, 12);
     out.fec_shard_index = static_cast<std::uint16_t>((fec_info >> 12) & 0x3FFu);
@@ -922,11 +928,16 @@ void ApolloVideoDepacketizer::SetCodec(Codec codec) {
 }
 
 void ApolloVideoDepacketizer::Reset() {
+    waiting_for_idr_ = true;
     has_last_emitted_ = false;
     last_emitted_frame_ = 0;
     highest_frame_seen_ = 0;
     frames_.clear();
     stats_ = {};
+}
+
+void ApolloVideoDepacketizer::RequestRecovery() {
+    waiting_for_idr_ = true;
 }
 
 bool ApolloVideoDepacketizer::TryCompleteBlock(BlockSlot& blk) {
@@ -1009,9 +1020,10 @@ bool ApolloVideoDepacketizer::TryEmitFrame(FrameAssembly& fa, DepacketizedFrame&
             const bool is_last_shard = (seen_shard + 1 == total_data_shards);
             if (is_last_shard && fhdr.last_payload_len > 0) {
                 if (total_data_shards == 1) {
-                    if (fhdr.last_payload_len > fhdr.header_size) {
-                        len = std::min<std::size_t>(len, fhdr.last_payload_len - fhdr.header_size);
+                    if (fhdr.last_payload_len <= fhdr.header_size) {
+                        return false;
                     }
+                    len = std::min<std::size_t>(len, fhdr.last_payload_len - fhdr.header_size);
                 } else {
                     len = std::min<std::size_t>(len, fhdr.last_payload_len);
                 }
@@ -1022,9 +1034,6 @@ bool ApolloVideoDepacketizer::TryEmitFrame(FrameAssembly& fa, DepacketizedFrame&
         }
     }
 
-    ++stats_.frames_completed;
-    has_last_emitted_ = true;
-    last_emitted_frame_ = fa.frame_index;
     return !out.bitstream.empty();
 }
 
@@ -1070,6 +1079,8 @@ std::vector<DepacketizedFrame> ApolloVideoDepacketizer::PushDatagram(
         blk.data_present.assign(blk.data_count, false);
         blk.parity_shards.resize(blk.parity_count);
         blk.parity_present.assign(blk.parity_count, false);
+    } else if (pkt.fec_data_shards != blk.data_count || pkt.fec_parity_shards != blk.parity_count) {
+        return emitted;
     }
 
     if (pkt.fec_shard_index < blk.data_count) {
@@ -1091,17 +1102,59 @@ std::vector<DepacketizedFrame> ApolloVideoDepacketizer::PushDatagram(
 
     while (!frames_.empty()) {
         auto oldest = frames_.begin();
+        const std::uint32_t fidx = oldest->first;
+
+        // Detect completely missing frame(s) where zero packets arrived for [last_emitted_frame_ + 1, fidx).
+        if (has_last_emitted_ && fidx > last_emitted_frame_ + 1) {
+            const std::uint32_t missing_frame = last_emitted_frame_ + 1;
+            const std::uint32_t gap = fidx - missing_frame;
+            if (waiting_for_idr_) {
+                stats_.frames_dropped += gap;
+                last_emitted_frame_ = fidx - 1;
+            } else if (highest_frame_seen_ <= missing_frame + max_reorder_frames_) {
+                DepacketizedFrame probe;
+                if (TryEmitFrame(oldest->second, probe) && probe.is_idr) {
+                    stats_.frames_dropped += gap;
+                    waiting_for_idr_ = false;
+                    last_emitted_frame_ = fidx;
+                    ++stats_.frames_completed;
+                    emitted.push_back(std::move(probe));
+                    frames_.erase(oldest);
+                    continue;
+                }
+                break;
+            } else {
+                stats_.frames_dropped += gap;
+                waiting_for_idr_ = true;
+                out_needs_idr = true;
+                last_emitted_frame_ = fidx - 1;
+            }
+        }
+
         DepacketizedFrame df;
         if (TryEmitFrame(oldest->second, df)) {
-            emitted.push_back(std::move(df));
+            has_last_emitted_ = true;
+            last_emitted_frame_ = fidx;
             frames_.erase(oldest);
+            if (df.is_idr) {
+                waiting_for_idr_ = false;
+                ++stats_.frames_completed;
+                emitted.push_back(std::move(df));
+            } else if (waiting_for_idr_) {
+                ++stats_.frames_dropped;
+                out_needs_idr = true;
+            } else {
+                ++stats_.frames_completed;
+                emitted.push_back(std::move(df));
+            }
             continue;
         }
-        if (highest_frame_seen_ > oldest->first + max_reorder_frames_) {
+        if (highest_frame_seen_ > fidx + max_reorder_frames_) {
             ++stats_.frames_dropped;
+            waiting_for_idr_ = true;
             out_needs_idr = true;
             has_last_emitted_ = true;
-            last_emitted_frame_ = oldest->first;
+            last_emitted_frame_ = fidx;
             frames_.erase(oldest);
             continue;
         }
@@ -1122,6 +1175,7 @@ void StreamSession::Start(const StreamSessionConfig& config) {
         std::lock_guard lock(stop_mu_);
         stop_requested_.store(false, std::memory_order_release);
         idr_requested_.store(false, std::memory_order_release);
+        decoder_recovery_requested_.store(false, std::memory_order_release);
         launch_attempted_.store(false, std::memory_order_release);
         session_launched_.store(false, std::memory_order_release);
         cancelled_.store(false, std::memory_order_release);
@@ -1136,6 +1190,10 @@ void StreamSession::Start(const StreamSessionConfig& config) {
             input_queue_.clear();
         }
         {
+            std::lock_guard vq_lock(video_queue_mu_);
+            video_frame_queue_.clear();
+        }
+        {
             std::lock_guard f_lock(frame_mu_);
             latest_frame_ = {};
             latest_frame_seq_ = 0;
@@ -1148,6 +1206,7 @@ void StreamSession::Start(const StreamSessionConfig& config) {
 void StreamSession::Stop() {
     std::lock_guard lock(stop_mu_);
     stop_requested_.store(true, std::memory_order_release);
+    video_queue_cv_.notify_all();
 
     if (startup_thread_.joinable()) {
         startup_thread_.join();
@@ -1157,6 +1216,9 @@ void StreamSession::Stop() {
     }
     if (video_thread_.joinable()) {
         video_thread_.join();
+    }
+    if (video_decode_thread_.joinable()) {
+        video_decode_thread_.join();
     }
     if (audio_thread_.joinable()) {
         audio_thread_.join();
@@ -1478,6 +1540,7 @@ void StreamSession::RunSession(StreamSessionConfig config) {
               control_port, video_port, audio_port);
     control_thread_ = std::thread(&StreamSession::ControlLoop, this, rtsp_ep.host, control_port,
                                   connect_data, ri_key);
+    video_decode_thread_ = std::thread(&StreamSession::VideoDecodeLoop, this, profile);
     video_thread_ = std::thread(&StreamSession::VideoLoop, this, rtsp_ep.host, video_port,
                                 video_ping, profile);
     audio_thread_ = std::thread(&StreamSession::AudioLoop, this, rtsp_ep.host, audio_port,
@@ -1504,6 +1567,7 @@ void StreamSession::ControlLoop(std::string host_address,
         return;
     }
     auto sock = sock_res.take();
+    sock->SetReceiveBufferSize(512 * 1024);
 
     std::random_device rd;
     const std::uint32_t connect_id = (static_cast<std::uint32_t>(rd()) | 1u);
@@ -1511,7 +1575,8 @@ void StreamSession::ControlLoop(std::string host_address,
     bool connected = false;
     std::uint16_t server_peer_id = 0x0FFFu;
     std::uint8_t outgoing_session_id = 0;
-    std::uint16_t next_reliable_seq = 1;     // Channel 0 reliable messages
+    std::uint16_t next_reliable_seq_ch0 = 1; // CTRL_CHANNEL_GENERIC
+    std::uint16_t next_reliable_seq_ch1 = 1; // CTRL_CHANNEL_URGENT (IDR recovery)
     std::uint16_t next_sys_reliable_seq = 2; // Channel 0xFF (CONNECT used seq 1)
     std::uint32_t enc_seq = 0;
 
@@ -1529,23 +1594,25 @@ void StreamSession::ControlLoop(std::string host_address,
     double last_enet_ping = connect_start;
 
     struct PendingReliable {
+        std::uint8_t channel = 0;
         std::uint16_t seq = 0;
         double last_sent = 0.0;
         std::vector<std::uint8_t> packet;
     };
     std::vector<PendingReliable> pending;
 
-    auto send_control = [&](std::uint16_t ptype, std::span<const std::uint8_t> payload) {
+    auto send_control = [&](std::uint16_t ptype, std::span<const std::uint8_t> payload,
+                            std::uint8_t channel = 0) {
         const std::vector<std::uint8_t> enc =
             BuildEncryptedControlMessage(ri_key, enc_seq++, ptype, payload, true);
         if (enc.empty()) {
             return;
         }
-        const std::uint16_t seq = next_reliable_seq++;
+        const std::uint16_t seq = (channel == 1) ? next_reliable_seq_ch1++ : next_reliable_seq_ch0++;
         const auto enet_pkt = BuildEnetSendReliablePacket(
-            server_peer_id, outgoing_session_id, 0, seq, MonotonicMs16(), enc);
+            server_peer_id, outgoing_session_id, channel, seq, MonotonicMs16(), enc);
         sock->SendTo(peer, enet_pkt);
-        pending.push_back({seq, pal::NowSeconds(), enet_pkt});
+        pending.push_back({channel, seq, pal::NowSeconds(), enet_pkt});
     };
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
@@ -1609,7 +1676,9 @@ void StreamSession::ControlLoop(std::string host_address,
                     cmd_len = 8;
                     if (off + cmd_len <= dg->data.size()) {
                         const std::uint16_t acked_seq = ReadBe16(dg->data, off + 4);
-                        std::erase_if(pending, [&](const PendingReliable& p) { return p.seq == acked_seq; });
+                        std::erase_if(pending, [&](const PendingReliable& p) {
+                            return p.channel == ch && p.seq == acked_seq;
+                        });
                     }
                 } else if (cmd_num == 4) { // DISCONNECT
                     cmd_len = 8;
@@ -1660,19 +1729,20 @@ void StreamSession::ControlLoop(std::string host_address,
         }
 
         if (connected) {
-            // Retransmit unacked reliable commands after 150ms.
+            // Retransmit unacked reliable commands after 100ms; never drop queued reliable seqs.
+            std::size_t ch0_pending = 0;
             for (PendingReliable& p : pending) {
-                if (now - p.last_sent >= 0.15) {
+                if (p.channel == 0) {
+                    ++ch0_pending;
+                }
+                if (now - p.last_sent >= 0.10) {
                     sock->SendTo(peer, p.packet);
                     p.last_sent = now;
                 }
             }
-            if (pending.size() > 64) {
-                pending.erase(pending.begin(), pending.begin() + 32);
-            }
 
             if (now - last_periodic_ping >= 0.10) {
-                send_control(0x0200u, {}); // IDX_PERIODIC_PING
+                send_control(0x0200u, {}, 0); // IDX_PERIODIC_PING
                 last_periodic_ping = now;
             }
             if (now - last_enet_ping >= 0.50) {
@@ -1683,16 +1753,22 @@ void StreamSession::ControlLoop(std::string host_address,
             }
             if (idr_requested_.exchange(false, std::memory_order_acq_rel)) {
                 const std::array<std::uint8_t, 2> idr_payload = {0x00, 0x00};
-                send_control(0x0302u, idr_payload);
+                send_control(0x0302u, idr_payload, 1); // CTRL_CHANNEL_URGENT
             }
 
             std::deque<std::vector<std::uint8_t>> to_send;
             {
                 std::lock_guard lock(input_mu_);
-                to_send.swap(input_queue_);
+                if (ch0_pending < 48) {
+                    to_send.swap(input_queue_);
+                } else {
+                    while (input_queue_.size() > 16) {
+                        input_queue_.pop_front();
+                    }
+                }
             }
             for (const auto& payload : to_send) {
-                send_control(0x0206u, payload);
+                send_control(0x0206u, payload, 0);
             }
         }
 
@@ -1717,6 +1793,7 @@ void StreamSession::VideoLoop(std::string host_address,
         const std::string err = "[Video] Invalid video host IP: " + host_address;
         SetStatus(StreamState::Failed, err, err);
         stop_requested_.store(true, std::memory_order_release);
+        video_queue_cv_.notify_all();
         return;
     }
     const pal::net::Address peer{dst->ip, video_port};
@@ -1725,10 +1802,107 @@ void StreamSession::VideoLoop(std::string host_address,
         const std::string err = "[Video] Could not open video UDP socket: " + sock_res.error();
         SetStatus(StreamState::Failed, err, err);
         stop_requested_.store(true, std::memory_order_release);
+        video_queue_cv_.notify_all();
         return;
     }
     auto sock = sock_res.take();
+    sock->SetReceiveBufferSize(4 * 1024 * 1024);
 
+    ApolloVideoDepacketizer depacketizer(profile.codec, 2);
+    AdaptiveBitrateController abr(profile, true);
+    std::uint32_t ping_seq = 1;
+    sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+    const double video_start = pal::NowSeconds();
+    double last_ping = video_start;
+    double last_abr = video_start;
+    double last_idr_req = 0.0;
+    double last_warn_log = 0.0;
+    bool saw_video_packet = false;
+
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+        const double now = pal::NowSeconds();
+        if (now - last_ping >= 0.50) {
+            sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+            last_ping = now;
+        }
+
+        if (decoder_recovery_requested_.exchange(false, std::memory_order_acq_rel)) {
+            depacketizer.RequestRecovery();
+        }
+
+        bool got_packet = false;
+        while (auto dg = sock->Receive()) {
+            got_packet = true;
+            saw_video_packet = true;
+            const bool was_waiting = depacketizer.WaitingForIdr();
+            bool needs_idr = false;
+            auto frames = depacketizer.PushDatagram(dg->data, needs_idr);
+            if (!was_waiting && depacketizer.WaitingForIdr() && now - last_warn_log >= 2.0) {
+                log::Warn("artemis", "[Video] Packet/frame loss detected; waiting for IDR recovery");
+                last_warn_log = now;
+            }
+            if ((needs_idr || depacketizer.WaitingForIdr()) && now - last_idr_req >= 0.25) {
+                RequestIdrFrame();
+                last_idr_req = now;
+            }
+            for (DepacketizedFrame& df : frames) {
+                bool overflow_recovery = false;
+                {
+                    std::lock_guard q_lock(video_queue_mu_);
+                    if (video_frame_queue_.size() >= 8) {
+                        video_frame_queue_.clear();
+                        if (!df.is_idr) {
+                            overflow_recovery = true;
+                        }
+                    }
+                    if (!overflow_recovery) {
+                        video_frame_queue_.push_back(std::move(df));
+                    }
+                }
+                if (overflow_recovery) {
+                    depacketizer.RequestRecovery();
+                    if (now - last_idr_req >= 0.25) {
+                        RequestIdrFrame();
+                        last_idr_req = now;
+                    }
+                } else {
+                    video_queue_cv_.notify_one();
+                }
+            }
+        }
+
+        if (saw_video_packet && depacketizer.WaitingForIdr() && now - last_idr_req >= 0.25) {
+            RequestIdrFrame();
+            last_idr_req = now;
+        }
+
+        if (now - last_abr >= 0.50) {
+            const auto dstats = depacketizer.Stats();
+            StreamTelemetry tel;
+            tel.timestamp_s = now;
+            {
+                std::lock_guard lock(state_mu_);
+                tel.rtt_ms = stats_.rtt_ms;
+                tel.decode_ms = stats_.decode_ms;
+                stats_.frames_dropped = dstats.frames_dropped;
+                stats_.packets_recovered_fec = dstats.packets_recovered_fec;
+            }
+            const auto dec = abr.Update(tel);
+            if (dec.request_idr && now - last_idr_req >= 0.25) {
+                RequestIdrFrame();
+                last_idr_req = now;
+            }
+            last_abr = now;
+        }
+
+        if (!got_packet) {
+            pal::SleepMs(1);
+        }
+    }
+    video_queue_cv_.notify_all();
+}
+
+void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
     const pal::media::VideoCodec media_codec =
         profile.codec == Codec::Av1   ? pal::media::VideoCodec::Av1
         : profile.codec == Codec::Hevc ? pal::media::VideoCodec::Hevc
@@ -1739,6 +1913,7 @@ void StreamSession::VideoLoop(std::string host_address,
         const std::string err = "[Video] Video decoder init failed: " + dec_err;
         SetStatus(StreamState::Failed, err, err);
         stop_requested_.store(true, std::memory_order_release);
+        video_queue_cv_.notify_all();
         return;
     }
     {
@@ -1746,88 +1921,79 @@ void StreamSession::VideoLoop(std::string host_address,
         stats_.decoder_backend = decoder->BackendName();
     }
 
-    ApolloVideoDepacketizer depacketizer(profile.codec, 2);
-    AdaptiveBitrateController abr(profile, true);
-    std::uint32_t ping_seq = 1;
-    sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
-    const double video_start = pal::NowSeconds();
-    double last_ping = video_start;
-    double last_abr = video_start;
-    double fps_window_start = video_start;
+    const double decode_start = pal::NowSeconds();
+    double fps_window_start = decode_start;
     std::uint64_t fps_window_frames = 0;
     bool logged_first_frame = false;
-
+    bool decoded_any_frame = false;
+    bool need_flush_before_idr = false;
+    bool decoder_awaiting_idr = false;
     pal::media::DecodedVideoFrame decoded;
+
     while (!stop_requested_.load(std::memory_order_acquire)) {
-        const double now = pal::NowSeconds();
-        if (now - last_ping >= 0.50) {
-            sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
-            last_ping = now;
+        DepacketizedFrame df;
+        {
+            std::unique_lock q_lock(video_queue_mu_);
+            video_queue_cv_.wait(q_lock, [&] {
+                return stop_requested_.load(std::memory_order_acquire) || !video_frame_queue_.empty();
+            });
+            if (stop_requested_.load(std::memory_order_acquire)) {
+                break;
+            }
+            df = std::move(video_frame_queue_.front());
+            video_frame_queue_.pop_front();
         }
 
-        bool got_packet = false;
-        while (auto dg = sock->Receive()) {
-            got_packet = true;
-            bool needs_idr = false;
-            auto frames = depacketizer.PushDatagram(dg->data, needs_idr);
-            if (needs_idr) {
-                RequestIdrFrame();
-            }
-            for (const DepacketizedFrame& df : frames) {
-                const double t0 = pal::NowSeconds();
-                if (decoder->DecodeFrame(df.bitstream, df.timestamp_us, df.is_idr, decoded)) {
-                    const double decode_ms = (pal::NowSeconds() - t0) * 1000.0;
-                    if (!logged_first_frame) {
-                        logged_first_frame = true;
-                        log::Info("artemis", "[Video] First frame decoded in {:.1f} ms ({}x{}, backend={})",
-                                  (pal::NowSeconds() - video_start) * 1000.0, decoded.width, decoded.height,
-                                  decoder->BackendName());
-                    }
-                    {
-                        std::lock_guard f_lock(frame_mu_);
-                        latest_frame_ = std::move(decoded);
-                        ++latest_frame_seq_;
-                    }
-                    ++fps_window_frames;
-                    std::lock_guard lock(state_mu_);
-                    ++stats_.frames_decoded;
-                    stats_.decode_ms = stats_.decode_ms <= 0.0
-                                           ? decode_ms
-                                           : (stats_.decode_ms * 0.85 + decode_ms * 0.15);
-                    stats_.net_to_glass_ms = stats_.rtt_ms * 0.5 + stats_.decode_ms;
-                }
-            }
+        if (decoder_awaiting_idr && !df.is_idr) {
+            continue;
+        }
+        if (df.is_idr && need_flush_before_idr && decoded_any_frame) {
+            decoder->Flush();
+            need_flush_before_idr = false;
         }
 
-        if (now - last_abr >= 0.50) {
-            const auto dstats = depacketizer.Stats();
-            const double elapsed = std::max(0.1, now - fps_window_start);
-            const double cur_fps = static_cast<double>(fps_window_frames) / elapsed;
+        const double t0 = pal::NowSeconds();
+        bool input_accepted = false;
+        const bool got = decoder->DecodeFrame(df.bitstream, df.timestamp_us, df.is_idr, decoded, &input_accepted);
+        if (!input_accepted) {
+            log::Warn("artemis", "[Video] Decoder did not accept frame {} ({} bytes); requesting IDR recovery",
+                      df.frame_index, df.bitstream.size());
+            decoder_awaiting_idr = true;
+            need_flush_before_idr = true;
+            decoder_recovery_requested_.store(true, std::memory_order_release);
+            RequestIdrFrame();
+            continue;
+        }
+        if (df.is_idr) {
+            decoder_awaiting_idr = false;
+        }
+        if (got) {
+            const double now = pal::NowSeconds();
+            const double decode_ms = (now - t0) * 1000.0;
+            decoded_any_frame = true;
+            if (!logged_first_frame) {
+                logged_first_frame = true;
+                log::Info("artemis", "[Video] First frame decoded in {:.1f} ms ({}x{}, backend={})",
+                          (now - decode_start) * 1000.0, decoded.width, decoded.height, decoder->BackendName());
+            }
+            {
+                std::lock_guard f_lock(frame_mu_);
+                latest_frame_ = std::move(decoded);
+                ++latest_frame_seq_;
+            }
+            ++fps_window_frames;
+            const double elapsed = now - fps_window_start;
+            std::lock_guard lock(state_mu_);
+            ++stats_.frames_decoded;
+            stats_.decode_ms = stats_.decode_ms <= 0.0
+                                   ? decode_ms
+                                   : (stats_.decode_ms * 0.85 + decode_ms * 0.15);
+            stats_.net_to_glass_ms = stats_.rtt_ms * 0.5 + stats_.decode_ms;
             if (elapsed >= 1.0) {
+                stats_.presented_fps = static_cast<double>(fps_window_frames) / elapsed;
                 fps_window_start = now;
                 fps_window_frames = 0;
             }
-            StreamTelemetry tel;
-            tel.timestamp_s = now;
-            {
-                std::lock_guard lock(state_mu_);
-                tel.rtt_ms = stats_.rtt_ms;
-                tel.decode_ms = stats_.decode_ms;
-                stats_.frames_dropped = dstats.frames_dropped;
-                stats_.packets_recovered_fec = dstats.packets_recovered_fec;
-                if (cur_fps > 0.0) {
-                    stats_.presented_fps = cur_fps;
-                }
-            }
-            const auto dec = abr.Update(tel);
-            if (dec.request_idr) {
-                RequestIdrFrame();
-            }
-            last_abr = now;
-        }
-
-        if (!got_packet) {
-            pal::SleepMs(1);
         }
     }
 }
@@ -1846,6 +2012,7 @@ void StreamSession::AudioLoop(std::string host_address,
         return;
     }
     auto sock = sock_res.take();
+    sock->SetReceiveBufferSize(512 * 1024);
 
     const int eff_ch = std::clamp(channels, 1, 2);
     auto decoder = pal::media::OpusAudioDecoder::Create(48000, eff_ch);

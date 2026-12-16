@@ -1645,3 +1645,106 @@ TEST_CASE("artemis streaming: Desktop virtual display cancels stale paused sessi
     REQUIRE(urls.size() == 1);
     CHECK(urls[0].find("/resume?") != std::string::npos);
 }
+
+TEST_CASE("artemis streaming: depacketizer IDR recovery gate, gap detection, and UDP receive buffer") {
+    auto build_shard = [](std::uint32_t frame_idx, std::uint16_t rtp_seq, std::uint16_t shard_idx,
+                          std::uint16_t data_shards, std::uint8_t fec_pct, std::uint8_t flags,
+                          const std::vector<std::uint8_t>& payload) {
+        std::vector<std::uint8_t> pkt(16 + 16 + payload.size(), 0);
+        pkt[0] = 0x90; // RTP v2 + extension
+        pkt[2] = static_cast<std::uint8_t>(rtp_seq >> 8);
+        pkt[3] = static_cast<std::uint8_t>(rtp_seq & 0xFF);
+        pkt[20] = static_cast<std::uint8_t>(frame_idx & 0xFF);
+        pkt[21] = static_cast<std::uint8_t>((frame_idx >> 8) & 0xFF);
+        pkt[22] = static_cast<std::uint8_t>((frame_idx >> 16) & 0xFF);
+        pkt[23] = static_cast<std::uint8_t>((frame_idx >> 24) & 0xFF);
+        pkt[24] = flags;
+        pkt[27] = 0x00;
+        const std::uint32_t fi = (static_cast<std::uint32_t>(shard_idx) << 12) |
+                                 (static_cast<std::uint32_t>(data_shards) << 22) |
+                                 (static_cast<std::uint32_t>(fec_pct) << 4);
+        pkt[28] = static_cast<std::uint8_t>(fi & 0xFF);
+        pkt[29] = static_cast<std::uint8_t>((fi >> 8) & 0xFF);
+        pkt[30] = static_cast<std::uint8_t>((fi >> 16) & 0xFF);
+        pkt[31] = static_cast<std::uint8_t>((fi >> 24) & 0xFF);
+        std::memcpy(pkt.data() + 32, payload.data(), payload.size());
+        return pkt;
+    };
+    auto make_payload = [](bool is_idr, std::uint8_t tag) {
+        return std::vector<std::uint8_t>{0x01, 10, 0, static_cast<std::uint8_t>(is_idr ? 2 : 1), 12, 0, 0, 0,
+                                          tag,  0xAA, 0xBB, 0xCC};
+    };
+
+    ApolloVideoDepacketizer dep(Codec::H264, 2);
+    bool needs_idr = false;
+
+    // 1. P-frame arriving before the initial IDR must be suppressed and signal needs_idr.
+    CHECK(dep.WaitingForIdr());
+    CHECK(dep.PushDatagram(build_shard(1, 10, 0, 1, 0, 0x07, make_payload(false, 0x01)), needs_idr).empty());
+    CHECK(needs_idr);
+    CHECK(dep.WaitingForIdr());
+
+    // 2. Non-RTP datagram (e.g. SS_PING) is safely ignored.
+    const std::vector<std::uint8_t> non_rtp(32, 0x00);
+    CHECK(dep.PushDatagram(non_rtp, needs_idr).empty());
+    CHECK_FALSE(needs_idr);
+
+    // 3. Initial IDR clears gate and emits frame 2.
+    auto out_idr = dep.PushDatagram(build_shard(2, 11, 0, 1, 0, 0x07, make_payload(true, 0x02)), needs_idr);
+    CHECK_FALSE(needs_idr);
+    CHECK_FALSE(dep.WaitingForIdr());
+    REQUIRE(out_idr.size() == 1);
+    CHECK(out_idr[0].frame_index == 2);
+    CHECK(out_idr[0].is_idr);
+
+    // 4. Complete missing-frame gap (frame 3 has zero packets at all): P-frames 4..6 wait up to reorder
+    // window, then trigger IDR request and suppress P-frames until frame 7 IDR arrives.
+    CHECK(dep.PushDatagram(build_shard(4, 13, 0, 1, 0, 0x07, make_payload(false, 0x04)), needs_idr).empty());
+    CHECK_FALSE(needs_idr);
+    CHECK(dep.PushDatagram(build_shard(5, 14, 0, 1, 0, 0x07, make_payload(false, 0x05)), needs_idr).empty());
+    CHECK_FALSE(needs_idr);
+    CHECK(dep.PushDatagram(build_shard(6, 15, 0, 1, 0, 0x07, make_payload(false, 0x06)), needs_idr).empty());
+    CHECK(needs_idr);
+    CHECK(dep.WaitingForIdr());
+
+    auto out_idr2 = dep.PushDatagram(build_shard(7, 16, 0, 1, 0, 0x07, make_payload(true, 0x07)), needs_idr);
+    CHECK_FALSE(needs_idr);
+    CHECK_FALSE(dep.WaitingForIdr());
+    REQUIRE(out_idr2.size() == 1);
+    CHECK(out_idr2[0].frame_index == 7);
+    CHECK(out_idr2[0].is_idr);
+
+    // 5. Partial incomplete frame (frame 8 missing shard 1 with no parity) followed by frames 9..11
+    // drops frame 8 and suppresses P-frames 9..11 until frame 12 IDR.
+    CHECK(dep.PushDatagram(build_shard(8, 17, 0, 2, 0, 0x05, make_payload(false, 0x08)), needs_idr).empty());
+    CHECK(dep.PushDatagram(build_shard(9, 19, 0, 1, 0, 0x07, make_payload(false, 0x09)), needs_idr).empty());
+    CHECK(dep.PushDatagram(build_shard(10, 20, 0, 1, 0, 0x07, make_payload(false, 0x0A)), needs_idr).empty());
+    CHECK(dep.PushDatagram(build_shard(11, 21, 0, 1, 0, 0x07, make_payload(false, 0x0B)), needs_idr).empty());
+    CHECK(needs_idr);
+    CHECK(dep.WaitingForIdr());
+
+    auto out_idr3 = dep.PushDatagram(build_shard(12, 22, 0, 1, 0, 0x07, make_payload(true, 0x0C)), needs_idr);
+    REQUIRE(out_idr3.size() == 1);
+    CHECK(out_idr3[0].frame_index == 12);
+    CHECK_FALSE(dep.WaitingForIdr());
+
+    // 6. Decoder RequestRecovery() suppresses P-frames until next IDR.
+    dep.RequestRecovery();
+    CHECK(dep.WaitingForIdr());
+    CHECK(dep.PushDatagram(build_shard(13, 23, 0, 1, 0, 0x07, make_payload(false, 0x0D)), needs_idr).empty());
+    CHECK(needs_idr);
+    auto out_idr4 = dep.PushDatagram(build_shard(14, 24, 0, 1, 0, 0x07, make_payload(true, 0x0E)), needs_idr);
+    REQUIRE(out_idr4.size() == 1);
+    CHECK(out_idr4[0].frame_index == 14);
+    CHECK_FALSE(dep.WaitingForIdr());
+
+    // 7. Mismatched FEC shard counts in the same BlockSlot are ignored without crashing.
+    CHECK(dep.PushDatagram(build_shard(15, 25, 0, 2, 0, 0x05, make_payload(false, 0x0F)), needs_idr).empty());
+    CHECK(dep.PushDatagram(build_shard(15, 26, 1, 3, 0, 0x03, {0x11, 0x22, 0x33, 0x44}), needs_idr).empty());
+
+    // 8. UdpSocket::SetReceiveBufferSize succeeds on loopback UDP socket.
+    den::pal::net::SetLoopbackOnly(true);
+    auto udp_res = den::pal::net::OpenUdp(0, false);
+    REQUIRE(udp_res.ok());
+    CHECK(udp_res.value()->SetReceiveBufferSize(4 * 1024 * 1024));
+}

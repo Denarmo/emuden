@@ -174,6 +174,11 @@ public:
 
     void SetCodec(Codec codec);
     void Reset();
+    /// Places the depacketizer into IDR-recovery mode, suppressing delta/P-frames until a valid IDR arrives.
+    void RequestRecovery();
+    bool WaitingForIdr() const {
+        return waiting_for_idr_;
+    }
 
     /// Pushes one raw UDP video datagram; emits any newly completed frames and sets
     /// `out_needs_idr` when an unrecoverable frame drop occurs.
@@ -213,6 +218,7 @@ private:
 
     Codec codec_ = Codec::H264;
     std::uint32_t max_reorder_frames_ = 2;
+    bool waiting_for_idr_ = true;
     bool has_last_emitted_ = false;
     std::uint32_t last_emitted_frame_ = 0;
     std::uint32_t highest_frame_seen_ = 0;
@@ -301,6 +307,7 @@ private:
                    std::uint16_t video_port,
                    std::string ping_payload,
                    ResolvedStreamProfile profile);
+    void VideoDecodeLoop(ResolvedStreamProfile profile);
     void AudioLoop(std::string host_address,
                    std::uint16_t audio_port,
                    std::string ping_payload,
@@ -311,6 +318,7 @@ private:
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> idr_requested_{false};
+    std::atomic<bool> decoder_recovery_requested_{false};
     std::atomic<bool> launch_attempted_{false};
     std::atomic<bool> session_launched_{false};
     std::atomic<bool> cancelled_{false};
@@ -322,10 +330,15 @@ private:
     std::thread startup_thread_;
     std::thread control_thread_;
     std::thread video_thread_;
+    std::thread video_decode_thread_;
     std::thread audio_thread_;
 
     std::mutex input_mu_;
     std::deque<std::vector<std::uint8_t>> input_queue_;
+
+    std::mutex video_queue_mu_;
+    std::condition_variable video_queue_cv_;
+    std::deque<DepacketizedFrame> video_frame_queue_;
 
     std::mutex frame_mu_;
     pal::media::DecodedVideoFrame latest_frame_;

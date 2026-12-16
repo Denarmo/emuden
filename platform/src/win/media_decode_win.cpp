@@ -117,8 +117,12 @@ public:
     bool DecodeFrame(std::span<const std::uint8_t> bitstream,
                      std::uint64_t pts_us,
                      bool is_idr,
-                     DecodedVideoFrame& out_frame) override {
+                     DecodedVideoFrame& out_frame,
+                     bool* input_accepted = nullptr) override {
         (void)is_idr;
+        if (input_accepted) {
+            *input_accepted = false;
+        }
         if (!mft_ || bitstream.empty()) {
             return false;
         }
@@ -150,6 +154,9 @@ public:
         }
         if (FAILED(hr)) {
             return false;
+        }
+        if (input_accepted) {
+            *input_accepted = true;
         }
         return DrainOutputs(out_frame);
     }

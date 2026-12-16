@@ -42,10 +42,13 @@ public:
     virtual VideoCodec Codec() const = 0;
     /// Feeds one compressed frame (Annex B for H264/HEVC, OBU for AV1). Returns true when
     /// `out_frame` is populated with a newly decoded frame.
+    /// If `input_accepted` is non-null, sets it to true when the bitstream was handed to the
+    /// underlying decoder (false if input buffer queueing failed or the buffer was too small).
     virtual bool DecodeFrame(std::span<const std::uint8_t> bitstream,
                              std::uint64_t pts_us,
                              bool is_idr,
-                             DecodedVideoFrame& out_frame) = 0;
+                             DecodedVideoFrame& out_frame,
+                             bool* input_accepted = nullptr) = 0;
     virtual void Flush() = 0;
     virtual bool IsHardwareAccelerated() const = 0;
     virtual std::string BackendName() const = 0;

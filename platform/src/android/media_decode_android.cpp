@@ -75,54 +75,73 @@ public:
     bool DecodeFrame(std::span<const std::uint8_t> bitstream,
                      std::uint64_t pts_us,
                      bool is_idr,
-                     DecodedVideoFrame& out_frame) override {
+                     DecodedVideoFrame& out_frame,
+                     bool* input_accepted = nullptr) override {
+        if (input_accepted) {
+            *input_accepted = false;
+        }
         if (!mc_ || bitstream.empty()) {
             return false;
         }
         std::lock_guard lock(mu_);
 
-        const ssize_t in_idx = AMediaCodec_dequeueInputBuffer(mc_, 8000);
+        bool got_frame = false;
+        auto drain_outputs = [&](int64_t first_wait_us) {
+            AMediaCodecBufferInfo info{};
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                const int64_t wait_us = (attempt == 0) ? first_wait_us : 0;
+                const ssize_t out_idx = AMediaCodec_dequeueOutputBuffer(mc_, &info, wait_us);
+                if (out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                    RefreshOutputFormat();
+                    continue;
+                }
+                if (out_idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+                    continue;
+                }
+                if (out_idx < 0) {
+                    break;
+                }
+
+                std::size_t buf_cap = 0;
+                const std::uint8_t* raw =
+                    AMediaCodec_getOutputBuffer(mc_, static_cast<std::size_t>(out_idx), &buf_cap);
+                if (raw && info.size > 0 && static_cast<std::size_t>(info.offset) < buf_cap) {
+                    const std::size_t avail = std::min<std::size_t>(
+                        static_cast<std::size_t>(info.size), buf_cap - static_cast<std::size_t>(info.offset));
+                    if (ExtractFrame(raw + info.offset, avail, static_cast<std::uint64_t>(info.presentationTimeUs),
+                                     out_frame)) {
+                        got_frame = true;
+                    }
+                }
+                AMediaCodec_releaseOutputBuffer(mc_, static_cast<std::size_t>(out_idx), false);
+            }
+        };
+
+        // Drain any already-decoded frames before requesting an input buffer so the codec cannot stall.
+        drain_outputs(0);
+
+        ssize_t in_idx = AMediaCodec_dequeueInputBuffer(mc_, 8000);
+        if (in_idx < 0) {
+            drain_outputs(4000);
+            in_idx = AMediaCodec_dequeueInputBuffer(mc_, 8000);
+        }
         if (in_idx >= 0) {
             std::size_t in_cap = 0;
             std::uint8_t* in_buf = AMediaCodec_getInputBuffer(mc_, static_cast<std::size_t>(in_idx), &in_cap);
             if (!in_buf || in_cap < bitstream.size()) {
                 AMediaCodec_queueInputBuffer(mc_, static_cast<std::size_t>(in_idx), 0, 0, pts_us, 0);
-                return false;
+                return got_frame;
             }
             std::memcpy(in_buf, bitstream.data(), bitstream.size());
             const std::uint32_t flags = is_idr ? kBufferFlagKeyFrame : 0u;
-            AMediaCodec_queueInputBuffer(mc_, static_cast<std::size_t>(in_idx), 0, bitstream.size(), pts_us, flags);
+            const media_status_t qst =
+                AMediaCodec_queueInputBuffer(mc_, static_cast<std::size_t>(in_idx), 0, bitstream.size(), pts_us, flags);
+            if (input_accepted) {
+                *input_accepted = (qst == AMEDIA_OK);
+            }
         }
 
-        bool got_frame = false;
-        AMediaCodecBufferInfo info{};
-        for (int attempt = 0; attempt < 4; ++attempt) {
-            const int64_t wait_us = (attempt == 0 && !got_frame) ? 4000 : 0;
-            const ssize_t out_idx = AMediaCodec_dequeueOutputBuffer(mc_, &info, wait_us);
-            if (out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-                RefreshOutputFormat();
-                continue;
-            }
-            if (out_idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
-                continue;
-            }
-            if (out_idx < 0) {
-                break;
-            }
-
-            std::size_t buf_cap = 0;
-            const std::uint8_t* raw =
-                AMediaCodec_getOutputBuffer(mc_, static_cast<std::size_t>(out_idx), &buf_cap);
-            if (raw && info.size > 0 && static_cast<std::size_t>(info.offset) < buf_cap) {
-                const std::size_t avail = std::min<std::size_t>(
-                    static_cast<std::size_t>(info.size), buf_cap - static_cast<std::size_t>(info.offset));
-                if (ExtractFrame(raw + info.offset, avail, static_cast<std::uint64_t>(info.presentationTimeUs),
-                                 out_frame)) {
-                    got_frame = true;
-                }
-            }
-            AMediaCodec_releaseOutputBuffer(mc_, static_cast<std::size_t>(out_idx), false);
-        }
+        drain_outputs(got_frame ? 0 : 4000);
         return got_frame;
     }
 
@@ -459,7 +478,7 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, std::max(64, width));
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, std::max(64, height));
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,
-                              std::max(width * height, 1024 * 1024));
+                              std::max(width * height * 2, 4 * 1024 * 1024));
 #ifdef AMEDIAFORMAT_KEY_LOW_LATENCY
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_LOW_LATENCY, 1);
 #else
