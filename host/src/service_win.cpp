@@ -125,6 +125,30 @@ bool LaunchDetachedDaemon(const std::filesystem::path& exe_path, const std::file
     return true;
 }
 
+bool IsServiceInstalledScm() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        return false;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kHostServiceName, SERVICE_QUERY_STATUS);
+    const bool installed = (svc != nullptr);
+    if (svc) {
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return installed;
+}
+
+bool IsStartupRegistryPresent() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupRegKey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
+        return false;
+    }
+    const LONG rc = RegQueryValueExW(key, kStartupRegValue, nullptr, nullptr, nullptr, nullptr);
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
+}
+
 bool IsServiceRunningScm() {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (!scm) {
@@ -486,7 +510,7 @@ std::string QueryHostStatusJson(const std::filesystem::path& user_data_dir) {
     const HostOptimalProfile opt = ComputeOptimalHostProfile(hw);
     const JsonValue offline = JsonObject({
         {"running", JsonBool(false)},
-        {"service_installed", JsonBool(IsServiceRunningScm())},
+        {"service_installed", JsonBool(IsServiceInstalledScm() || IsStartupRegistryPresent())},
         {"host_name", JsonString(cfg.host_name)},
         {"unique_id", JsonString(cfg.unique_id)},
         {"http_port", JsonNumber(cfg.preferred_http_port)},

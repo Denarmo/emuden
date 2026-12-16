@@ -256,6 +256,54 @@ TEST_CASE("LAN ROM server and streaming client transfer ROMs cleanly and block t
     srv.Stop();
 }
 
+TEST_CASE("IndexLocalRoms reads library/cache.json and root folders without duplicates") {
+    TempDir tmp;
+    const std::filesystem::path data_dir = tmp.dir / "userdata";
+    const std::filesystem::path lib_dir = data_dir / "library";
+    const std::filesystem::path roms_root = tmp.dir / "ROMS";
+    const std::filesystem::path gba_dir = roms_root / "GBA";
+    const std::filesystem::path snes_dir = roms_root / "SNES";
+    const std::filesystem::path steam_dir = roms_root / "Steam";
+    std::filesystem::create_directories(lib_dir);
+    std::filesystem::create_directories(gba_dir);
+    std::filesystem::create_directories(snes_dir);
+    std::filesystem::create_directories(steam_dir);
+
+    const std::filesystem::path gba_rom = gba_dir / "Golden Sun.gba";
+    const std::filesystem::path snes_rom = snes_dir / "Super Metroid.sfc";
+    const std::filesystem::path steam_dummy = steam_dir / "ignored.exe";
+    REQUIRE(WriteFileAtomic(gba_rom, "gba-bytes"));
+    REQUIRE(WriteFileAtomic(snes_rom, "snes-bytes"));
+    REQUIRE(WriteFileAtomic(steam_dummy, "exe-bytes"));
+
+    // cache.json inside library/ indexes Golden Sun; library.json points to root ROMS folder.
+    JsonValue entries = JsonArray();
+    entries.items.push_back(JsonObject({
+        {"id", JsonString("gba:01")},
+        {"name", JsonString("Golden Sun (Cached)")},
+        {"system", JsonString("gba")},
+        {"path", JsonString(PathToUtf8(gba_rom))},
+        {"size", JsonNumber(9)},
+    }));
+    REQUIRE(store::SaveDocument(lib_dir / "cache.json", 1, JsonObject({{"entries", std::move(entries)}})));
+
+    JsonValue folders = JsonArray();
+    folders.items.push_back(JsonObject({
+        {"path", JsonString(PathToUtf8(roms_root))},
+        {"system", JsonString("")},
+    }));
+    REQUIRE(store::SaveDocument(lib_dir / "library.json", 1, JsonObject({{"folders", std::move(folders)}})));
+
+    const auto indexed = IndexLocalRoms(data_dir);
+    REQUIRE(indexed.size() == 2);
+    CHECK(indexed[0].system == "gba");
+    CHECK(indexed[0].name == "Golden Sun (Cached)");
+    CHECK(indexed[0].portable_path == "games/gba/Golden Sun.gba");
+    CHECK(indexed[1].system == "snes");
+    CHECK(indexed[1].name == "Super Metroid");
+    CHECK(indexed[1].portable_path == "games/snes/Super Metroid.sfc");
+}
+
 #ifdef _WIN32
 TEST_CASE("Windows pairing store and SChannel TLS server complete 5-stage pairing with PairWithHost") {
     TempDir tmp;

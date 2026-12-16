@@ -164,6 +164,7 @@ std::vector<LocalRomRecord> IndexLocalRoms(const std::filesystem::path& user_dat
         return out;
     }
     std::set<std::string> seen_portable;
+    std::set<std::string> seen_paths;
 
     auto add_file = [&](const std::string& system, const std::string& name, const std::filesystem::path& file_path) {
         const std::string sys = ToLower(Trim(system));
@@ -176,6 +177,10 @@ std::vector<LocalRomRecord> IndexLocalRoms(const std::filesystem::path& user_dat
         }
         const std::string filename = PathToUtf8(file_path.filename());
         if (filename.empty() || filename.ends_with(".sync-part")) {
+            return;
+        }
+        const std::string low_path = ToLower(PathToUtf8(file_path));
+        if (!seen_paths.insert(low_path).second) {
             return;
         }
         const std::string portable = "games/" + sys + "/" + filename;
@@ -198,40 +203,67 @@ std::vector<LocalRomRecord> IndexLocalRoms(const std::filesystem::path& user_dat
         out.push_back(std::move(rec));
     };
 
-    // Primary index: <user_data_dir>/cache.json (populated by EmuDEN's library scanner).
-    if (const auto cache_doc = store::LoadDocument(user_data_dir / "cache.json")) {
-        if (const JsonValue* entries = cache_doc->data.Find("entries");
-            entries && entries->kind == JsonValue::Kind::Array) {
-            for (const JsonValue& item : entries->items) {
-                const std::string sys = item.String("system");
-                const std::string name = item.String("name");
-                const std::string path = item.String("path");
-                if (!sys.empty() && !path.empty()) {
-                    add_file(sys, name, PathFromUtf8(path));
+    // Primary index: <user_data_dir>/library/cache.json (populated by EmuDEN's library scanner) or legacy root cache.json.
+    for (const auto& cache_path : {user_data_dir / "library" / "cache.json", user_data_dir / "cache.json"}) {
+        if (const auto cache_doc = store::LoadDocument(cache_path)) {
+            if (const JsonValue* entries = cache_doc->data.Find("entries");
+                entries && entries->kind == JsonValue::Kind::Array) {
+                for (const JsonValue& item : entries->items) {
+                    const std::string sys = item.String("system");
+                    const std::string name = item.String("name");
+                    const std::string path = item.String("path");
+                    if (!sys.empty() && !path.empty()) {
+                        add_file(sys, name, PathFromUtf8(path));
+                    }
                 }
             }
         }
     }
 
-    // Secondary scan: <user_data_dir>/library.json folders (picks up freshly added ROMs).
-    if (const auto saved_doc = store::LoadDocument(user_data_dir / "library.json")) {
-        if (const JsonValue* folders = saved_doc->data.Find("folders");
-            folders && folders->kind == JsonValue::Kind::Array) {
-            for (const JsonValue& folder : folders->items) {
-                const std::string folder_path = folder.String("path");
-                const std::string sys = folder.String("system");
-                if (folder_path.empty() || IsBlockedRomSystem(sys)) {
-                    continue;
-                }
-                std::error_code ec;
-                const std::filesystem::path dir = PathFromUtf8(folder_path);
-                if (!std::filesystem::is_directory(dir, ec)) {
-                    continue;
-                }
-                for (const auto& entry : std::filesystem::directory_iterator(
-                         dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
-                    if (entry.is_regular_file(ec)) {
-                        add_file(sys, PathToUtf8(entry.path().stem()), entry.path());
+    // Secondary scan: <user_data_dir>/library/library.json folders (picks up freshly added ROMs).
+    for (const auto& lib_path : {user_data_dir / "library" / "library.json", user_data_dir / "library.json"}) {
+        if (const auto saved_doc = store::LoadDocument(lib_path)) {
+            if (const JsonValue* folders = saved_doc->data.Find("folders");
+                folders && folders->kind == JsonValue::Kind::Array) {
+                for (const JsonValue& folder : folders->items) {
+                    const std::string folder_path = folder.String("path");
+                    const std::string sys = folder.String("system");
+                    if (folder_path.empty()) {
+                        continue;
+                    }
+                    std::error_code ec;
+                    const std::filesystem::path dir = PathFromUtf8(folder_path);
+                    if (!std::filesystem::is_directory(dir, ec)) {
+                        continue;
+                    }
+                    if (!sys.empty()) {
+                        if (IsBlockedRomSystem(sys)) {
+                            continue;
+                        }
+                        for (const auto& entry : std::filesystem::directory_iterator(
+                                 dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                            if (entry.is_regular_file(ec)) {
+                                add_file(sys, PathToUtf8(entry.path().stem()), entry.path());
+                            }
+                        }
+                    } else {
+                        for (const auto& sub : std::filesystem::directory_iterator(
+                                 dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                            if (!sub.is_directory(ec)) {
+                                continue;
+                            }
+                            const std::string sub_sys = ToLower(PathToUtf8(sub.path().filename()));
+                            if (sub_sys.empty() || sub_sys.front() == '.' || IsBlockedRomSystem(sub_sys)) {
+                                continue;
+                            }
+                            std::error_code sub_ec;
+                            for (const auto& f : std::filesystem::directory_iterator(
+                                     sub.path(), std::filesystem::directory_options::skip_permission_denied, sub_ec)) {
+                                if (f.is_regular_file(sub_ec)) {
+                                    add_file(sub_sys, PathToUtf8(f.path().stem()), f.path());
+                                }
+                            }
+                        }
                     }
                 }
             }
