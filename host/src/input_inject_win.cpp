@@ -8,8 +8,11 @@
 #include <winioctl.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <vector>
 
 #include "den/base/log.h"
@@ -123,6 +126,24 @@ std::uint16_t MapMoonlightButtonsToXusb(std::uint32_t nv_flags) {
     return w;
 }
 
+void SyncThreadToInputDesktop() {
+    HDESK desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+    if (!desk) {
+        desk = OpenInputDesktop(0, FALSE, DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP);
+    }
+    if (desk) {
+        SetThreadDesktop(desk);
+        CloseDesktop(desk);
+    }
+}
+
+void SendInputReliable(INPUT& in) {
+    if (SendInput(1, &in, sizeof(INPUT)) == 0) {
+        SyncThreadToInputDesktop();
+        (void)SendInput(1, &in, sizeof(INPUT));
+    }
+}
+
 } // namespace
 
 struct WinInputInjector::Impl {
@@ -130,6 +151,8 @@ struct WinInputInjector::Impl {
     HANDLE bus_handle = INVALID_HANDLE_VALUE;
     ULONG direct_serial = 1;
     bool direct_pad_plugged = false;
+    std::array<std::chrono::steady_clock::time_point, 4> btn_down_time{};
+    std::array<bool, 4> btn_is_down{};
 
     HMODULE vigem_dll = nullptr;
     PVigemClient vigem_client = nullptr;
@@ -323,22 +346,43 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
         in.mi.dx = ReadBe16S(p);
         in.mi.dy = ReadBe16S(p + 2);
         in.mi.dwFlags = MOUSEEVENTF_MOVE;
-        SendInput(1, &in, sizeof(INPUT));
+        SendInputReliable(in);
         return;
     }
 
     // 0x00000005: absolute mouse (int16 x, int16 y, 2B pad, int16 ref_w, int16 ref_h BE)
     if (inner_type == 0x00000005u && rem >= 10) {
-        const std::int16_t x = ReadBe16S(p);
-        const std::int16_t y = ReadBe16S(p + 2);
-        const std::int16_t rw = std::max<std::int16_t>(1, ReadBe16S(p + 6));
-        const std::int16_t rh = std::max<std::int16_t>(1, ReadBe16S(p + 8));
+        const std::int16_t raw_x = ReadBe16S(p);
+        const std::int16_t raw_y = ReadBe16S(p + 2);
+        const int rw = std::max<int>(1, static_cast<int>(ReadBe16S(p + 6)));
+        const int rh = std::max<int>(1, static_cast<int>(ReadBe16S(p + 8)));
+        const int cx = std::clamp(static_cast<int>(raw_x), 0, rw - 1);
+        const int cy = std::clamp(static_cast<int>(raw_y), 0, rh - 1);
+        const double nx = static_cast<double>(cx) / static_cast<double>(std::max(1, rw - 1));
+        const double ny = static_cast<double>(cy) / static_cast<double>(std::max(1, rh - 1));
+
+        const int prim_w = std::max(1, GetSystemMetrics(SM_CXSCREEN));
+        const int prim_h = std::max(1, GetSystemMetrics(SM_CYSCREEN));
+        const int virt_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int virt_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int virt_w = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        const int virt_h = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        const bool multi_mon = (virt_w != prim_w || virt_h != prim_h || virt_x != 0 || virt_y != 0);
+
         INPUT in{};
         in.type = INPUT_MOUSE;
-        in.mi.dx = static_cast<LONG>((static_cast<double>(x) / rw) * 65535.0);
-        in.mi.dy = static_cast<LONG>((static_cast<double>(y) / rh) * 65535.0);
-        in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-        SendInput(1, &in, sizeof(INPUT));
+        if (multi_mon) {
+            const double px = nx * static_cast<double>(prim_w);
+            const double py = ny * static_cast<double>(prim_h);
+            in.mi.dx = static_cast<LONG>(std::clamp(((px - virt_x) / static_cast<double>(virt_w)) * 65535.0, 0.0, 65535.0));
+            in.mi.dy = static_cast<LONG>(std::clamp(((py - virt_y) / static_cast<double>(virt_h)) * 65535.0, 0.0, 65535.0));
+            in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        } else {
+            in.mi.dx = static_cast<LONG>(std::clamp(nx * 65535.0, 0.0, 65535.0));
+            in.mi.dy = static_cast<LONG>(std::clamp(ny * 65535.0, 0.0, 65535.0));
+            in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        }
+        SendInputReliable(in);
         return;
     }
 
@@ -346,13 +390,28 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
     if ((inner_type == 0x00000008u || inner_type == 0x00000009u) && rem >= 1) {
         const bool down = (inner_type == 0x00000008u);
         const std::uint8_t btn = p[0];
+        if (btn >= 1 && btn <= 3) {
+            if (down) {
+                impl_->btn_down_time[btn] = std::chrono::steady_clock::now();
+                impl_->btn_is_down[btn] = true;
+            } else {
+                if (impl_->btn_is_down[btn]) {
+                    const auto held = std::chrono::steady_clock::now() - impl_->btn_down_time[btn];
+                    constexpr auto kMinClickHold = std::chrono::milliseconds(20);
+                    if (held < kMinClickHold) {
+                        std::this_thread::sleep_for(kMinClickHold - held);
+                    }
+                    impl_->btn_is_down[btn] = false;
+                }
+            }
+        }
         INPUT in{};
         in.type = INPUT_MOUSE;
         if (btn == 1) in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
         else if (btn == 2) in.mi.dwFlags = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
         else if (btn == 3) in.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
         if (in.mi.dwFlags != 0) {
-            SendInput(1, &in, sizeof(INPUT));
+            SendInputReliable(in);
         }
         return;
     }
@@ -363,7 +422,7 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
         in.type = INPUT_MOUSE;
         in.mi.mouseData = static_cast<DWORD>(static_cast<std::int32_t>(ReadBe16S(p)));
         in.mi.dwFlags = MOUSEEVENTF_WHEEL;
-        SendInput(1, &in, sizeof(INPUT));
+        SendInputReliable(in);
         return;
     }
 
@@ -375,7 +434,7 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
         in.type = INPUT_KEYBOARD;
         in.ki.wVk = static_cast<WORD>(vk & 0xFFu);
         in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
-        SendInput(1, &in, sizeof(INPUT));
+        SendInputReliable(in);
         return;
     }
 

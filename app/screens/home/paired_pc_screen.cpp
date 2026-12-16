@@ -30,6 +30,7 @@
 #include "den/app/registry.h"
 #include "den/app/strings.h"
 #include "den/base/files.h"
+#include "den/base/log.h"
 #include "den/platform/pal.h"
 #include "den/platform/refresh.h"
 #include "den/streaming/moonlight_protocol.h"
@@ -134,10 +135,10 @@ void StartCoverFetchJob(const streaming::HostProfile& host, std::vector<streamin
         }
     }
     const std::filesystem::path dir = StreamingDir();
-    auto fetched_any = std::make_shared<bool>(false);
+    auto fetched_count = std::make_shared<int>(0);
     Svc().jobs->Run(
         "artemis.covers",
-        [host, dir, apps = std::move(missing_apps), fetched_any](Job& job) {
+        [host, dir, apps = std::move(missing_apps), fetched_count](Job& job) {
             auto identity = streaming::LoadOrCreateClientIdentity(dir);
             for (const streaming::RemoteApp& app : apps) {
                 if (job.CancelRequested()) {
@@ -180,19 +181,23 @@ void StartCoverFetchJob(const streaming::HostProfile& host, std::vector<streamin
                 if (!payload.empty()) {
                     std::filesystem::create_directories(dest.parent_path(), ec);
                     if (WriteFileAtomic(dest, payload)) {
-                        *fetched_any = true;
+                        ++(*fetched_count);
                     }
+                } else {
+                    log::Warn("artemis", "Cover fetch failed for {} app_id={} steam_appid='{}'",
+                              host.name, app.id, app.steam_appid);
                 }
             }
             return Status{};
         },
-        [host_id = host.id, fetched_any](Job&) {
+        [host_id = host.id, host_name = host.name, fetched_count](Job&) {
             {
                 std::lock_guard lock(CoverCacheMutex());
                 inflight.erase(host_id);
             }
-            if (*fetched_any) {
-                RebuildTop();
+            if (*fetched_count > 0) {
+                log::Info("artemis", "Fetched {} cover(s) for {} (host_id={})", *fetched_count, host_name, host_id);
+                TouchGames();
             }
         });
 }

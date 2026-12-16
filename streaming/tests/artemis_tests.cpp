@@ -357,12 +357,14 @@ TEST_CASE("moonlight protocol: parses Apollo/Sunshine XML, builds virtual-displa
         "<root status_code=\"200\">"
         "<App><ID>881448767</ID><AppTitle>Desktop</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
         "<App><ID>1042</ID><AppTitle>Steam Big Picture</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
+        "<App><ID>2321490</ID><AppTitle>Tom Clancy&apos;s D&amp;D</AppTitle><IsHdrSupported>1</IsHdrSupported></App>"
         "</root>";
     auto apps = ParseAppListXml(applist_xml);
     REQUIRE(apps.ok());
-    REQUIRE(apps->size() == 2);
+    REQUIRE(apps->size() == 3);
     CHECK((*apps)[0].title == "Desktop");
     CHECK((*apps)[1].id == 1042);
+    CHECK((*apps)[2].title == "Tom Clancy's D&D");
 
     HostProfile host;
     host.name = "DenPC";

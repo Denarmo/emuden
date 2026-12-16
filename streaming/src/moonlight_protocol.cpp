@@ -139,6 +139,37 @@ std::string XmlAttr(std::string_view xml, std::string_view tag, std::string_view
     return std::string(header.substr(val_start, val_end - val_start));
 }
 
+std::string XmlUnescape(std::string_view text) {
+    if (text.find('&') == std::string_view::npos) {
+        return std::string(text);
+    }
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size();) {
+        const std::string_view rest = text.substr(i);
+        if (rest.starts_with("&amp;")) {
+            out.push_back('&');
+            i += 5;
+        } else if (rest.starts_with("&apos;")) {
+            out.push_back('\'');
+            i += 6;
+        } else if (rest.starts_with("&quot;")) {
+            out.push_back('"');
+            i += 6;
+        } else if (rest.starts_with("&lt;")) {
+            out.push_back('<');
+            i += 4;
+        } else if (rest.starts_with("&gt;")) {
+            out.push_back('>');
+            i += 4;
+        } else {
+            out.push_back(text[i]);
+            ++i;
+        }
+    }
+    return out;
+}
+
 std::string XmlTagText(std::string_view xml, std::string_view tag) {
     const std::string open = "<" + std::string(tag) + ">";
     const std::string close = "</" + std::string(tag) + ">";
@@ -151,7 +182,7 @@ std::string XmlTagText(std::string_view xml, std::string_view tag) {
     if (b == std::string_view::npos) {
         return {};
     }
-    return Trim(xml.substr(content_start, b - content_start));
+    return XmlUnescape(Trim(xml.substr(content_start, b - content_start)));
 }
 
 int ParseInt(std::string_view text, int fallback = 0) {

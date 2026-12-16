@@ -37,6 +37,9 @@ std::vector<streaming::HostProfile> LoadSavedHosts();
 std::optional<streaming::HostProfile> FindPairedHost(const std::string& host_id);
 std::string HostStatusSummary(const streaming::HostProfile& host);
 void LaunchPairedHostApp(const streaming::HostProfile& host, int app_id, const std::string& app_title);
+std::filesystem::path HostCoverFile(const streaming::HostProfile& host, int app_id);
+bool HasValidImageMagicFile(const std::filesystem::path& path);
+void StartCoverFetchJob(const streaming::HostProfile& host, std::vector<streaming::RemoteApp> missing_apps);
 } // namespace artemis
 
 std::string EnsurePcStreamCover(const std::string& host_name, const std::string& app_title, bool hdr_supported,
@@ -594,17 +597,29 @@ private:
             }
             std::vector<library::Entry> pc_entries;
             pc_entries.reserve(apps.size());
+            std::vector<streaming::RemoteApp> missing_covers;
             for (const streaming::RemoteApp& app : apps) {
                 library::Entry entry;
                 entry.id = "pcstream:" + pc.host_id + ":" + std::to_string(app.id);
                 entry.name = app.title;
                 entry.system = "pcstream";
-                if (svc.canvas) {
+                if (matched_host != nullptr) {
+                    const std::filesystem::path cf = artemis::HostCoverFile(*matched_host, app.id);
+                    if (artemis::HasValidImageMagicFile(cf)) {
+                        entry.cover = PathToUtf8(cf);
+                    } else if (app.has_cover || (app.is_steam && !app.steam_appid.empty())) {
+                        missing_covers.push_back(app);
+                    }
+                }
+                if (entry.cover.empty() && svc.canvas) {
                     entry.cover = EnsurePcStreamCover(pc.label, app.title, app.hdr_supported,
                                                       pc.supports_apollo_virtual_display, svc.canvas->GetText(),
                                                       svc.data_dir);
                 }
                 pc_entries.push_back(std::move(entry));
+            }
+            if (matched_host != nullptr && !missing_covers.empty()) {
+                artemis::StartCoverFetchJob(*matched_host, std::move(missing_covers));
             }
             TabData pc_tab;
             pc_tab.key = "pc:" + pc.host_id;

@@ -9,6 +9,7 @@
 #include <avrt.h>
 #include <codecapi.h>
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mferror.h>
@@ -183,8 +184,37 @@ struct VideoCapturePipeline::Impl {
     ComPtr<IDXGIOutputDuplication> duplication;
     std::array<ComPtr<ID3D11Texture2D>, kRingSize> nv12_ring;
     std::array<ComPtr<ID3D11VideoProcessorOutputView>, kRingSize> nv12_out_views;
+    ComPtr<ID3D11Texture2D> desktop_bgra;
+    ComPtr<ID3D11Texture2D> compose_bgra;
+    ComPtr<ID3D11RenderTargetView> compose_rtv;
+    ComPtr<ID3D11VideoProcessorInputView> compose_in_view;
+    ComPtr<ID3D11VertexShader> cursor_vs;
+    ComPtr<ID3D11PixelShader> cursor_ps;
+    ComPtr<ID3D11BlendState> cursor_blend;
+    ComPtr<ID3D11SamplerState> cursor_sampler;
+    ComPtr<ID3D11RasterizerState> cursor_raster;
+    ComPtr<ID3D11Texture2D> cursor_tex;
+    ComPtr<ID3D11ShaderResourceView> cursor_srv;
     ComPtr<ID3D11Texture2D> nv12_staging;
     std::size_t last_good_slot = 0;
+
+    RECT output_desktop_rect{};
+    UINT src_width = 0;
+    UINT src_height = 0;
+    bool has_dxgi_pointer = false;
+    bool cursor_visible = false;
+    int cursor_x = 0;
+    int cursor_y = 0;
+    int cursor_w = 0;
+    int cursor_h = 0;
+    int cursor_hot_x = 0;
+    int cursor_hot_y = 0;
+    int uploaded_cursor_w = 0;
+    int uploaded_cursor_h = 0;
+    HCURSOR last_win32_cursor = nullptr;
+    std::vector<std::uint8_t> dxgi_shape_raw;
+    std::vector<std::uint8_t> cursor_bgra;
+    bool cursor_shape_dirty = false;
 
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT dxgi_reset_token = 0;
@@ -221,10 +251,29 @@ struct VideoCapturePipeline::Impl {
         encoder.Reset();
         dxgi_mgr.Reset();
         nv12_staging.Reset();
+        cursor_srv.Reset();
+        cursor_tex.Reset();
+        cursor_raster.Reset();
+        cursor_sampler.Reset();
+        cursor_blend.Reset();
+        cursor_ps.Reset();
+        cursor_vs.Reset();
+        compose_in_view.Reset();
+        compose_rtv.Reset();
+        compose_bgra.Reset();
+        desktop_bgra.Reset();
         for (std::size_t i = 0; i < kRingSize; ++i) {
             nv12_out_views[i].Reset();
             nv12_ring[i].Reset();
         }
+        has_dxgi_pointer = false;
+        cursor_visible = false;
+        cursor_w = 0;
+        cursor_h = 0;
+        uploaded_cursor_w = 0;
+        uploaded_cursor_h = 0;
+        last_win32_cursor = nullptr;
+        cursor_shape_dirty = false;
         duplication.Reset();
         target_output.Reset();
         vp.Reset();
@@ -325,10 +374,18 @@ struct VideoCapturePipeline::Impl {
             return Status::Fail("IDXGIOutputDuplication failed.");
         }
 
+        DXGI_OUTPUT_DESC out_desc{};
+        chosen_output->GetDesc(&out_desc);
+        output_desktop_rect = out_desc.DesktopCoordinates;
+
         DXGI_OUTDUPL_DESC dd{};
         duplication->GetDesc(&dd);
         const UINT src_w = std::max<UINT>(1, dd.ModeDesc.Width);
         const UINT src_h = std::max<UINT>(1, dd.ModeDesc.Height);
+        src_width = src_w;
+        src_height = src_h;
+        const DXGI_FORMAT src_fmt =
+            dd.ModeDesc.Format != DXGI_FORMAT_UNKNOWN ? dd.ModeDesc.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
 
         D3D11_TEXTURE2D_DESC td{};
         td.Width = static_cast<UINT>(params.width);
@@ -379,7 +436,381 @@ struct VideoCapturePipeline::Impl {
             FAILED(dxgi_mgr->ResetDevice(d3d_dev.Get(), dxgi_reset_token))) {
             return Status::Fail("MFCreateDXGIDeviceManager failed.");
         }
+
+        // Persistent GPU desktop/compose buffers and shader state for zero-readback cursor compositing.
+        D3D11_TEXTURE2D_DESC bgra_desc{};
+        bgra_desc.Width = src_w;
+        bgra_desc.Height = src_h;
+        bgra_desc.MipLevels = 1;
+        bgra_desc.ArraySize = 1;
+        bgra_desc.Format = src_fmt;
+        bgra_desc.SampleDesc.Count = 1;
+        bgra_desc.Usage = D3D11_USAGE_DEFAULT;
+        if (SUCCEEDED(d3d_dev->CreateTexture2D(&bgra_desc, nullptr, &desktop_bgra))) {
+            bgra_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(d3d_dev->CreateTexture2D(&bgra_desc, nullptr, &compose_bgra))) {
+                (void)d3d_dev->CreateRenderTargetView(compose_bgra.Get(), nullptr, &compose_rtv);
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC civd{};
+                civd.FourCC = 0;
+                civd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                (void)video_dev->CreateVideoProcessorInputView(
+                    compose_bgra.Get(), vp_enum.Get(), &civd, &compose_in_view);
+            }
+        }
+
+        static constexpr const char kCursorVsSrc[] =
+            "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+            "VSOut main(uint id : SV_VertexID) {\n"
+            "    VSOut o;\n"
+            "    float2 uv = float2((id & 1u) ? 1.0 : 0.0, (id & 2u) ? 1.0 : 0.0);\n"
+            "    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);\n"
+            "    o.uv = uv;\n"
+            "    return o;\n"
+            "}\n";
+        static constexpr const char kCursorPsSrc[] =
+            "Texture2D cursor_tex : register(t0);\n"
+            "SamplerState cursor_samp : register(s0);\n"
+            "float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {\n"
+            "    return cursor_tex.Sample(cursor_samp, uv);\n"
+            "}\n";
+
+        ComPtr<ID3DBlob> vs_blob;
+        ComPtr<ID3DBlob> ps_blob;
+        if (SUCCEEDED(D3DCompile(kCursorVsSrc, sizeof(kCursorVsSrc) - 1, nullptr, nullptr, nullptr,
+                                 "main", "vs_5_0", 0, 0, &vs_blob, nullptr)) &&
+            SUCCEEDED(D3DCompile(kCursorPsSrc, sizeof(kCursorPsSrc) - 1, nullptr, nullptr, nullptr,
+                                 "main", "ps_5_0", 0, 0, &ps_blob, nullptr))) {
+            (void)d3d_dev->CreateVertexShader(
+                vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &cursor_vs);
+            (void)d3d_dev->CreatePixelShader(
+                ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &cursor_ps);
+        }
+
+        D3D11_BLEND_DESC bdesc{};
+        bdesc.RenderTarget[0].BlendEnable = TRUE;
+        bdesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        bdesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bdesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bdesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bdesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bdesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bdesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        (void)d3d_dev->CreateBlendState(&bdesc, &cursor_blend);
+
+        D3D11_SAMPLER_DESC sdesc{};
+        sdesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sdesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sdesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sdesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sdesc.MaxLOD = D3D11_FLOAT32_MAX;
+        (void)d3d_dev->CreateSamplerState(&sdesc, &cursor_sampler);
+
+        D3D11_RASTERIZER_DESC rdesc{};
+        rdesc.FillMode = D3D11_FILL_SOLID;
+        rdesc.CullMode = D3D11_CULL_NONE;
+        rdesc.DepthClipEnable = FALSE;
+        (void)d3d_dev->CreateRasterizerState(&rdesc, &cursor_raster);
         return {};
+    }
+
+    void UploadCursorBgra(const std::uint8_t* bgra, int w, int h) {
+        if (!d3d_dev || !d3d_ctx || !bgra || w <= 0 || h <= 0) {
+            return;
+        }
+        if (!cursor_tex || uploaded_cursor_w != w || uploaded_cursor_h != h) {
+            cursor_srv.Reset();
+            cursor_tex.Reset();
+            D3D11_TEXTURE2D_DESC cd{};
+            cd.Width = static_cast<UINT>(w);
+            cd.Height = static_cast<UINT>(h);
+            cd.MipLevels = 1;
+            cd.ArraySize = 1;
+            cd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            cd.SampleDesc.Count = 1;
+            cd.Usage = D3D11_USAGE_DEFAULT;
+            cd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init{};
+            init.pSysMem = bgra;
+            init.SysMemPitch = static_cast<UINT>(w * 4);
+            if (FAILED(d3d_dev->CreateTexture2D(&cd, &init, &cursor_tex)) ||
+                FAILED(d3d_dev->CreateShaderResourceView(cursor_tex.Get(), nullptr, &cursor_srv))) {
+                cursor_srv.Reset();
+                cursor_tex.Reset();
+                uploaded_cursor_w = 0;
+                uploaded_cursor_h = 0;
+                return;
+            }
+            uploaded_cursor_w = w;
+            uploaded_cursor_h = h;
+        } else {
+            d3d_ctx->UpdateSubresource(cursor_tex.Get(), 0, nullptr, bgra, static_cast<UINT>(w * 4), 0);
+        }
+    }
+
+    void AddDarkOutlineOnTransparentXor(std::vector<std::uint8_t>& bgra,
+                                        const std::vector<std::uint8_t>& xor_mask,
+                                        int w,
+                                        int h) {
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x);
+                if (bgra[idx * 4 + 3] != 0) {
+                    continue;
+                }
+                bool adj_xor = false;
+                for (int dy = -1; dy <= 1 && !adj_xor; ++dy) {
+                    const int ny = y + dy;
+                    if (ny < 0 || ny >= h) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = x + dx;
+                        if (nx < 0 || nx >= w) continue;
+                        if (xor_mask[static_cast<std::size_t>(ny) * static_cast<std::size_t>(w) + static_cast<std::size_t>(nx)] != 0) {
+                            adj_xor = true;
+                            break;
+                        }
+                    }
+                }
+                if (adj_xor) {
+                    bgra[idx * 4 + 0] = 0;
+                    bgra[idx * 4 + 1] = 0;
+                    bgra[idx * 4 + 2] = 0;
+                    bgra[idx * 4 + 3] = 220;
+                }
+            }
+        }
+    }
+
+    void UpdateDxgiPointerShape(const std::uint8_t* raw, const DXGI_OUTDUPL_POINTER_SHAPE_INFO& info) {
+        if (!raw || info.Width == 0 || info.Height == 0) {
+            return;
+        }
+        const int w = static_cast<int>(info.Width);
+        const int h = (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+                          ? static_cast<int>(info.Height / 2)
+                          : static_cast<int>(info.Height);
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        cursor_w = w;
+        cursor_h = h;
+        cursor_hot_x = static_cast<int>(info.HotSpot.x);
+        cursor_hot_y = static_cast<int>(info.HotSpot.y);
+        cursor_bgra.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u, 0);
+
+        if (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(cursor_bgra.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4u,
+                            raw + static_cast<std::size_t>(y) * info.Pitch,
+                            static_cast<std::size_t>(w) * 4u);
+            }
+        } else if (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+            for (int y = 0; y < h; ++y) {
+                const std::uint8_t* row = raw + static_cast<std::size_t>(y) * info.Pitch;
+                for (int x = 0; x < w; ++x) {
+                    const std::uint8_t b = row[x * 4 + 0];
+                    const std::uint8_t g = row[x * 4 + 1];
+                    const std::uint8_t r = row[x * 4 + 2];
+                    const std::uint8_t a = row[x * 4 + 3];
+                    std::uint8_t* dst =
+                        &cursor_bgra[(static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)) * 4u];
+                    if (a == 0) {
+                        dst[0] = b; dst[1] = g; dst[2] = r; dst[3] = 255;
+                    } else if (a == 0xFFu && (b | g | r) == 0) {
+                        dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
+                    } else if (a == 0xFFu) {
+                        dst[0] = static_cast<std::uint8_t>(b ^ 0xFFu);
+                        dst[1] = static_cast<std::uint8_t>(g ^ 0xFFu);
+                        dst[2] = static_cast<std::uint8_t>(r ^ 0xFFu);
+                        dst[3] = 255;
+                    } else {
+                        dst[0] = b; dst[1] = g; dst[2] = r; dst[3] = a;
+                    }
+                }
+            }
+        } else if (info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+            std::vector<std::uint8_t> xor_pixels(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0);
+            for (int y = 0; y < h; ++y) {
+                const std::uint8_t* and_row = raw + static_cast<std::size_t>(y) * info.Pitch;
+                const std::uint8_t* xor_row = raw + static_cast<std::size_t>(y + h) * info.Pitch;
+                for (int x = 0; x < w; ++x) {
+                    const std::uint8_t bit = static_cast<std::uint8_t>(0x80u >> (x & 7));
+                    const bool and_bit = (and_row[x >> 3] & bit) != 0;
+                    const bool xor_bit = (xor_row[x >> 3] & bit) != 0;
+                    const std::size_t idx =
+                        static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x);
+                    std::uint8_t* dst = &cursor_bgra[idx * 4u];
+                    if (!and_bit && !xor_bit) {
+                        dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 255;
+                    } else if (!and_bit && xor_bit) {
+                        dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 255;
+                    } else if (and_bit && xor_bit) {
+                        dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 255;
+                        xor_pixels[idx] = 1;
+                    }
+                }
+            }
+            AddDarkOutlineOnTransparentXor(cursor_bgra, xor_pixels, w, h);
+        }
+        UploadCursorBgra(cursor_bgra.data(), w, h);
+    }
+
+    bool CaptureHCursorToBgra(HCURSOR hc, std::vector<std::uint8_t>& out_bgra, int& out_w, int& out_h, int& out_hx, int& out_hy) {
+        ICONINFO ii{};
+        if (!GetIconInfo(hc, &ii)) {
+            return false;
+        }
+        out_hx = static_cast<int>(ii.xHotspot);
+        out_hy = static_cast<int>(ii.yHotspot);
+        int w = 32;
+        int h = 32;
+        BITMAP bm{};
+        if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
+            w = static_cast<int>(bm.bmWidth);
+            h = static_cast<int>(std::abs(bm.bmHeight));
+        } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm)) {
+            w = static_cast<int>(bm.bmWidth);
+            h = std::max<int>(1, static_cast<int>(std::abs(bm.bmHeight) / 2));
+        }
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+        w = std::clamp(w, 1, 128);
+        h = std::clamp(h, 1, 128);
+
+        HDC screen_dc = GetDC(nullptr);
+        HDC black_dc = CreateCompatibleDC(screen_dc);
+        HDC white_dc = CreateCompatibleDC(screen_dc);
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* black_bits = nullptr;
+        void* white_bits = nullptr;
+        HBITMAP black_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &black_bits, nullptr, 0);
+        HBITMAP white_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &white_bits, nullptr, 0);
+        bool ok = false;
+        if (black_dc && white_dc && black_bmp && white_bmp && black_bits && white_bits) {
+            HGDIOBJ old_b = SelectObject(black_dc, black_bmp);
+            HGDIOBJ old_w = SelectObject(white_dc, white_bmp);
+            std::memset(black_bits, 0x00, static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+            std::memset(white_bits, 0xFF, static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u);
+            DrawIconEx(black_dc, 0, 0, hc, w, h, 0, nullptr, DI_NORMAL);
+            DrawIconEx(white_dc, 0, 0, hc, w, h, 0, nullptr, DI_NORMAL);
+            SelectObject(black_dc, old_b);
+            SelectObject(white_dc, old_w);
+
+            out_bgra.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u, 0);
+            std::vector<std::uint8_t> xor_pixels(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0);
+            const auto* bp = static_cast<const std::uint8_t*>(black_bits);
+            const auto* wp = static_cast<const std::uint8_t*>(white_bits);
+            for (std::size_t i = 0; i < static_cast<std::size_t>(w) * static_cast<std::size_t>(h); ++i) {
+                const int bb = bp[i * 4 + 0], gb = bp[i * 4 + 1], rb = bp[i * 4 + 2];
+                const int bw = wp[i * 4 + 0], gw = wp[i * 4 + 1], rw = wp[i * 4 + 2];
+                std::uint8_t* dst = &out_bgra[i * 4];
+                if (bw < bb || gw < gb || rw < rb) {
+                    dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 255;
+                    xor_pixels[i] = 1;
+                } else {
+                    const int diff = std::max({bw - bb, gw - gb, rw - rb});
+                    const int a = std::clamp(255 - diff, 0, 255);
+                    if (a == 0) {
+                        dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
+                    } else if (a == 255) {
+                        dst[0] = static_cast<std::uint8_t>(bb);
+                        dst[1] = static_cast<std::uint8_t>(gb);
+                        dst[2] = static_cast<std::uint8_t>(rb);
+                        dst[3] = 255;
+                    } else {
+                        dst[0] = static_cast<std::uint8_t>(std::clamp((bb * 255) / a, 0, 255));
+                        dst[1] = static_cast<std::uint8_t>(std::clamp((gb * 255) / a, 0, 255));
+                        dst[2] = static_cast<std::uint8_t>(std::clamp((rb * 255) / a, 0, 255));
+                        dst[3] = static_cast<std::uint8_t>(a);
+                    }
+                }
+            }
+            AddDarkOutlineOnTransparentXor(out_bgra, xor_pixels, w, h);
+            out_w = w;
+            out_h = h;
+            ok = true;
+        }
+        if (black_bmp) DeleteObject(black_bmp);
+        if (white_bmp) DeleteObject(white_bmp);
+        if (black_dc) DeleteDC(black_dc);
+        if (white_dc) DeleteDC(white_dc);
+        if (screen_dc) ReleaseDC(nullptr, screen_dc);
+        return ok;
+    }
+
+    void PollWin32CursorFallback(bool dxgi_updated_this_frame) {
+        if (dxgi_updated_this_frame) {
+            return;
+        }
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (!GetCursorInfo(&ci)) {
+            return;
+        }
+        const bool showing = (ci.flags & CURSOR_SHOWING) != 0;
+        const bool on_output =
+            ci.ptScreenPos.x >= output_desktop_rect.left && ci.ptScreenPos.x < output_desktop_rect.right &&
+            ci.ptScreenPos.y >= output_desktop_rect.top && ci.ptScreenPos.y < output_desktop_rect.bottom;
+        const bool visible = showing && on_output;
+        if (visible && ci.hCursor != nullptr &&
+            (!has_dxgi_pointer || cursor_w == 0 || ci.hCursor != last_win32_cursor)) {
+            std::vector<std::uint8_t> tmp;
+            int w = 0, h = 0, hx = 0, hy = 0;
+            if (CaptureHCursorToBgra(ci.hCursor, tmp, w, h, hx, hy)) {
+                cursor_bgra = std::move(tmp);
+                cursor_w = w;
+                cursor_h = h;
+                cursor_hot_x = hx;
+                cursor_hot_y = hy;
+                UploadCursorBgra(cursor_bgra.data(), w, h);
+                last_win32_cursor = ci.hCursor;
+                cursor_shape_dirty = true;
+            }
+        }
+        cursor_visible = visible;
+        cursor_x = static_cast<int>(ci.ptScreenPos.x - output_desktop_rect.left) - cursor_hot_x;
+        cursor_y = static_cast<int>(ci.ptScreenPos.y - output_desktop_rect.top) - cursor_hot_y;
+    }
+
+    void DrawCursorOverlayGpu() {
+        if (!cursor_visible || !cursor_srv || cursor_w <= 0 || cursor_h <= 0 ||
+            !compose_rtv || !cursor_vs || !cursor_ps || !cursor_blend || !cursor_sampler || !cursor_raster) {
+            return;
+        }
+        ID3D11RenderTargetView* rtv = compose_rtv.Get();
+        d3d_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        const float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        d3d_ctx->OMSetBlendState(cursor_blend.Get(), blend_factor, 0xFFFFFFFFu);
+        d3d_ctx->RSSetState(cursor_raster.Get());
+        D3D11_VIEWPORT vp_rect{};
+        vp_rect.TopLeftX = static_cast<float>(cursor_x);
+        vp_rect.TopLeftY = static_cast<float>(cursor_y);
+        vp_rect.Width = static_cast<float>(cursor_w);
+        vp_rect.Height = static_cast<float>(cursor_h);
+        vp_rect.MinDepth = 0.0f;
+        vp_rect.MaxDepth = 1.0f;
+        d3d_ctx->RSSetViewports(1, &vp_rect);
+        d3d_ctx->IASetInputLayout(nullptr);
+        d3d_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        d3d_ctx->VSSetShader(cursor_vs.Get(), nullptr, 0);
+        d3d_ctx->PSSetShader(cursor_ps.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* srv = cursor_srv.Get();
+        d3d_ctx->PSSetShaderResources(0, 1, &srv);
+        ID3D11SamplerState* samp = cursor_sampler.Get();
+        d3d_ctx->PSSetSamplers(0, 1, &samp);
+        d3d_ctx->Draw(4, 0);
+
+        ID3D11ShaderResourceView* null_srv = nullptr;
+        d3d_ctx->PSSetShaderResources(0, 1, &null_srv);
+        ID3D11RenderTargetView* null_rtv = nullptr;
+        d3d_ctx->OMSetRenderTargets(1, &null_rtv, nullptr);
     }
 
     bool TryConfigureMft(IMFActivate* act, streaming::Codec codec, std::string& out_diag) {
@@ -1012,6 +1443,10 @@ struct VideoCapturePipeline::Impl {
         auto next_tick = std::chrono::steady_clock::now();
         std::uint64_t sample_pts = 0;
         bool has_converted_frame = false;
+        bool has_desktop_frame = false;
+        bool prev_cursor_visible = false;
+        int prev_cursor_x = 0;
+        int prev_cursor_y = 0;
         auto fps_window_start = next_tick;
         std::uint64_t prev_encoded_frames = 0;
 
@@ -1022,6 +1457,8 @@ struct VideoCapturePipeline::Impl {
             const UINT acq_ms = has_converted_frame ? 8u : 50u;
             const HRESULT acr = duplication->AcquireNextFrame(acq_ms, &fi, &res);
             if (acr == DXGI_ERROR_ACCESS_LOST) {
+                has_desktop_frame = false;
+                has_dxgi_pointer = false;
                 duplication.Reset();
                 if (FAILED(target_output->DuplicateOutput(d3d_dev.Get(), &duplication))) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1029,16 +1466,64 @@ struct VideoCapturePipeline::Impl {
                 idr_requested.store(true);
                 continue;
             }
+            bool desktop_dirty = false;
+            bool dxgi_mouse = false;
+            ComPtr<ID3D11Texture2D> direct_src_tex;
             if (SUCCEEDED(acr)) {
-                ComPtr<ID3D11Texture2D> src_tex;
-                if (SUCCEEDED(res.As(&src_tex))) {
-                    const std::size_t write_slot = has_converted_frame ? ((last_good_slot + 1) % kRingSize) : 0;
+                if (fi.LastPresentTime.QuadPart != 0 || !has_desktop_frame) {
+                    if (SUCCEEDED(res.As(&direct_src_tex)) && desktop_bgra) {
+                        d3d_ctx->CopyResource(desktop_bgra.Get(), direct_src_tex.Get());
+                        has_desktop_frame = true;
+                        desktop_dirty = true;
+                    } else if (direct_src_tex) {
+                        has_desktop_frame = true;
+                        desktop_dirty = true;
+                    }
+                }
+                if (fi.LastMouseUpdateTime.QuadPart != 0) {
+                    dxgi_mouse = true;
+                    has_dxgi_pointer = true;
+                    cursor_visible = (fi.PointerPosition.Visible != FALSE);
+                    cursor_x = fi.PointerPosition.Position.x;
+                    cursor_y = fi.PointerPosition.Position.y;
+                    if (fi.PointerShapeBufferSize > 0) {
+                        dxgi_shape_raw.resize(fi.PointerShapeBufferSize);
+                        UINT req_sz = fi.PointerShapeBufferSize;
+                        DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info{};
+                        if (SUCCEEDED(duplication->GetFramePointerShape(
+                                req_sz, dxgi_shape_raw.data(), &req_sz, &shape_info))) {
+                            UpdateDxgiPointerShape(dxgi_shape_raw.data(), shape_info);
+                            cursor_shape_dirty = true;
+                        }
+                    }
+                }
+                duplication->ReleaseFrame();
+            }
+
+            PollWin32CursorFallback(dxgi_mouse);
+            const bool cursor_changed =
+                cursor_shape_dirty || (cursor_visible != prev_cursor_visible) ||
+                (cursor_visible && (cursor_x != prev_cursor_x || cursor_y != prev_cursor_y));
+
+            if (has_desktop_frame && (desktop_dirty || cursor_changed || !has_converted_frame)) {
+                const std::size_t write_slot = has_converted_frame ? ((last_good_slot + 1) % kRingSize) : 0;
+                if (desktop_bgra && compose_bgra && compose_in_view && nv12_out_views[write_slot]) {
+                    d3d_ctx->CopyResource(compose_bgra.Get(), desktop_bgra.Get());
+                    DrawCursorOverlayGpu();
+                    D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                    stream.Enable = TRUE;
+                    stream.pInputSurface = compose_in_view.Get();
+                    video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
+                    d3d_ctx->Flush();
+                    last_good_slot = write_slot;
+                    has_converted_frame = true;
+                } else if (direct_src_tex && nv12_out_views[write_slot]) {
                     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
                     ivd.FourCC = 0;
                     ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
                     ComPtr<ID3D11VideoProcessorInputView> in_view;
-                    if (SUCCEEDED(video_dev->CreateVideoProcessorInputView(src_tex.Get(), vp_enum.Get(), &ivd, &in_view)) &&
-                        nv12_out_views[write_slot]) {
+                    if (SUCCEEDED(video_dev->CreateVideoProcessorInputView(
+                            direct_src_tex.Get(), vp_enum.Get(), &ivd, &in_view))) {
                         D3D11_VIDEO_PROCESSOR_STREAM stream{};
                         stream.Enable = TRUE;
                         stream.pInputSurface = in_view.Get();
@@ -1048,7 +1533,10 @@ struct VideoCapturePipeline::Impl {
                         has_converted_frame = true;
                     }
                 }
-                duplication->ReleaseFrame();
+                prev_cursor_visible = cursor_visible;
+                prev_cursor_x = cursor_x;
+                prev_cursor_y = cursor_y;
+                cursor_shape_dirty = false;
             }
 
             bool ready_for_client = false;
