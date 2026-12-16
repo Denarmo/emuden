@@ -745,7 +745,7 @@ private:
             return false;
         }
         const std::string active = engine->Active();
-        return OnlineGamesSyncEnabled(active, engine->Categories(active));
+        return OnlineGamesSyncEnabled(active, engine->Categories(active)) || engine->HasLanSource();
     }
 
     void EnsureRemoteGamesLoading() {

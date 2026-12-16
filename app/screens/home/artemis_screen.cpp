@@ -23,10 +23,17 @@
 #include "den/app/registry.h"
 #include "den/app/strings.h"
 #include "den/base/files.h"
+#include "den/base/json.h"
 #include "den/platform/pal.h"
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/network_quality.h"
 #include "den/streaming/types.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#include "den/host/service_win.h"
+#endif
 
 namespace den::app {
 
@@ -58,8 +65,77 @@ struct ArtemisUiState {
     std::string last_pair_error;
     bool pairing_in_progress = false;
     bool has_probe = false;
+    std::string local_host_status_json;
     std::uint64_t revision = 0;
 };
+
+#ifdef _WIN32
+struct LocalHostSummary {
+    bool running = false;
+    bool service_installed = false;
+    std::string gpu_name;
+    std::string optimal_summary;
+    std::uint16_t http_port = 47989;
+    std::uint16_t rom_port = 47970;
+    int steam_games = 0;
+    int lan_roms = 0;
+    bool pending_pair = false;
+    std::string pending_client;
+};
+
+LocalHostSummary ParseLocalHostStatus(std::string_view json_text) {
+    LocalHostSummary s;
+    const auto parsed = ParseJson(json_text);
+    if (!parsed || parsed->kind != JsonValue::Kind::Object) {
+        return s;
+    }
+    auto bval = [](const JsonValue& o, std::string_view k) {
+        const JsonValue* v = o.Find(k);
+        return v && v->kind == JsonValue::Kind::Bool && v->boolean;
+    };
+    auto nval = [](const JsonValue& o, std::string_view k, double fb) {
+        const JsonValue* v = o.Find(k);
+        return (v && v->kind == JsonValue::Kind::Number) ? v->number : fb;
+    };
+    s.running = bval(*parsed, "running");
+    s.service_installed = bval(*parsed, "service_installed");
+    s.gpu_name = parsed->String("gpu_name");
+    s.optimal_summary = parsed->String("optimal_summary");
+    s.http_port = static_cast<std::uint16_t>(nval(*parsed, "http_port", 47989));
+    s.rom_port = static_cast<std::uint16_t>(nval(*parsed, "rom_port", 47970));
+    s.steam_games = static_cast<int>(nval(*parsed, "steam_games", 0));
+    s.lan_roms = static_cast<int>(nval(*parsed, "lan_roms", 0));
+    if (const JsonValue* p = parsed->Find("pending_pair"); p && p->kind == JsonValue::Kind::Object) {
+        s.pending_pair = bval(*p, "active");
+        s.pending_client = p->String("client_address");
+    }
+    return s;
+}
+
+std::filesystem::path FindHostExeSibling() {
+    wchar_t buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return std::filesystem::path(buf).parent_path() / "emuden-host.exe";
+}
+
+ArtemisUiState& UiState();
+
+void RefreshLocalHostStatusJob() {
+    const std::filesystem::path data_dir = Svc().data_dir;
+    auto out = std::make_shared<std::string>();
+    Svc().jobs->Run(
+        "artemis.host_status",
+        [data_dir, out](Job&) {
+            *out = den::host::QueryHostStatusJson(data_dir);
+            return Status{};
+        },
+        [out](Job&) {
+            std::lock_guard lock(UiState().mutex);
+            UiState().local_host_status_json = *out;
+            ++UiState().revision;
+        });
+}
+#endif
 
 ArtemisUiState& UiState() {
     static ArtemisUiState state;
@@ -95,7 +171,12 @@ void StartDiscoverJob() {
         });
 }
 
-void StartPairAndAddHost(const std::string& address_input, const std::string& known_name = {}) {
+void StartPairAndAddHost(const std::string& address_input,
+                         const std::string& known_name = {},
+                         std::uint16_t http_port = 47989,
+                         std::uint16_t https_port = 47984,
+                         std::uint16_t rom_port = 0,
+                         bool is_emuden_host = false) {
     const std::string address = Trim(address_input);
     if (address.empty()) {
         return;
@@ -112,10 +193,18 @@ void StartPairAndAddHost(const std::string& address_input, const std::string& kn
     streaming::HostProfile draft;
     draft.address = address;
     draft.name = known_name.empty() ? address : known_name;
+    draft.http_port = http_port != 0 ? http_port : 47989;
+    draft.https_port = https_port != 0 ? https_port : 47984;
+    draft.rom_port = rom_port;
+    draft.is_emuden_host = is_emuden_host;
     draft.id = std::format("{:016x}", Fnv1a(FNV_OFFSET, address.data(), address.size()));
     for (const streaming::HostProfile& existing : artemis::LoadSavedHosts()) {
         if (existing.address == address) {
             draft = existing;
+            if (http_port != 0) draft.http_port = http_port;
+            if (https_port != 0) draft.https_port = https_port;
+            if (rom_port != 0) draft.rom_port = rom_port;
+            if (is_emuden_host) draft.is_emuden_host = true;
             break;
         }
     }
@@ -264,6 +353,129 @@ public:
         }
         AddRows(list, std::move(top_rows));
 
+#ifdef _WIN32
+        {
+            std::string json_copy;
+            {
+                std::lock_guard lock(UiState().mutex);
+                json_copy = UiState().local_host_status_json;
+            }
+            if (json_copy.empty() && !host_status_requested_) {
+                host_status_requested_ = true;
+                RefreshLocalHostStatusJob();
+            }
+            const LocalHostSummary hs = ParseLocalHostStatus(json_copy);
+            auto host_heading = ui::MakeHeading("This PC — EmuDEN Streaming & LAN Host");
+            host_heading->pad_top = 14;
+            host_heading->pad_bottom = 4;
+            list->Add(std::move(host_heading));
+
+            std::vector<ui::RowSpec> host_rows;
+            const std::string state_text =
+                hs.running ? std::format("Running (HTTP {}, LAN ROM {})", hs.http_port, hs.rom_port)
+                           : (hs.service_installed ? "Service Installed (Starting...)" : "Stopped");
+            ui::RowSpec status_row = ValueRow(
+                "artemis.local_host.status", "Background Host Status",
+                [state_text] { return state_text; },
+                [] { RefreshLocalHostStatusJob(); });
+            status_row.description =
+                hs.optimal_summary.empty()
+                    ? "Runs in the background on Windows startup to stream Steam Big Picture & share LAN ROMs."
+                    : hs.optimal_summary;
+            host_rows.push_back(std::move(status_row));
+
+            host_rows.push_back(ValueRow(
+                "artemis.local_host.catalog", "Shared on This PC",
+                [sg = hs.steam_games, lr = hs.lan_roms] {
+                    return std::format("{} Steam game{} · {} LAN ROM{}", sg, sg == 1 ? "" : "s", lr,
+                                       lr == 1 ? "" : "s");
+                }));
+
+            if (hs.pending_pair) {
+                const std::filesystem::path dir = Svc().data_dir;
+                ui::RowSpec pin_btn = ActionRow(
+                    "artemis.local_host.approve_pin",
+                    "Approve Incoming Pairing Request (" + hs.pending_client + ")",
+                    [dir] {
+                        ui::TextRequest req;
+                        req.title = "Enter the 4-digit PIN shown on the guest device";
+                        req.placeholder = "0000";
+                        req.max_length = 4;
+                        Svc().stage->AskText(std::move(req), [dir](const std::string& pin) {
+                            const Status st = den::host::SendPinToRunningHost(dir, pin);
+                            Svc().stage->Toast(st.ok ? "Pairing PIN submitted." : ("PIN error: " + st.error), 3.0f);
+                            RefreshLocalHostStatusJob();
+                        });
+                    },
+                    "A nearby EmuDEN device is requesting to pair with this PC.");
+                host_rows.push_back(std::move(pin_btn));
+            }
+
+            if (!hs.running) {
+                const std::filesystem::path dir = Svc().data_dir;
+                host_rows.push_back(ActionRow(
+                    "artemis.local_host.install", "Install & Start Background Service",
+                    [dir] {
+                        const std::filesystem::path exe = FindHostExeSibling();
+                        Svc().jobs->Run("artemis.host_install", [exe, dir](Job&) {
+                            const std::wstring wargs =
+                                std::format(L"--install-service --user-data \"{}\"", dir.wstring());
+                            SHELLEXECUTEINFOW sei{};
+                            sei.cbSize = sizeof(sei);
+                            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+                            sei.lpVerb = L"runas";
+                            sei.lpFile = exe.c_str();
+                            sei.lpParameters = wargs.c_str();
+                            sei.nShow = SW_HIDE;
+                            if (ShellExecuteExW(&sei) && sei.hProcess) {
+                                WaitForSingleObject(sei.hProcess, 10000);
+                                CloseHandle(sei.hProcess);
+                            } else {
+                                std::string mode;
+                                (void)den::host::InstallAndStartHostService(exe, dir, mode);
+                            }
+                            return Status{};
+                        }, [](Job&) {
+                            Svc().stage->Toast("EmuDEN Host service started.", 3.0f);
+                            RefreshLocalHostStatusJob();
+                        });
+                    },
+                    "Registers emuden-host.exe to start automatically on Windows startup with lowest-lag defaults."));
+            } else {
+                const std::filesystem::path dir = Svc().data_dir;
+                host_rows.push_back(ActionRow(
+                    "artemis.local_host.optimize", "Auto-Optimize Host Settings",
+                    [dir] {
+                        (void)den::host::TriggerAutoOptimize(dir);
+                        Svc().stage->Toast("Re-applied optimal GPU & network streaming profile.", 3.0f);
+                        RefreshLocalHostStatusJob();
+                    }));
+                host_rows.push_back(ActionRow(
+                    "artemis.local_host.uninstall", "Stop & Uninstall Background Service",
+                    [dir] {
+                        const std::filesystem::path exe = FindHostExeSibling();
+                        const std::wstring wargs = L"--uninstall-service";
+                        SHELLEXECUTEINFOW sei{};
+                        sei.cbSize = sizeof(sei);
+                        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+                        sei.lpVerb = L"runas";
+                        sei.lpFile = exe.c_str();
+                        sei.lpParameters = wargs.c_str();
+                        sei.nShow = SW_HIDE;
+                        if (ShellExecuteExW(&sei) && sei.hProcess) {
+                            WaitForSingleObject(sei.hProcess, 8000);
+                            CloseHandle(sei.hProcess);
+                        } else {
+                            (void)den::host::UninstallHostService();
+                        }
+                        Svc().stage->Toast("EmuDEN Host service stopped.", 3.0f);
+                        RefreshLocalHostStatusJob();
+                    }));
+            }
+            AddRows(list, std::move(host_rows));
+        }
+#endif
+
         const std::vector<streaming::HostProfile> hosts = artemis::LoadSavedHosts();
         std::vector<streaming::HostProfile> paired_hosts;
         std::vector<streaming::HostProfile> unpaired_hosts;
@@ -328,7 +540,10 @@ public:
             for (const streaming::HostProfile& host : unpaired_hosts) {
                 ui::RowSpec row = ValueRow(
                     "artemis.unpaired." + host.id, host.name, [addr = host.address] { return addr + " · Not paired"; },
-                    [addr = host.address, name = host.name] { StartPairAndAddHost(addr, name); });
+                    [host] {
+                        StartPairAndAddHost(host.address, host.name, host.http_port, host.https_port, host.rom_port,
+                                            host.is_emuden_host);
+                    });
                 row.description = "Select to start the 4-digit PIN pairing handshake with Apollo / Sunshine";
                 unpaired_rows.push_back(std::move(row));
 
@@ -360,10 +575,18 @@ public:
             list->Add(std::move(disc_heading));
             std::vector<ui::RowSpec> disc_rows;
             for (const streaming::DiscoveredHost& d : discovered) {
-                const std::string tag = d.is_apollo ? (d.address + " · Apollo") : d.address;
+                std::string tag = d.address;
+                if (d.is_emuden_host) {
+                    tag += " · EmuDEN Host";
+                } else if (d.is_apollo) {
+                    tag += " · Apollo";
+                }
                 ui::RowSpec row = ValueRow(
                     "artemis.found." + d.address, d.name, [tag] { return tag; },
-                    [addr = d.address, name = d.name] { StartPairAndAddHost(addr, name); });
+                    [d] {
+                        StartPairAndAddHost(d.address, d.name, d.http_port, d.https_port, d.rom_port,
+                                            d.is_emuden_host);
+                    });
                 row.description = "Select to pair with a 4-digit PIN and add as its own tab";
                 disc_rows.push_back(std::move(row));
             }
@@ -412,6 +635,9 @@ public:
 private:
     std::uint64_t revision_ = 0;
     std::uint64_t games_revision_ = 0;
+#ifdef _WIN32
+    bool host_status_requested_ = false;
+#endif
 };
 
 } // namespace

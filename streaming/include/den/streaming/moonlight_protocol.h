@@ -35,6 +35,8 @@ struct DiscoveredHost {
     std::uint16_t https_port = 47984;
     std::string unique_id;
     bool is_apollo = false;
+    bool is_emuden_host = false;
+    std::uint16_t rom_port = 0;
     bool paired = false;
 };
 
@@ -55,6 +57,11 @@ struct ServerInfo {
     bool supports_apollo_virtual_display = false;
     bool virtual_display_capable = false;
     bool virtual_display_driver_ready = false;
+    bool is_emuden_host = false;
+    std::uint16_t rom_port = 0;
+    std::string gpu_name;
+    std::string optimal_summary;
+    int max_fps = 120;
 };
 
 struct PairResponse {
@@ -96,8 +103,10 @@ using PairProgressCallback = std::function<void(int stage, std::string_view stat
 
 // --- mDNS / LAN Discovery -------------------------------------------------------------------
 
-/// Builds a DNS-SD query packet for `_nvstream._tcp.local` (PTR + SRV + A).
+/// Builds a DNS-SD query packet for a service name (default `_nvstream._tcp.local`).
 std::vector<std::uint8_t> BuildMdnsNvStreamQuery(std::uint16_t transaction_id = 0);
+std::vector<std::uint8_t> BuildMdnsServiceQuery(std::string_view service_name,
+                                                std::uint16_t transaction_id = 0);
 
 /// Parses an mDNS response packet and extracts any `_nvstream._tcp.local` hosts found.
 std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8_t> packet);
@@ -198,6 +207,12 @@ Result<PairResult> PairWithHost(const HostProfile& host,
 Result<std::vector<RemoteApp>> FetchAppList(const HostProfile& host,
                                             const ClientIdentity& identity,
                                             const PairingTransport* custom_transport = nullptr);
+
+/// Fetches an app's cover art bytes from `/appasset` over mutual-TLS HTTPS.
+Result<std::vector<std::uint8_t>> FetchAppAsset(const HostProfile& host,
+                                               const ClientIdentity& identity,
+                                               int app_id,
+                                               const PairingTransport* custom_transport = nullptr);
 
 /// Sends `/unpair` cleanup to a host.
 void UnpairHost(const HostProfile& host,

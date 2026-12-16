@@ -296,24 +296,55 @@ JobPtr EngineImpl::RefreshRemoteGames() {
             return Status();
         }
         const std::string id = engine->Active();
-        if (id.empty()) {
+        std::vector<RemoteFile> merged_files;
+        std::set<std::string> seen_paths;
+        std::map<std::string, std::string> lan_host_by_path;
+
+        if (engine->config_.lan_catalog) {
+            for (LanRemoteFile& item : engine->config_.lan_catalog(&engine->stop_)) {
+                const std::string lower = ToLower(item.file.path);
+                if (lower.empty()) {
+                    continue;
+                }
+                lan_host_by_path.try_emplace(lower, item.host_name);
+                if (seen_paths.insert(lower).second) {
+                    merged_files.push_back(std::move(item.file));
+                }
+            }
+        }
+
+        if (!id.empty()) {
+            std::unique_ptr<Provider> provider = engine->MakeProvider(id, &engine->stop_);
+            if (!provider) {
+                if (merged_files.empty()) {
+                    return Status::Fail("The sync plugin is not installed.");
+                }
+            } else {
+                // Listing changes nothing, so it does not wait for a sync run, which can take long
+                // while games go up.
+                Result<std::vector<RemoteFile>> files = provider->List(std::string(GAMES) + "/");
+                if (!files) {
+                    if (merged_files.empty()) {
+                        return files.status();
+                    }
+                } else {
+                    for (RemoteFile& file : files.value()) {
+                        const std::string lower = ToLower(file.path);
+                        if (seen_paths.insert(lower).second) {
+                            merged_files.push_back(std::move(file));
+                        }
+                    }
+                }
+            }
+        } else if (!engine->config_.lan_catalog) {
             return Status::Fail("Choose a sync provider first.");
         }
-        std::unique_ptr<Provider> provider = engine->MakeProvider(id, &engine->stop_);
-        if (!provider) {
-            return Status::Fail("The sync plugin is not installed.");
-        }
-        // Listing changes nothing, so it does not wait for a sync run, which can take long
-        // while games go up.
-        Result<std::vector<RemoteFile>> files = provider->List(std::string(GAMES) + "/");
-        if (!files) {
-            return files.status();
-        }
+
         const std::set<std::string> pc = engine->PcSystems();
         const GameIndex games = engine->Games();
         const fs::path folder = engine->GamesFolder();
         std::map<std::string, std::vector<RemoteFile>> by_system;
-        for (RemoteFile& file : files.value()) {
+        for (RemoteFile& file : merged_files) {
             const std::string lower = ToLower(file.path);
             const std::string system = SystemOf(lower);
             if (CategoryOf(lower) == GAMES && !system.empty() && IsPortablePath(lower) && !IsPcPath(lower, pc)) {
@@ -330,9 +361,19 @@ JobPtr EngineImpl::RefreshRemoteGames() {
                 game.name = PathToUtf8(PathFromUtf8(name).stem());
                 game.paths.push_back(lead.path);
                 game.size = lead.size;
+                if (auto lh = lan_host_by_path.find(ToLower(lead.path)); lh != lan_host_by_path.end()) {
+                    game.on_lan = true;
+                    game.lan_host = lh->second;
+                }
                 for (const RemoteFile* member : members) {
                     game.paths.push_back(member->path);
                     game.size += member->size;
+                    if (!game.on_lan) {
+                        if (auto lh = lan_host_by_path.find(ToLower(member->path)); lh != lan_host_by_path.end()) {
+                            game.on_lan = true;
+                            game.lan_host = lh->second;
+                        }
+                    }
                 }
                 game.present = games.Find(system, game.name) != nullptr ||
                                IsRegularFile(folder / RelAfterCategory(lead.path, system));
@@ -900,8 +941,14 @@ Status EngineImpl::DownloadGameWithProgress(const std::string& provider_id, cons
         }
         systems.insert(sys);
     }
-    std::unique_ptr<Provider> provider = MakeProvider(provider_id, stop_flag);
-    if (!provider) {
+    std::unique_ptr<Provider> provider;
+    auto ensure_provider = [&]() -> Provider* {
+        if (!provider && !provider_id.empty()) {
+            provider = MakeProvider(provider_id, stop_flag);
+        }
+        return provider.get();
+    };
+    if (!config_.lan_download && !ensure_provider()) {
         return Status::Fail("The sync plugin is not installed.");
     }
     YieldGames();
@@ -942,7 +989,7 @@ Status EngineImpl::DownloadGameWithProgress(const std::string& provider_id, cons
         if (on_progress) {
             on_progress(i, paths.size(), path, 0.0, 0.0);
         }
-        const Status got = provider->Get(path, part, [&](double done, double total) {
+        auto forward_progress = [&](double done, double total) {
             {
                 std::lock_guard lock(mutex_);
                 state_.fraction =
@@ -955,7 +1002,26 @@ Status EngineImpl::DownloadGameWithProgress(const std::string& provider_id, cons
             if (on_progress) {
                 on_progress(i, paths.size(), path, done, total);
             }
-        });
+        };
+
+        Status got = Status::Fail("Not available on LAN or cloud.");
+        bool got_from_lan = false;
+        if (config_.lan_download) {
+            const Result<bool> lan_res = config_.lan_download(path, part, stop_flag, forward_progress);
+            if (lan_res.ok() && lan_res.value()) {
+                got = Status{};
+                got_from_lan = true;
+            } else if (!lan_res.ok()) {
+                got = lan_res.status();
+            }
+        }
+        if (!got_from_lan && !cancelled()) {
+            if (Provider* p = ensure_provider()) {
+                got = p->Get(path, part, forward_progress);
+            } else if (got.ok) {
+                got = Status::Fail("The game is not available from LAN hosts.");
+            }
+        }
         if (cancelled()) {
             fs::remove(part, ec);
             {
@@ -972,7 +1038,7 @@ Status EngineImpl::DownloadGameWithProgress(const std::string& provider_id, cons
         }
         if (got.ok && !ec) {
             const std::uint64_t size = fs::file_size(target, ec);
-            {
+            if (!provider_id.empty()) {
                 std::lock_guard files(files_mutex_);
                 Journal journal(SyncDir(provider_id) / "journal.json");
                 journal.entries[path] = {GameHash(size), std::string(), size, Now()};
@@ -999,13 +1065,11 @@ Status EngineImpl::DownloadGameWithProgress(const std::string& provider_id, cons
         state_.current.clear();
         state_.fraction = -1;
         state_.size = 0;
-        if (provider_id == Active()) {
-            for (RemoteGame& g : remote_games_) {
-                if (!g.paths.empty() && std::all_of(g.paths.begin(), g.paths.end(), [&](const std::string& p) {
-                        return std::find(paths.begin(), paths.end(), p) != paths.end();
-                    })) {
-                    g.present = true;
-                }
+        for (RemoteGame& g : remote_games_) {
+            if (!g.paths.empty() && std::all_of(g.paths.begin(), g.paths.end(), [&](const std::string& p) {
+                    return std::find(paths.begin(), paths.end(), p) != paths.end();
+                })) {
+                g.present = true;
             }
         }
     }

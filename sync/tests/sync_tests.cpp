@@ -452,3 +452,82 @@ TEST_CASE("settings changed on both devices merge key by key, without a conflict
     CHECK(a.engine->Conflicts().empty());
     CHECK(b.engine->Conflicts().empty());
 }
+
+TEST_CASE("LAN download fast-path skips cloud provider when host has ROM, falls back otherwise") {
+    Scratch scratch;
+    auto settings = std::make_unique<store::Settings>(scratch.dir / "settings.json");
+    Jobs jobs{1};
+    auto consoles = plugins::CreateHost({scratch.dir, &jobs, settings.get()});
+    Cloud cloud;
+    cloud.files["games/gba/CloudOnly.gba"] = {"CLOUD_ROM_BYTES", 10};
+    cloud.files["games/gba/BothOnLanAndCloud.gba"] = {"CLOUD_COPY", 10};
+
+    int cloud_get_count = 0;
+    int lan_hit_count = 0;
+
+    struct CountingProvider final : Provider {
+        Cloud& cloud;
+        int& gets;
+        CountingProvider(Cloud& c, int& g) : cloud(c), gets(g) {}
+        std::string Id() const override { return "test.cloud"; }
+        Result<std::vector<RemoteFile>> List(const std::string& prefix) override {
+            std::vector<RemoteFile> out;
+            for (const auto& [k, v] : cloud.files) {
+                if (k.starts_with(prefix)) {
+                    out.push_back({k, v.data.size(), v.modified, std::to_string(v.rev)});
+                }
+            }
+            return out;
+        }
+        Status Get(const std::string& path, const fs::path& dst, const Progress& progress) override {
+            ++gets;
+            std::ofstream f(dst, std::ios::binary);
+            f << cloud.files.at(path).data;
+            if (progress) {
+                progress(10, 10);
+            }
+            return {};
+        }
+        Result<std::string> Put(const std::string&, const fs::path&, const std::string&, std::int64_t,
+                                const Progress&) override {
+            return std::string("1");
+        }
+        Status Delete(const std::string&) override { return {}; }
+    };
+
+    EngineConfig cfg;
+    cfg.data_dir = scratch.dir;
+    cfg.jobs = &jobs;
+    cfg.settings = settings.get();
+    cfg.consoles = consoles.get();
+    cfg.device = "Odin";
+    cfg.providers = {{"test.cloud", "Cloud", {"games"}}};
+    cfg.provider_factory = [&](const std::string&) { return std::make_unique<CountingProvider>(cloud, cloud_get_count); };
+    cfg.lan_download = [&](const std::string& portable_path,
+                           const fs::path& dest_part,
+                           const std::atomic<bool>*,
+                           const std::function<void(double, double)>& progress) -> Result<bool> {
+        if (portable_path == "games/gba/BothOnLanAndCloud.gba") {
+            ++lan_hit_count;
+            Write(dest_part, "GIGABIT_LAN_ROM_BYTES");
+            if (progress) {
+                progress(21, 21);
+            }
+            return true;
+        }
+        return false;
+    };
+
+    auto engine = CreateEngine(cfg);
+    settings->SetString("sync.active", "test.cloud");
+    engine->SetGamesFolder(scratch.dir / "games");
+
+    REQUIRE(engine->DownloadGame("test.cloud", {"games/gba/BothOnLanAndCloud.gba"}, nullptr).ok);
+    CHECK(lan_hit_count == 1);
+    CHECK(cloud_get_count == 0);
+    CHECK(Read(scratch.dir / "games" / "gba" / "BothOnLanAndCloud.gba") == "GIGABIT_LAN_ROM_BYTES");
+
+    REQUIRE(engine->DownloadGame("test.cloud", {"games/gba/CloudOnly.gba"}, nullptr).ok);
+    CHECK(cloud_get_count == 1);
+    CHECK(Read(scratch.dir / "games" / "gba" / "CloudOnly.gba") == "CLOUD_ROM_BYTES");
+}

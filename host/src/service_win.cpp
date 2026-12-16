@@ -1,0 +1,531 @@
+// SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "den/host/service_win.h"
+
+#include <windows.h>
+#include <shlobj.h>
+#include <userenv.h>
+#include <wtsapi32.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <string>
+#include <thread>
+
+#include "den/base/files.h"
+#include "den/base/json.h"
+#include "den/base/log.h"
+#include "den/host/host_config.h"
+#include "den/host/host_optimizer.h"
+#include "den/host/host_server.h"
+#include "den/platform/artemis_crypto.h"
+
+namespace den::host {
+
+namespace {
+
+constexpr const wchar_t* kWorkerStopEventName = L"Local\\EmuDENHostWorkerStop";
+constexpr const wchar_t* kWorkerMutexName = L"Local\\EmuDENHostWorkerMutex";
+constexpr const wchar_t* kStartupRegKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr const wchar_t* kStartupRegValue = L"EmuDENHost";
+
+std::atomic<bool> g_console_stop{false};
+
+BOOL WINAPI ConsoleCtrlHandler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+    case CTRL_C_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        g_console_stop.store(true);
+        if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, kWorkerStopEventName)) {
+            SetEvent(ev);
+            CloseHandle(ev);
+        }
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+std::filesystem::path ResolveRoamingAppData(HANDLE token) {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, token, &raw)) && raw) {
+        std::filesystem::path p(raw);
+        CoTaskMemFree(raw);
+        return p;
+    }
+    return {};
+}
+
+bool IsProcessElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD ret = 0;
+    const BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &ret);
+    CloseHandle(token);
+    return ok && elev.TokenIsElevated != 0;
+}
+
+void RunHiddenProcess(const std::wstring& cmd_line) {
+    std::wstring copy = cmd_line;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, copy.data(), nullptr, nullptr, FALSE,
+                       CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 8000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+void EnsureFirewallRules(const std::filesystem::path& exe_path) {
+    const std::wstring wexe = exe_path.wstring();
+    RunHiddenProcess(std::format(
+        L"netsh advfirewall firewall delete rule name=\"EmuDEN Streaming Host\""));
+    RunHiddenProcess(std::format(
+        L"netsh advfirewall firewall add rule name=\"EmuDEN Streaming Host\" dir=in action=allow program=\"{}\" enable=yes profile=any",
+        wexe));
+}
+
+bool LaunchDetachedDaemon(const std::filesystem::path& exe_path, const std::filesystem::path& user_data_dir) {
+    std::wstring cmd = std::format(L"\"{}\" --daemon", exe_path.wstring());
+    if (!user_data_dir.empty()) {
+        cmd += std::format(L" --user-data \"{}\"", user_data_dir.wstring());
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    const DWORD base_flags = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    BOOL started = CreateProcessW(exe_path.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                                  base_flags | CREATE_BREAKAWAY_FROM_JOB,
+                                  nullptr, exe_path.parent_path().c_str(), &si, &pi);
+    if (!started) {
+        started = CreateProcessW(exe_path.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                                 base_flags, nullptr, exe_path.parent_path().c_str(), &si, &pi);
+    }
+    if (!started) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool IsServiceRunningScm() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        return false;
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kHostServiceName, SERVICE_QUERY_STATUS);
+    bool running = false;
+    if (svc) {
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD bytes = 0;
+        if (QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytes)) {
+            running = (ssp.dwCurrentState == SERVICE_RUNNING);
+        }
+        CloseServiceHandle(svc);
+    }
+    CloseServiceHandle(scm);
+    return running;
+}
+
+// --- Session 0 Windows Service Supervisor --------------------------------------------------------
+
+SERVICE_STATUS_HANDLE g_svc_status_handle = nullptr;
+SERVICE_STATUS g_svc_status{};
+HANDLE g_svc_stop_event = nullptr;
+
+void SetScmState(DWORD state, DWORD win32_exit = NO_ERROR, DWORD wait_hint = 0) {
+    if (!g_svc_status_handle) {
+        return;
+    }
+    g_svc_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    g_svc_status.dwCurrentState = state;
+    g_svc_status.dwWin32ExitCode = win32_exit;
+    g_svc_status.dwControlsAccepted = (state == SERVICE_START_PENDING)
+                                          ? 0
+                                          : (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE);
+    g_svc_status.dwWaitHint = wait_hint;
+    SetServiceStatus(g_svc_status_handle, &g_svc_status);
+}
+
+DWORD WINAPI ServiceHandlerEx(DWORD control, DWORD, LPVOID, LPVOID) {
+    switch (control) {
+    case SERVICE_CONTROL_STOP:
+    case SERVICE_CONTROL_SHUTDOWN:
+        SetScmState(SERVICE_STOP_PENDING, NO_ERROR, 6000);
+        if (g_svc_stop_event) {
+            SetEvent(g_svc_stop_event);
+        }
+        return NO_ERROR;
+    case SERVICE_CONTROL_INTERROGATE:
+        return NO_ERROR;
+    default:
+        return NO_ERROR;
+    }
+}
+
+void WINAPI ServiceMain(DWORD, LPWSTR*) {
+    g_svc_status_handle = RegisterServiceCtrlHandlerExW(kHostServiceName, ServiceHandlerEx, nullptr);
+    if (!g_svc_status_handle) {
+        return;
+    }
+    SetScmState(SERVICE_START_PENDING, NO_ERROR, 3000);
+    g_svc_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_svc_stop_event) {
+        SetScmState(SERVICE_STOPPED, GetLastError());
+        return;
+    }
+    SetScmState(SERVICE_RUNNING);
+
+    wchar_t exe_buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    const std::filesystem::path exe_path(exe_buf);
+
+    HANDLE worker_proc = nullptr;
+    DWORD worker_session = 0xFFFFFFFFu;
+
+    auto stop_worker = [&] {
+        if (!worker_proc) {
+            return;
+        }
+        if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Global\\EmuDENHostWorkerStop")) {
+            SetEvent(ev);
+            CloseHandle(ev);
+        }
+        if (WaitForSingleObject(worker_proc, 4500) != WAIT_OBJECT_0) {
+            TerminateProcess(worker_proc, 0);
+        }
+        CloseHandle(worker_proc);
+        worker_proc = nullptr;
+        worker_session = 0xFFFFFFFFu;
+    };
+
+    auto spawn_worker_in_active_session = [&] {
+        const DWORD sid = WTSGetActiveConsoleSessionId();
+        if (sid == 0xFFFFFFFFu) {
+            return;
+        }
+        HANDLE user_tok = nullptr;
+        if (!WTSQueryUserToken(sid, &user_tok)) {
+            return;
+        }
+        HANDLE primary_tok = nullptr;
+        if (!DuplicateTokenEx(user_tok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &primary_tok)) {
+            CloseHandle(user_tok);
+            return;
+        }
+        CloseHandle(user_tok);
+
+        const std::filesystem::path appdata = ResolveRoamingAppData(primary_tok);
+        const std::filesystem::path data_dir = appdata.empty() ? std::filesystem::path{} : (appdata / "EmuDEN");
+        std::wstring cmd = std::format(L"\"{}\" --worker", exe_path.wstring());
+        if (!data_dir.empty()) {
+            cmd += std::format(L" --user-data \"{}\"", data_dir.wstring());
+        }
+
+        LPVOID env = nullptr;
+        CreateEnvironmentBlock(&env, primary_tok, FALSE);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+        if (CreateProcessAsUserW(primary_tok, exe_path.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                                 flags, env, exe_path.parent_path().c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            worker_proc = pi.hProcess;
+            worker_session = sid;
+        }
+        if (env) {
+            DestroyEnvironmentBlock(env);
+        }
+        CloseHandle(primary_tok);
+    };
+
+    while (WaitForSingleObject(g_svc_stop_event, 1500) == WAIT_TIMEOUT) {
+        const DWORD active_sid = WTSGetActiveConsoleSessionId();
+        if (worker_proc) {
+            const DWORD st = WaitForSingleObject(worker_proc, 0);
+            if (st == WAIT_OBJECT_0 || (active_sid != 0xFFFFFFFFu && active_sid != worker_session)) {
+                stop_worker();
+            }
+        }
+        if (!worker_proc) {
+            spawn_worker_in_active_session();
+        }
+    }
+
+    stop_worker();
+    CloseHandle(g_svc_stop_event);
+    g_svc_stop_event = nullptr;
+    SetScmState(SERVICE_STOPPED);
+}
+
+std::uint16_t ReadLocalHttpPortFromStatus(const std::filesystem::path& user_data_dir) {
+    const auto text = ReadTextFile(HostStatusPath(user_data_dir));
+    if (text) {
+        if (const auto json = ParseJson(*text); json && json->kind == JsonValue::Kind::Object) {
+            if (const JsonValue* hp = json->Find("http_port"); hp && hp->kind == JsonValue::Kind::Number) {
+                const int p = static_cast<int>(hp->number);
+                if (p > 0 && p <= 65535) {
+                    return static_cast<std::uint16_t>(p);
+                }
+            }
+        }
+    }
+    const HostConfig cfg = LoadOrCreateHostConfig(user_data_dir);
+    return cfg.preferred_http_port;
+}
+
+} // namespace
+
+std::filesystem::path DefaultUserDataDir() {
+    if (const auto appdata = ResolveRoamingAppData(nullptr); !appdata.empty()) {
+        return appdata / "EmuDEN";
+    }
+    if (const char* env = std::getenv("APPDATA"); env && *env) {
+        return std::filesystem::path(env) / "EmuDEN";
+    }
+    return std::filesystem::current_path() / "user";
+}
+
+int RunServiceSupervisor() {
+    SERVICE_TABLE_ENTRYW table[] = {
+        {const_cast<LPWSTR>(kHostServiceName), ServiceMain},
+        {nullptr, nullptr},
+    };
+    if (!StartServiceCtrlDispatcherW(table)) {
+        return 1;
+    }
+    return 0;
+}
+
+int RunHostWorker(const std::filesystem::path& user_data_dir) {
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, kWorkerMutexName);
+    if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mtx);
+        return 0;
+    }
+
+    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+    HANDLE stop_ev_local = CreateEventW(nullptr, TRUE, FALSE, kWorkerStopEventName);
+    HANDLE stop_ev_global = CreateEventW(nullptr, TRUE, FALSE, L"Global\\EmuDENHostWorkerStop");
+
+    const std::filesystem::path data_dir = user_data_dir.empty() ? DefaultUserDataDir() : user_data_dir;
+    HostServer server(data_dir);
+    if (const Status st = server.Start(); !st.ok) {
+        log::Error("host", "HostServer failed to start: {}", st.error);
+        if (stop_ev_local) CloseHandle(stop_ev_local);
+        if (stop_ev_global) CloseHandle(stop_ev_global);
+        if (mtx) { ReleaseMutex(mtx); CloseHandle(mtx); }
+        return 1;
+    }
+
+    while (!g_console_stop.load()) {
+        if (stop_ev_local && WaitForSingleObject(stop_ev_local, 0) == WAIT_OBJECT_0) {
+            break;
+        }
+        if (stop_ev_global && WaitForSingleObject(stop_ev_global, 0) == WAIT_OBJECT_0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+
+    server.Stop();
+    if (stop_ev_local) CloseHandle(stop_ev_local);
+    if (stop_ev_global) CloseHandle(stop_ev_global);
+    if (mtx) {
+        ReleaseMutex(mtx);
+        CloseHandle(mtx);
+    }
+    return 0;
+}
+
+Status InstallAndStartHostService(const std::filesystem::path& exe_path,
+                                  const std::filesystem::path& user_data_dir,
+                                  std::string& out_mode) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(exe_path, ec)) {
+        return Status::Fail("Host executable not found.");
+    }
+
+    if (IsProcessElevated()) {
+        EnsureFirewallRules(exe_path);
+
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
+        if (scm) {
+            const std::wstring bin_path = std::format(L"\"{}\" --service", exe_path.wstring());
+            SC_HANDLE svc = OpenServiceW(scm, kHostServiceName, SERVICE_ALL_ACCESS);
+            if (!svc) {
+                svc = CreateServiceW(scm, kHostServiceName, kHostServiceDisplayName, SERVICE_ALL_ACCESS,
+                                     SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                     bin_path.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+            } else {
+                ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                     bin_path.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                                     kHostServiceDisplayName);
+            }
+            if (svc) {
+                SERVICE_DESCRIPTIONW desc{};
+                desc.lpDescription = const_cast<LPWSTR>(
+                    L"Runs EmuDEN low-latency PC streaming, Steam Big Picture virtual display capture, and LAN ROM transfer in the background.");
+                ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+
+                SC_ACTION actions[3]{
+                    {SC_ACTION_RESTART, 3000},
+                    {SC_ACTION_RESTART, 5000},
+                    {SC_ACTION_RESTART, 10000},
+                };
+                SERVICE_FAILURE_ACTIONSW sfa{};
+                sfa.dwResetPeriod = 86400;
+                sfa.cActions = 3;
+                sfa.lpsaActions = actions;
+                ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, &sfa);
+
+                // Stop any non-service daemon so Session 0 service owns the worker cleanly.
+                if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, kWorkerStopEventName)) {
+                    SetEvent(ev);
+                    CloseHandle(ev);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                }
+
+                StartServiceW(svc, 0, nullptr);
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                out_mode = "windows_service";
+                return {};
+            }
+            CloseServiceHandle(scm);
+        }
+    }
+
+    // Standard-user fallback: Windows Startup registry entry (HKCU\...\Run\EmuDENHost) + detached daemon.
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kStartupRegKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) ==
+        ERROR_SUCCESS) {
+        std::wstring val = std::format(L"\"{}\" --daemon", exe_path.wstring());
+        if (!user_data_dir.empty()) {
+            val += std::format(L" --user-data \"{}\"", user_data_dir.wstring());
+        }
+        RegSetValueExW(key, kStartupRegValue, 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(val.c_str()),
+                       static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
+        RegCloseKey(key);
+    }
+    if (!LaunchDetachedDaemon(exe_path, user_data_dir)) {
+        return Status::Fail("Failed launching background EmuDEN host daemon.");
+    }
+    out_mode = "user_startup";
+    return {};
+}
+
+Status UninstallHostService() {
+    if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, kWorkerStopEventName)) {
+        SetEvent(ev);
+        CloseHandle(ev);
+    }
+    if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Global\\EmuDENHostWorkerStop")) {
+        SetEvent(ev);
+        CloseHandle(ev);
+    }
+
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupRegKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+        RegDeleteValueW(key, kStartupRegValue);
+        RegCloseKey(key);
+    }
+
+    if (IsProcessElevated()) {
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (scm) {
+            SC_HANDLE svc = OpenServiceW(scm, kHostServiceName, SERVICE_STOP | DELETE | SERVICE_QUERY_STATUS);
+            if (svc) {
+                SERVICE_STATUS ss{};
+                ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                DeleteService(svc);
+                CloseServiceHandle(svc);
+            }
+            CloseServiceHandle(scm);
+        }
+    }
+    return {};
+}
+
+std::string QueryHostStatusJson(const std::filesystem::path& user_data_dir) {
+    const std::filesystem::path dir = user_data_dir.empty() ? DefaultUserDataDir() : user_data_dir;
+    const std::uint16_t port = ReadLocalHttpPortFromStatus(dir);
+    if (port != 0) {
+        const pal::HttpResponse resp = pal::artemis::PlainHttpGet(
+            std::format("http://127.0.0.1:{}/emuden/status", port), 2);
+        if (resp.ok() && !resp.body.empty()) {
+            return resp.body;
+        }
+    }
+    // Live daemon not responding: synthesize offline hardware/config status JSON.
+    const HostConfig cfg = LoadOrCreateHostConfig(dir);
+    const HostHardwareProbe hw = ProbeHostHardware();
+    const HostOptimalProfile opt = ComputeOptimalHostProfile(hw);
+    const JsonValue offline = JsonObject({
+        {"running", JsonBool(false)},
+        {"service_installed", JsonBool(IsServiceRunningScm())},
+        {"host_name", JsonString(cfg.host_name)},
+        {"unique_id", JsonString(cfg.unique_id)},
+        {"http_port", JsonNumber(cfg.preferred_http_port)},
+        {"https_port", JsonNumber(cfg.preferred_https_port)},
+        {"rtsp_port", JsonNumber(cfg.preferred_rtsp_port)},
+        {"rom_port", JsonNumber(cfg.preferred_rom_port)},
+        {"gpu_name", JsonString(hw.gpu_name)},
+        {"virtual_display_ready", JsonBool(hw.virtual_display_ready)},
+        {"optimal_summary", JsonString(opt.summary)},
+    });
+    return WriteJson(offline) + "\n";
+}
+
+Status SendPinToRunningHost(const std::filesystem::path& user_data_dir, const std::string& pin) {
+    const std::filesystem::path dir = user_data_dir.empty() ? DefaultUserDataDir() : user_data_dir;
+    const std::uint16_t port = ReadLocalHttpPortFromStatus(dir);
+    const pal::HttpResponse resp = pal::artemis::PlainHttpGet(
+        std::format("http://127.0.0.1:{}/emuden/pin?pin={}", port, pin), 3);
+    if (!resp.ok()) {
+        return Status::Fail(resp.error.empty() ? "Host rejected pairing PIN." : resp.error);
+    }
+    return {};
+}
+
+Status TriggerAutoOptimize(const std::filesystem::path& user_data_dir) {
+    const std::filesystem::path dir = user_data_dir.empty() ? DefaultUserDataDir() : user_data_dir;
+    const std::uint16_t port = ReadLocalHttpPortFromStatus(dir);
+    const pal::HttpResponse resp = pal::artemis::PlainHttpGet(
+        std::format("http://127.0.0.1:{}/emuden/optimize", port), 3);
+    if (resp.ok()) {
+        return {};
+    }
+    // Offline fallback: update host_config.json directly.
+    HostConfig cfg = LoadOrCreateHostConfig(dir);
+    cfg.auto_optimize = true;
+    const HostHardwareProbe hw = ProbeHostHardware();
+    const HostOptimalProfile opt = ComputeOptimalHostProfile(hw);
+    ApplyOptimalSettingsToConfig(hw, opt, cfg);
+    return SaveHostConfig(dir, cfg);
+}
+
+} // namespace den::host

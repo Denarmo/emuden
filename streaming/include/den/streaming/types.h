@@ -83,6 +83,9 @@ struct RemoteApp {
     int id = 0;
     std::string title;
     bool hdr_supported = false;
+    bool is_steam = false;
+    std::string steam_appid;
+    bool has_cover = false;
 };
 
 struct HostProfile {
@@ -96,6 +99,10 @@ struct HostProfile {
     bool paired = false;
     bool supports_apollo_virtual_display = false;
     bool virtual_display = true;
+    bool is_emuden_host = false;
+    std::uint16_t rom_port = 0;
+    std::string gpu_name;
+    std::string optimal_summary;
     int default_app_id = 0;
     std::string default_app_name = "Desktop";
     std::string client_cert_fingerprint;
@@ -110,6 +117,8 @@ struct PairedPcTab {
     std::string label;
     std::string address;
     bool supports_apollo_virtual_display = false;
+    bool is_emuden_host = false;
+    std::uint16_t rom_port = 0;
     double last_rtt_ms = -1.0;
     std::vector<RemoteApp> apps;
 };

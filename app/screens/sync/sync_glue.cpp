@@ -5,6 +5,7 @@
 #include <chrono>
 #include <format>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <thread>
 
@@ -13,8 +14,12 @@
 #include "den/app/feature_api.h"
 #include "den/app/app.h"
 #include "den/app/registry.h"
+#include "den/base/files.h"
 #include "den/platform/device.h"
+#include "den/platform/net.h"
 #include "den/plugins/feature_host.h"
+#include "den/streaming/lan_rom_client.h"
+#include "den/streaming/types.h"
 #include "den/system/device.h"
 #include "den/system/settings.h"
 #include "den/app/sync_glue.h"
@@ -40,6 +45,72 @@ std::string DeviceName() {
     return !facts.model.empty() ? facts.model : pal::GetCaps().os;
 }
 
+bool IsSelfLanAddress(std::string_view addr_str) {
+    if (addr_str == "127.0.0.1" || addr_str == "::1") {
+        return true;
+    }
+    const auto parsed = pal::net::Address::Parse(std::string(addr_str));
+    if (!parsed) {
+        return false;
+    }
+    for (const pal::net::Interface& iface : pal::net::LocalInterfaces()) {
+        if (iface.ip == parsed->ip) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct LanCatalogCache {
+    std::mutex mutex;
+    std::chrono::steady_clock::time_point fetched_at{};
+    std::vector<streaming::LanRomEntry> entries;
+};
+
+LanCatalogCache& SharedLanCache() {
+    static LanCatalogCache cache;
+    return cache;
+}
+
+std::vector<streaming::LanRomEntry> QueryLanRomEntries(const std::filesystem::path& data_dir,
+                                                       bool allow_cache,
+                                                       const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) {
+        return {};
+    }
+    if (allow_cache) {
+        std::lock_guard lock(SharedLanCache().mutex);
+        if (!SharedLanCache().entries.empty() &&
+            std::chrono::steady_clock::now() - SharedLanCache().fetched_at < std::chrono::seconds(10)) {
+            return SharedLanCache().entries;
+        }
+    }
+
+    const std::vector<streaming::HostProfile> saved = streaming::LoadHostStore(data_dir / "streaming" / "hosts.json");
+    const std::vector<streaming::LanRomHostEndpoint> endpoints = streaming::DiscoverLanRomHosts(saved, 450);
+
+    std::vector<streaming::LanRomEntry> all;
+    for (const streaming::LanRomHostEndpoint& ep : endpoints) {
+        if (cancel && cancel->load()) {
+            break;
+        }
+        if (IsSelfLanAddress(ep.address)) {
+            continue;
+        }
+        if (auto cat = streaming::FetchLanRomCatalog(ep, 1400)) {
+            for (streaming::LanRomEntry& e : *cat) {
+                all.push_back(std::move(e));
+            }
+        }
+    }
+    {
+        std::lock_guard lock(SharedLanCache().mutex);
+        SharedLanCache().entries = all;
+        SharedLanCache().fetched_at = std::chrono::steady_clock::now();
+    }
+    return all;
+}
+
 void Create() {
     Services& svc = Svc();
     sync::EngineConfig config;
@@ -51,6 +122,40 @@ void Create() {
     config.consoles = svc.plugins;
     config.features = FeatureHostSvc();
     config.device = DeviceName();
+    const std::filesystem::path data_dir = svc.data_dir;
+    config.lan_catalog = [data_dir](const std::atomic<bool>* cancel) {
+        std::vector<sync::LanRemoteFile> out;
+        for (const streaming::LanRomEntry& e : QueryLanRomEntries(data_dir, false, cancel)) {
+            sync::LanRemoteFile f;
+            f.file.path = e.path;
+            f.file.size = e.size;
+            f.file.modified = e.mtime;
+            f.host_name = e.host_name;
+            out.push_back(std::move(f));
+        }
+        return out;
+    };
+    config.lan_download = [data_dir](const std::string& portable_path,
+                                     const std::filesystem::path& dest_part,
+                                     const std::atomic<bool>* cancel,
+                                     const std::function<void(double done, double total)>& on_progress)
+        -> Result<bool> {
+        const std::string want = ToLower(portable_path);
+        const std::vector<streaming::LanRomEntry> entries = QueryLanRomEntries(data_dir, true, cancel);
+        for (const streaming::LanRomEntry& e : entries) {
+            if (ToLower(e.path) == want) {
+                streaming::LanRomHostEndpoint ep{e.host_name, e.host_address, e.rom_port};
+                const Status st = streaming::DownloadLanRomFile(ep, e.path, dest_part, cancel, on_progress, 5000);
+                if (st.ok) {
+                    return true;
+                }
+                if (cancel && cancel->load()) {
+                    return st;
+                }
+            }
+        }
+        return false; // Not available on LAN -> fall back cleanly to Google Drive / active sync provider.
+    };
     EngineSlot() = sync::CreateEngine(std::move(config));
     if (plugins::FeatureHost* host = FeatureHostSvc()) {
         host->SetSyncLink(EngineSlot()->Link());

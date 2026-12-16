@@ -86,6 +86,9 @@ public:
     GameSync GameState(const std::string& game_id) const override;
 
     JobPtr RefreshRemoteGames() override;
+    bool HasLanSource() const override {
+        return static_cast<bool>(config_.lan_catalog);
+    }
     std::vector<RemoteGame> RemoteGames() const override;
     JobPtr StartDownload(const RemoteGame& game) override;
     JobPtr StartUploadGame(const std::string& system, const std::filesystem::path& local_file) override;

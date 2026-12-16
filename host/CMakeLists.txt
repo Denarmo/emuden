@@ -1,0 +1,24 @@
+# Native EmuDEN Streaming & LAN ROM Host Service (cross-platform core + Windows host executable)
+
+if(WIN32)
+    den_module(host
+        DEPS den_base den_platform den_net den_streaming den_library den_store
+        PRIVATE_DEPS opus d3d11 dxgi mf mfplat mfuuid mfreadwrite evr avrt winmm
+                     ws2_32 iphlpapi secur32 crypt32 ncrypt wtsapi32 userenv advapi32
+                     shell32 ole32 user32 shlwapi)
+    target_compile_definitions(den_host PUBLIC DEN_HAS_WINDOWS_HOST=1)
+    if(DEN_BUILD_TESTS AND TARGET den_host_tests)
+        target_link_libraries(den_host_tests PRIVATE
+            opus d3d11 dxgi mf mfplat mfuuid mfreadwrite evr avrt winmm
+            ws2_32 iphlpapi secur32 crypt32 ncrypt wtsapi32 userenv advapi32
+            shell32 ole32 user32 shlwapi)
+    endif()
+
+    add_executable(emuden-host "${CMAKE_CURRENT_SOURCE_DIR}/cli/main.cpp")
+    target_link_libraries(emuden-host PRIVATE den_host)
+    den_warnings(emuden-host)
+else()
+    den_module(host
+        DEPS den_base den_platform den_net den_streaming den_library den_store
+        EXCLUDE ".*_win\\.cpp$" ".*host_server\\.cpp$")
+endif()

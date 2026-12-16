@@ -74,7 +74,21 @@ struct RemoteGame {
     std::vector<std::string> paths; // the index file first, then its members
     std::uint64_t size = 0;
     bool present = false;           // this device has it already
+    bool on_lan = false;            // available from an EmuDEN PC host on the local network
+    std::string lan_host;           // friendly name of the LAN host serving this game
 };
+
+struct LanRemoteFile {
+    RemoteFile file;
+    std::string host_name;
+};
+
+using LanCatalogFn = std::function<std::vector<LanRemoteFile>(const std::atomic<bool>* cancel)>;
+using LanDownloadFn = std::function<Result<bool>(
+    const std::string& portable_path,
+    const std::filesystem::path& dest_part,
+    const std::atomic<bool>* cancel,
+    const std::function<void(double done, double total)>& on_progress)>;
 
 /// What the game's details page says about its saves.
 struct GameSync {
@@ -157,6 +171,9 @@ struct EngineConfig {
     std::function<void(const std::map<std::string, library::PlayTotals>&)> set_other_play;
     /// Tests: makes the provider instead of the plugin or the folder store.
     std::function<std::unique_ptr<Provider>(const std::string& id)> provider_factory;
+    /// Optional local-network ROM catalog & streaming transfer hooks (skip cloud download on LAN).
+    LanCatalogFn lan_catalog;
+    LanDownloadFn lan_download;
 };
 
 class Engine {
@@ -217,6 +234,9 @@ public:
 
     /// Lists the active provider's games (a job); RemoteGames() has them when it is done.
     virtual JobPtr RefreshRemoteGames() = 0;
+    virtual bool HasLanSource() const {
+        return false;
+    }
     virtual std::vector<RemoteGame> RemoteGames() const = 0;
     virtual JobPtr StartDownload(const RemoteGame& game) = 0;
     /// Uploads a single local game file into the active provider's `games/<system>/` folder

@@ -12,8 +12,11 @@
 #include <format>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "den/app/app.h"
@@ -46,6 +49,58 @@ std::filesystem::path HostStorePath() {
 
 std::filesystem::path HostShortcutsDir() {
     return StreamingDir() / "shortcuts";
+}
+
+std::filesystem::path HostCoverFile(const streaming::HostProfile& host, int app_id) {
+    return StreamingDir() / "covers" / host.id / (std::to_string(app_id) + ".jpg");
+}
+
+void StartCoverFetchJob(const streaming::HostProfile& host, std::vector<int> missing_app_ids) {
+    static std::mutex mu;
+    static std::set<std::string> inflight;
+    if (missing_app_ids.empty() || !Svc().jobs) {
+        return;
+    }
+    {
+        std::lock_guard lock(mu);
+        if (!inflight.insert(host.id).second) {
+            return;
+        }
+    }
+    const std::filesystem::path dir = StreamingDir();
+    Svc().jobs->Run(
+        "artemis.covers",
+        [host, dir, ids = std::move(missing_app_ids)](Job& job) {
+            auto identity = streaming::LoadOrCreateClientIdentity(dir);
+            if (!identity) {
+                return Status{};
+            }
+            for (const int app_id : ids) {
+                if (job.CancelRequested()) {
+                    break;
+                }
+                const std::filesystem::path dest = dir / "covers" / host.id / (std::to_string(app_id) + ".jpg");
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(dest, ec)) {
+                    continue;
+                }
+                if (auto bytes = streaming::FetchAppAsset(host, *identity, app_id)) {
+                    if (!bytes->empty()) {
+                        std::filesystem::create_directories(dest.parent_path(), ec);
+                        const std::string_view view(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+                        (void)WriteFileAtomic(dest, view);
+                    }
+                }
+            }
+            return Status{};
+        },
+        [host_id = host.id](Job&) {
+            {
+                std::lock_guard lock(mu);
+                inflight.erase(host_id);
+            }
+            RebuildTop();
+        });
 }
 
 streaming::ClientCapabilities LocalClientCaps() {
@@ -291,8 +346,13 @@ std::string HostStatusSummary(const streaming::HostProfile& host) {
     if (host.last_rtt_ms > 0.0) {
         line += std::format("  \xC2\xB7  {:.1f} ms", host.last_rtt_ms);
     }
-    if (host.supports_apollo_virtual_display) {
+    if (host.is_emuden_host) {
+        line += "  \xC2\xB7  EmuDEN Host";
+    } else if (host.supports_apollo_virtual_display) {
         line += "  \xC2\xB7  Apollo Virtual Display";
+    }
+    if (host.rom_port != 0) {
+        line += "  \xC2\xB7  LAN ROMs";
     }
     line += std::format("  \xC2\xB7  {} app{}", host.apps.size(), host.apps.size() == 1 ? "" : "s");
     return line;
@@ -334,6 +394,39 @@ void BuildPairedPcTabContent(
         apps.push_back(std::move(desktop));
     }
 
+    // Queue missing Steam cover downloads asynchronously so box art populates live.
+    std::vector<int> missing_covers;
+    std::error_code ec;
+    for (const streaming::RemoteApp& app : apps) {
+        if (app.has_cover && !std::filesystem::is_regular_file(HostCoverFile(host, app.id), ec)) {
+            missing_covers.push_back(app.id);
+        }
+    }
+    if (!missing_covers.empty()) {
+        StartCoverFetchJob(host, std::move(missing_covers));
+    }
+
+    std::vector<streaming::RemoteApp> general_apps;
+    std::vector<streaming::RemoteApp> steam_apps;
+    for (const streaming::RemoteApp& app : apps) {
+        if (app.is_steam && !app.steam_appid.empty()) {
+            steam_apps.push_back(app);
+        } else {
+            general_apps.push_back(app);
+        }
+    }
+
+    auto app_subtitle = [&](const streaming::RemoteApp& app) {
+        std::string sub = host.name + "  \xC2\xB7  " + host.address;
+        if (app.is_steam) {
+            sub += "  \xC2\xB7  Steam Big Picture · Virtual Display";
+        }
+        if (app.hdr_supported) {
+            sub += "  \xC2\xB7  HDR10";
+        }
+        return sub;
+    };
+
     if (list_view) {
         ui::Node* list = parent->Add(ui::MakeList(6));
         list->id = "paired_pc.apps." + host.id;
@@ -344,15 +437,14 @@ void BuildPairedPcTabContent(
             spec.kind = ui::RowSpec::Kind::Value;
             spec.id = std::format("paired_pc.app.{}.{}", host.id, app.id);
             spec.label = app.title;
-            const std::string badge = app.hdr_supported ? "HDR10 · Stream" : "Stream";
+            const std::string badge = app.is_steam ? (app.hdr_supported ? "Steam · HDR10" : "Steam Big Picture")
+                                                   : (app.hdr_supported ? "HDR10 · Stream" : "Stream");
             spec.value = [badge] { return badge; };
             spec.action = [host, app] { LaunchPairedHostApp(host, app.id, app.title); };
             auto* row = list->Emplace<ui::Row>(std::move(spec));
             row->id = std::format("paired_pc.app.{}.{}", host.id, app.id);
             if (on_focus_info) {
-                row->on_focus = [on_focus_info, host, app] {
-                    on_focus_info(app.title, host.name + "  \xC2\xB7  " + host.address);
-                };
+                row->on_focus = [on_focus_info, app, sub = app_subtitle(app)] { on_focus_info(app.title, sub); };
             }
         }
         return;
@@ -366,29 +458,48 @@ void BuildPairedPcTabContent(
     grid->pad_bottom = 24;
     grid->scroll_margin = 30;
 
-    ui::Node* row = nullptr;
-    int in_row = 0;
-    for (const streaming::RemoteApp& app : apps) {
-        if (!row || in_row == columns) {
-            row = grid->Add(ui::MakeBox(ui::Axis::Row, 18));
-            row->align = ui::Align::Start;
-            in_row = 0;
+    auto append_grid_section = [&](const std::string& heading, const std::vector<streaming::RemoteApp>& section_apps) {
+        if (section_apps.empty()) {
+            return;
         }
-        auto* tile = row->Emplace<ui::Tile>(app.title, std::string(), GRID_COVER_W, GRID_COVER_H);
-        tile->id = std::format("paired_pc.app.{}.{}", host.id, app.id);
-        tile->badge = app.hdr_supported ? "HDR" : (host.supports_apollo_virtual_display ? "Apollo" : "PC");
-        tile->on_activate = [host, app] { LaunchPairedHostApp(host, app.id, app.title); };
-        if (on_focus_info) {
-            tile->on_focus = [on_focus_info, host, app] {
-                std::string sub = host.name + "  \xC2\xB7  " + host.address;
-                if (app.hdr_supported) {
-                    sub += "  \xC2\xB7  HDR10";
-                }
-                on_focus_info(app.title, sub);
-            };
+        if (!heading.empty()) {
+            auto* h = grid->Emplace<ui::Label>(heading);
+            h->pad_top = 10;
+            h->pad_bottom = 2;
         }
-        ++in_row;
-    }
+        ui::Node* row = nullptr;
+        int in_row = 0;
+        for (const streaming::RemoteApp& app : section_apps) {
+            if (!row || in_row == columns) {
+                row = grid->Add(ui::MakeBox(ui::Axis::Row, 18));
+                row->align = ui::Align::Start;
+                in_row = 0;
+            }
+            std::string cover_path;
+            const std::filesystem::path cf = HostCoverFile(host, app.id);
+            if (std::filesystem::is_regular_file(cf, ec)) {
+                cover_path = PathToUtf8(cf);
+            }
+            auto* tile = row->Emplace<ui::Tile>(app.title, std::move(cover_path), GRID_COVER_W, GRID_COVER_H);
+            tile->id = std::format("paired_pc.app.{}.{}", host.id, app.id);
+            if (app.is_steam) {
+                tile->badge = app.hdr_supported ? "Steam · HDR" : "Steam";
+            } else {
+                tile->badge = app.hdr_supported
+                                  ? "HDR"
+                                  : (host.is_emuden_host ? "EmuDEN"
+                                                         : (host.supports_apollo_virtual_display ? "Apollo" : "PC"));
+            }
+            tile->on_activate = [host, app] { LaunchPairedHostApp(host, app.id, app.title); };
+            if (on_focus_info) {
+                tile->on_focus = [on_focus_info, app, sub = app_subtitle(app)] { on_focus_info(app.title, sub); };
+            }
+            ++in_row;
+        }
+    };
+
+    append_grid_section(steam_apps.empty() ? std::string() : std::string("Streaming Desktop & Apps"), general_apps);
+    append_grid_section("Steam Library (Big Picture on Virtual Display)", steam_apps);
 }
 
 } // namespace artemis

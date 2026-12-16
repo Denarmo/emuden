@@ -32,6 +32,9 @@ JsonValue HostToJson(const HostProfile& host) {
             {"id", JsonNumber(app.id)},
             {"title", JsonString(app.title)},
             {"hdr_supported", JsonBool(app.hdr_supported)},
+            {"is_steam", JsonBool(app.is_steam)},
+            {"steam_appid", JsonString(app.steam_appid)},
+            {"has_cover", JsonBool(app.has_cover)},
         }));
     }
     return JsonObject({
@@ -45,6 +48,10 @@ JsonValue HostToJson(const HostProfile& host) {
         {"paired", JsonBool(host.paired)},
         {"supports_apollo_virtual_display", JsonBool(host.supports_apollo_virtual_display)},
         {"virtual_display", JsonBool(host.virtual_display)},
+        {"is_emuden_host", JsonBool(host.is_emuden_host)},
+        {"rom_port", JsonNumber(host.rom_port)},
+        {"gpu_name", JsonString(host.gpu_name)},
+        {"optimal_summary", JsonString(host.optimal_summary)},
         {"app_id", JsonNumber(host.default_app_id)},
         {"app_name", JsonString(host.default_app_name)},
         {"client_cert_fingerprint", JsonString(host.client_cert_fingerprint)},
@@ -84,6 +91,11 @@ Result<HostProfile> HostFromJson(const JsonValue& obj) {
     host.paired = BoolField(obj, "paired", false);
     host.supports_apollo_virtual_display = BoolField(obj, "supports_apollo_virtual_display", false);
     host.virtual_display = BoolField(obj, "virtual_display", true);
+    host.is_emuden_host = BoolField(obj, "is_emuden_host", false);
+    const int rom_port = static_cast<int>(NumberField(obj, "rom_port", 0.0));
+    host.rom_port = (rom_port > 0 && rom_port <= 65535) ? static_cast<std::uint16_t>(rom_port) : 0;
+    host.gpu_name = Trim(obj.String("gpu_name"));
+    host.optimal_summary = Trim(obj.String("optimal_summary"));
     host.default_app_id = static_cast<int>(NumberField(obj, "app_id", 0.0));
     host.default_app_name = Trim(obj.String("app_name"));
     if (host.default_app_name.empty()) {
@@ -102,6 +114,9 @@ Result<HostProfile> HostFromJson(const JsonValue& obj) {
             app.id = static_cast<int>(NumberField(entry, "id", 0.0));
             app.title = Trim(entry.String("title"));
             app.hdr_supported = BoolField(entry, "hdr_supported", false);
+            app.is_steam = BoolField(entry, "is_steam", false);
+            app.steam_appid = Trim(entry.String("steam_appid"));
+            app.has_cover = BoolField(entry, "has_cover", false);
             if (app.id != 0 && !app.title.empty()) {
                 host.apps.push_back(std::move(app));
             }
@@ -384,6 +399,8 @@ std::vector<PairedPcTab> BuildPairedPcTabs(const std::vector<HostProfile>& hosts
         tab.label = !host.name.empty() ? host.name : host.address;
         tab.address = host.address;
         tab.supports_apollo_virtual_display = host.supports_apollo_virtual_display;
+        tab.is_emuden_host = host.is_emuden_host;
+        tab.rom_port = host.rom_port;
         tab.last_rtt_ms = host.last_rtt_ms;
         tab.apps = host.apps;
         tabs.push_back(std::move(tab));

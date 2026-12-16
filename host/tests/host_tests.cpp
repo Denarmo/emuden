@@ -1,0 +1,344 @@
+// SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <thread>
+#include <vector>
+
+#include "den/base/files.h"
+#include "den/base/json.h"
+#include "den/host/host_config.h"
+#include "den/host/host_optimizer.h"
+#include "den/host/host_protocol.h"
+#include "den/host/lan_rom_server.h"
+#include "den/host/pairing_store.h"
+#include "den/host/steam_catalog.h"
+#include "den/store/document.h"
+#include "den/streaming/fec.h"
+#include "den/streaming/lan_rom_client.h"
+#include "den/streaming/moonlight_protocol.h"
+#include "den/streaming/stream_session.h"
+
+#ifdef _WIN32
+#include "den/host/tls_server_win.h"
+#endif
+
+using namespace den;
+using namespace den::host;
+
+namespace {
+
+struct TempDir {
+    std::filesystem::path dir;
+    TempDir() {
+        static std::atomic<int> seq{0};
+        dir = std::filesystem::temp_directory_path() /
+              ("den-host-test-" + std::to_string(std::rand()) + "-" + std::to_string(seq++));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+} // namespace
+
+TEST_CASE("host optimizer picks lowest latency and highest visual quality for GPU and NIC") {
+    HostHardwareProbe rtx_lan;
+    rtx_lan.gpu_name = "NVIDIA GeForce RTX 5070";
+    rtx_lan.gpu_vram_mb = 12288;
+    rtx_lan.hw_av1 = true;
+    rtx_lan.hw_hevc = true;
+    rtx_lan.hw_h264 = true;
+    rtx_lan.link_speed_mbps = 2500;
+    rtx_lan.is_ethernet = true;
+    rtx_lan.virtual_display_ready = true;
+
+    const HostOptimalProfile opt1 = ComputeOptimalHostProfile(rtx_lan);
+    CHECK(opt1.preferred_codec == streaming::Codec::Av1);
+    CHECK(opt1.max_bitrate_kbps == 150000);
+    CHECK(opt1.max_fps == 120);
+    CHECK(opt1.b_frames == 0);
+    CHECK(opt1.low_latency_mode);
+    CHECK(opt1.fec_percentage == 10);
+
+    HostHardwareProbe laptop_wifi;
+    laptop_wifi.gpu_name = "Radeon iGPU";
+    laptop_wifi.gpu_vram_mb = 2048;
+    laptop_wifi.hw_av1 = false;
+    laptop_wifi.hw_hevc = true;
+    laptop_wifi.hw_h264 = true;
+    laptop_wifi.link_speed_mbps = 500;
+    laptop_wifi.is_ethernet = false;
+
+    const HostOptimalProfile opt2 = ComputeOptimalHostProfile(laptop_wifi);
+    CHECK(opt2.preferred_codec == streaming::Codec::Hevc);
+    CHECK(opt2.max_bitrate_kbps == 65000);
+    CHECK(opt2.max_fps == 90);
+    CHECK(opt2.fec_percentage == 20);
+}
+
+TEST_CASE("steam catalog and serverinfo XML round-trip cleanly through client parsers") {
+    TempDir tmp;
+    const std::filesystem::path steam_root = tmp.dir / "Steam";
+    const std::filesystem::path steamapps = steam_root / "steamapps";
+    const std::filesystem::path libcache = steam_root / "appcache" / "librarycache";
+    std::filesystem::create_directories(steamapps);
+    std::filesystem::create_directories(libcache);
+
+    WriteFileAtomic(steamapps / "libraryfolders.vdf",
+                    "\"libraryfolders\"\n{\n  \"0\"\n  {\n    \"path\" \"" +
+                        PathToUtf8(steam_root) + "\"\n  }\n}\n");
+    WriteFileAtomic(steamapps / "appmanifest_1245620.acf",
+                    "\"AppState\"\n{\n  \"appid\" \"1245620\"\n  \"name\" \"ELDEN RING\"\n"
+                    "  \"StateFlags\" \"4\"\n  \"installdir\" \"ELDEN RING\"\n}\n");
+    WriteFileAtomic(libcache / "1245620_library_600x900.jpg", "FAKE_JPEG_DATA");
+
+    const std::vector<HostAppEntry> catalog = BuildHostAppCatalog(steam_root, true);
+    REQUIRE(catalog.size() >= 3);
+    CHECK(catalog[0].title == "Desktop");
+    CHECK(catalog[1].title == "Steam Big Picture");
+    CHECK(catalog[1].is_big_picture);
+    CHECK(catalog[2].title == "ELDEN RING");
+    CHECK(catalog[2].steam_appid == "1245620");
+    CHECK_FALSE(catalog[2].cover_path.empty());
+    CHECK(BuildBigPictureLaunchUri(catalog[2]) == "steam://rungameid/1245620");
+
+    const std::string xml = FormatAppListXml(catalog);
+    auto parsed_apps = streaming::ParseAppListXml(xml);
+    REQUIRE(parsed_apps.ok());
+    REQUIRE(parsed_apps->size() == catalog.size());
+    CHECK((*parsed_apps)[2].is_steam);
+    CHECK((*parsed_apps)[2].steam_appid == "1245620");
+    CHECK((*parsed_apps)[2].has_cover);
+
+    ServerInfoParams sip;
+    sip.hostname = "LivingRoomPC";
+    sip.unique_id = "host-uuid-123";
+    sip.https_port = 47964;
+    sip.rom_port = 47970;
+    sip.hw_av1 = true;
+    sip.hw_hevc = true;
+    sip.hdr = true;
+    sip.virtual_display_capable = true;
+    sip.gpu_name = "RTX 5070";
+    sip.optimal_summary = "Optimal";
+    sip.max_fps = 120;
+
+    auto parsed_info = streaming::ParseServerInfoXml(BuildServerInfoXml(sip));
+    REQUIRE(parsed_info.ok());
+    CHECK(parsed_info->is_emuden_host);
+    CHECK(parsed_info->rom_port == 47970);
+    CHECK(parsed_info->https_port == 47964);
+    CHECK(parsed_info->supports_av1);
+    CHECK(parsed_info->supports_hevc);
+    CHECK(parsed_info->supports_apollo_virtual_display);
+    CHECK(parsed_info->gpu_name == "RTX 5070");
+}
+
+TEST_CASE("mDNS, RTSP ANNOUNCE SDP, and ENet handshake builders match client parsers") {
+    const std::uint32_t ip = (192u << 24) | (168u << 16) | (1u << 8) | 50u;
+    const auto mdns = BuildHostMdnsAnnouncement("GameBox", ip, 47969, 47964, 47970, true, 0x1234);
+    const auto hosts = streaming::ParseMdnsNvStreamResponse(mdns);
+    REQUIRE(hosts.size() == 2);
+    CHECK(hosts[0].is_emuden_host);
+    CHECK(hosts[0].http_port == 47969);
+    CHECK(hosts[0].https_port == 47964);
+    CHECK(hosts[0].rom_port == 47970);
+
+    streaming::ResolvedStreamProfile prof;
+    prof.width = 2560;
+    prof.height = 1440;
+    prof.fps = 120;
+    prof.codec = streaming::Codec::Av1;
+    prof.bitrate_kbps = 90000;
+    prof.fec_percentage = 12;
+    prof.hdr = true;
+    const std::string sdp = streaming::BuildArtemisSdp(prof, "192.168.1.50");
+    const RtspAnnounceParams parsed_sdp = ParseAnnounceSdp(sdp);
+    CHECK(parsed_sdp.width == 2560);
+    CHECK(parsed_sdp.height == 1440);
+    CHECK(parsed_sdp.fps == 120);
+    CHECK(parsed_sdp.codec == streaming::Codec::Av1);
+    CHECK(parsed_sdp.bitrate_kbps == 90000);
+    CHECK(parsed_sdp.fec_percentage == 12);
+    CHECK(parsed_sdp.hdr);
+
+    const auto vc = BuildEnetVerifyConnectReply(7, 1, 2, 1, 500, 0xCAFEBABEu);
+    streaming::EnetVerifyConnectInfo info{};
+    REQUIRE(streaming::ParseEnetVerifyConnect(vc, info));
+    CHECK(info.server_peer_id == 7);
+    CHECK(info.outgoing_session_id == 2);
+    CHECK(info.connect_id == 0xCAFEBABEu);
+}
+
+TEST_CASE("LAN ROM server and streaming client transfer ROMs cleanly and block traversal") {
+    TempDir tmp;
+    const std::filesystem::path data_dir = tmp.dir / "host_data";
+    const std::filesystem::path roms_dir = tmp.dir / "roms";
+    std::filesystem::create_directories(data_dir);
+    std::filesystem::create_directories(roms_dir);
+
+    std::vector<std::uint8_t> rom_bytes(600u * 1024u);
+    for (std::size_t i = 0; i < rom_bytes.size(); ++i) {
+        rom_bytes[i] = static_cast<std::uint8_t>((i * 131u + 7u) & 0xFFu);
+    }
+    const std::filesystem::path rom_path = roms_dir / "Metroid Zero Mission.gba";
+    REQUIRE(WriteFileAtomic(rom_path,
+                            std::string_view(reinterpret_cast<const char*>(rom_bytes.data()), rom_bytes.size())));
+    const std::filesystem::path secret_path = roms_dir / "secret.bin";
+    REQUIRE(WriteFileAtomic(secret_path, "PC_SHOULD_NEVER_SERVE"));
+
+    // Write cache.json containing both a valid GBA ROM and a Steam app that must be excluded.
+    JsonValue entries = JsonArray();
+    entries.items.push_back(JsonObject({
+        {"id", JsonString("gba:01")},
+        {"name", JsonString("Metroid Zero Mission")},
+        {"system", JsonString("gba")},
+        {"path", JsonString(PathToUtf8(rom_path))},
+        {"size", JsonNumber(static_cast<double>(rom_bytes.size()))},
+    }));
+    entries.items.push_back(JsonObject({
+        {"id", JsonString("steam:99")},
+        {"name", JsonString("Secret")},
+        {"system", JsonString("steam")},
+        {"path", JsonString(PathToUtf8(secret_path))},
+        {"size", JsonNumber(21)},
+    }));
+    REQUIRE(store::SaveDocument(data_dir / "cache.json", 1, JsonObject({{"entries", std::move(entries)}})));
+
+    LanRomServer srv(data_dir, "TestHost", "uid-1");
+    REQUIRE(srv.Start(0).ok);
+    const std::uint16_t port = srv.Port();
+    REQUIRE(port != 0);
+
+    const streaming::LanRomHostEndpoint ep{"TestHost", "127.0.0.1", port};
+    auto catalog = streaming::FetchLanRomCatalog(ep, 2000);
+    REQUIRE(catalog.ok());
+    REQUIRE(catalog->size() == 1);
+    CHECK((*catalog)[0].system == "gba");
+    CHECK((*catalog)[0].path == "games/gba/Metroid Zero Mission.gba");
+    CHECK((*catalog)[0].size == rom_bytes.size());
+
+    // Download full ROM via LAN client with pre-seeded partial file (tests Range resume too!)
+    const std::filesystem::path dl_part = tmp.dir / "download.gba.part";
+    REQUIRE(WriteFileAtomic(dl_part, std::string_view(reinterpret_cast<const char*>(rom_bytes.data()), 10000)));
+
+    double last_done = 0.0;
+    const Status dl_st = streaming::DownloadLanRomFile(
+        ep,
+        (*catalog)[0].path,
+        dl_part,
+        nullptr,
+        [&](double done, double) { last_done = done; },
+        2000);
+    REQUIRE(dl_st.ok);
+    CHECK(last_done == static_cast<double>(rom_bytes.size()));
+
+    const auto got_bytes = ReadBinaryFile(dl_part);
+    REQUIRE(got_bytes.has_value());
+    CHECK(*got_bytes == rom_bytes);
+
+    // Path traversal attempt must fail with HTTP 403/404.
+    const std::filesystem::path bad_part = tmp.dir / "bad.part";
+    const Status bad_st = streaming::DownloadLanRomFile(ep, "../../secret.bin", bad_part, nullptr, {}, 2000);
+    CHECK_FALSE(bad_st.ok);
+
+    srv.Stop();
+}
+
+#ifdef _WIN32
+TEST_CASE("Windows pairing store and SChannel TLS server complete 5-stage pairing with PairWithHost") {
+    TempDir tmp;
+    const std::filesystem::path host_dir = tmp.dir / "host";
+    PairingStore store(host_dir);
+    REQUIRE(store.Initialize().ok);
+
+    WinHttpServer http_srv;
+    WinHttpServer https_srv;
+
+    std::uint16_t https_port = 0;
+    const Status https_st = https_srv.Start(
+        0, true, store.Identity().cert_pem, store.Identity().key_pem,
+        [&](const HttpServerRequest& req) -> HttpServerResponse {
+            const auto params = ParseQueryString(req.query);
+            if (req.path == "/pair") {
+                return HttpServerResponse::Text(
+                    200, "application/xml", store.HandlePairRequest(params, req.client_address, true, false));
+            }
+            if (req.path == "/applist") {
+                const auto cat = BuildHostAppCatalog(std::nullopt, false);
+                return HttpServerResponse::Text(200, "application/xml", FormatAppListXml(cat));
+            }
+            return HttpServerResponse::Text(404, "text/plain", "not found");
+        });
+    INFO("https_srv.Start error: " << https_st.error);
+    REQUIRE(https_st.ok);
+    https_port = https_srv.Port();
+    REQUIRE(https_port != 0);
+
+    REQUIRE(http_srv.Start(
+        0, false, {}, {},
+        [&](const HttpServerRequest& req) -> HttpServerResponse {
+            const auto params = ParseQueryString(req.query);
+            if (req.path == "/serverinfo") {
+                ServerInfoParams p;
+                p.hostname = "LoopbackHost";
+                p.unique_id = "host-1";
+                p.https_port = https_port;
+                p.rom_port = 47970;
+                p.virtual_display_capable = true;
+                return HttpServerResponse::Text(200, "application/xml", BuildServerInfoXml(p));
+            }
+            if (req.path == "/pair") {
+                return HttpServerResponse::Text(
+                    200, "application/xml", store.HandlePairRequest(params, req.client_address, false, false));
+            }
+            return HttpServerResponse::Text(404, "text/plain", "not found");
+        }).ok);
+    const std::uint16_t http_port = http_srv.Port();
+    REQUIRE(http_port != 0);
+
+    auto identity = streaming::LoadOrCreateClientIdentity(tmp.dir / "client");
+    REQUIRE(identity.ok());
+
+    streaming::HostProfile target;
+    target.id = "loop";
+    target.name = "LoopbackHost";
+    target.address = "127.0.0.1";
+    target.http_port = http_port;
+    target.https_port = https_port;
+
+    const std::string test_pin = "4242";
+    std::thread pin_thread([&] {
+        for (int i = 0; i < 60; ++i) {
+            if (store.PendingStatus().active) {
+                (void)store.SubmitPin(test_pin);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    });
+
+    auto pair_res = streaming::PairWithHost(target, *identity, test_pin);
+    pin_thread.join();
+    REQUIRE(pair_res.ok());
+    CHECK(pair_res->host.paired);
+    CHECK(pair_res->host.is_emuden_host);
+    CHECK(pair_res->host.rom_port == 47970);
+    CHECK_FALSE(pair_res->apps.empty());
+    CHECK(pair_res->apps.front().title == "Desktop");
+
+    http_srv.Stop();
+    https_srv.Stop();
+}
+#endif

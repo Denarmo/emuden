@@ -1,0 +1,1178 @@
+// SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "den/host/host_server.h"
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <bcrypt.h>
+#include <iphlpapi.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <mutex>
+#include <optional>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include "den/base/files.h"
+#include "den/base/json.h"
+#include "den/base/log.h"
+#include "den/host/audio_capture_win.h"
+#include "den/host/host_protocol.h"
+#include "den/host/input_inject_win.h"
+#include "den/host/lan_rom_server.h"
+#include "den/host/pairing_store.h"
+#include "den/host/steam_catalog.h"
+#include "den/host/tls_server_win.h"
+#include "den/host/video_capture_win.h"
+#include "den/host/virtual_display_win.h"
+#include "den/library/steam.h"
+#include "den/platform/net.h"
+#include "den/streaming/moonlight_protocol.h"
+
+#ifndef NT_SUCCESS
+#define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+#endif
+
+namespace den::host {
+
+namespace {
+
+std::uint16_t MonotonicMs16() {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    return static_cast<std::uint16_t>(ms & 0xFFFF);
+}
+
+std::uint32_t ReadBe32(const std::uint8_t* p) {
+    return (static_cast<std::uint32_t>(p[0]) << 24) |
+           (static_cast<std::uint32_t>(p[1]) << 16) |
+           (static_cast<std::uint32_t>(p[2]) << 8) |
+           static_cast<std::uint32_t>(p[3]);
+}
+
+std::uint16_t ReadBe16(const std::uint8_t* p) {
+    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(p[0]) << 8) | p[1]);
+}
+
+std::uint16_t ReadLe16(const std::uint8_t* p) {
+    return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8));
+}
+
+std::uint32_t ReadLe32(const std::uint8_t* p) {
+    return static_cast<std::uint32_t>(p[0]) |
+           (static_cast<std::uint32_t>(p[1]) << 8) |
+           (static_cast<std::uint32_t>(p[2]) << 16) |
+           (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+bool Aes128GcmDecrypt(std::span<const std::uint8_t> key16,
+                      std::span<const std::uint8_t> iv,
+                      std::span<const std::uint8_t> tag16,
+                      std::span<const std::uint8_t> ciphertext,
+                      std::vector<std::uint8_t>& plaintext) {
+    if (key16.size() != 16 || iv.size() != 12 || tag16.size() != 16) {
+        return false;
+    }
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    if (!NT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0))) {
+        return false;
+    }
+    if (!NT_SUCCESS(BCryptSetProperty(alg, BCRYPT_CHAINING_MODE,
+                                      reinterpret_cast<PUCHAR>(const_cast<wchar_t*>(BCRYPT_CHAIN_MODE_GCM)),
+                                      sizeof(BCRYPT_CHAIN_MODE_GCM), 0))) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        return false;
+    }
+    BCRYPT_KEY_HANDLE hkey = nullptr;
+    if (!NT_SUCCESS(BCryptGenerateSymmetricKey(alg, &hkey, nullptr, 0,
+                                               const_cast<PUCHAR>(key16.data()), 16, 0))) {
+        BCryptCloseAlgorithmProvider(alg, 0);
+        return false;
+    }
+    BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = const_cast<PUCHAR>(iv.data());
+    info.cbNonce = static_cast<ULONG>(iv.size());
+    info.pbTag = const_cast<PUCHAR>(tag16.data());
+    info.cbTag = static_cast<ULONG>(tag16.size());
+
+    plaintext.resize(ciphertext.size());
+    ULONG out_len = 0;
+    const NTSTATUS st = BCryptDecrypt(hkey,
+                                      const_cast<PUCHAR>(ciphertext.data()),
+                                      static_cast<ULONG>(ciphertext.size()),
+                                      &info,
+                                      nullptr,
+                                      0,
+                                      plaintext.empty() ? nullptr : plaintext.data(),
+                                      static_cast<ULONG>(plaintext.size()),
+                                      &out_len,
+                                      0);
+    BCryptDestroyKey(hkey);
+    BCryptCloseAlgorithmProvider(alg, 0);
+    if (!NT_SUCCESS(st)) {
+        return false;
+    }
+    plaintext.resize(out_len);
+    return true;
+}
+
+std::string DetectPrimaryLanIpAndMac(std::string& out_mac, std::uint32_t& out_ip_host_order) {
+    out_mac = "02:00:00:00:00:01";
+    out_ip_host_order = 0x7F000001u;
+    const std::vector<pal::net::Interface> ifaces = pal::net::LocalInterfaces();
+    if (!ifaces.empty()) {
+        out_ip_host_order = ifaces.front().ip;
+    }
+    ULONG size = 16384;
+    std::vector<std::uint8_t> buf(size);
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST, nullptr, addrs, &size) == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(size);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+        GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST, nullptr, addrs, &size);
+    }
+    for (const IP_ADAPTER_ADDRESSES* cur = addrs; cur != nullptr; cur = cur->Next) {
+        if (cur->OperStatus != IfOperStatusUp || cur->PhysicalAddressLength != 6) {
+            continue;
+        }
+        for (const auto* u = cur->FirstUnicastAddress; u != nullptr; u = u->Next) {
+            if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET) {
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+                const std::uint32_t ip = ntohl(sin->sin_addr.s_addr);
+                if (ip == out_ip_host_order || out_ip_host_order == 0x7F000001u) {
+                    out_ip_host_order = ip;
+                    out_mac = std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                                          cur->PhysicalAddress[0], cur->PhysicalAddress[1],
+                                          cur->PhysicalAddress[2], cur->PhysicalAddress[3],
+                                          cur->PhysicalAddress[4], cur->PhysicalAddress[5]);
+                    break;
+                }
+            }
+        }
+    }
+    return pal::net::Address{out_ip_host_order, 0}.ToString();
+}
+
+bool IsLocalhostIp(std::string_view ip) {
+    return ip == "127.0.0.1" || ip == "::1";
+}
+
+bool SendAllTcp(SOCKET s, const void* data, std::size_t len) {
+    const auto* p = static_cast<const char*>(data);
+    std::size_t off = 0;
+    while (off < len) {
+        const int n = send(s, p + off, static_cast<int>(len - off), 0);
+        if (n <= 0) {
+            return false;
+        }
+        off += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+} // namespace
+
+struct HostServer::Impl {
+    std::filesystem::path user_data_dir;
+    HostConfig config;
+    HostHardwareProbe hw_probe;
+    HostOptimalProfile optimal;
+
+    std::unique_ptr<PairingStore> pairing;
+    std::unique_ptr<VirtualDisplayManager> vdisplay;
+    std::unique_ptr<LanRomServer> rom_server;
+    std::unique_ptr<WinHttpServer> http_srv;
+    std::unique_ptr<WinHttpServer> https_srv;
+
+    std::optional<std::filesystem::path> steam_root;
+    mutable std::mutex catalog_mutex;
+    std::vector<HostAppEntry> app_catalog;
+
+    std::atomic<bool> stop_requested{false};
+    SOCKET rtsp_sock = INVALID_SOCKET;
+    std::thread rtsp_thread;
+    std::thread mdns_thread;
+    std::thread watchdog_thread;
+
+    // Active streaming session state
+    struct ActiveSession {
+        int app_id = 0;
+        HostAppEntry app;
+        bool is_steam_launch = false;
+        bool active = false;
+        int width = 1920;
+        int height = 1080;
+        int fps = 60;
+        streaming::Codec codec = streaming::Codec::Hevc;
+        int bitrate_kbps = 50000;
+        int fec_percentage = 15;
+        int audio_channels = 2;
+        bool hdr = false;
+        bool use_virtual_display = true;
+        std::array<std::uint8_t, 16> ri_key{};
+        std::uint32_t ri_key_id = 0;
+        std::uint32_t connect_data = 0;
+        std::string rtsp_session_id;
+        std::string client_ip;
+        std::chrono::steady_clock::time_point last_activity;
+
+        SOCKET enet_sock = INVALID_SOCKET;
+        std::uint16_t enet_port = 0;
+        std::thread enet_thread;
+        std::unique_ptr<VideoCapturePipeline> video;
+        std::unique_ptr<AudioCapturePipeline> audio;
+        std::unique_ptr<WinInputInjector> input;
+    };
+
+    std::mutex session_mutex;
+    std::unique_ptr<ActiveSession> session;
+
+    std::string local_ip = "127.0.0.1";
+    std::string local_mac = "02:00:00:00:00:01";
+    std::uint32_t local_ip_host = 0x7F000001u;
+
+    std::uint16_t active_http_port = 0;
+    std::uint16_t active_https_port = 0;
+    std::uint16_t active_rtsp_port = 0;
+    std::uint16_t active_rom_port = 0;
+
+    explicit Impl(std::filesystem::path dir) : user_data_dir(std::move(dir)) {}
+
+    ~Impl() {
+        StopAll();
+    }
+
+    void RefreshAppCatalog() {
+        steam_root = library::steam::FindRoot();
+        std::vector<HostAppEntry> apps = BuildHostAppCatalog(steam_root, config.expose_steam_library);
+        std::lock_guard lock(catalog_mutex);
+        app_catalog = std::move(apps);
+    }
+
+    std::vector<HostAppEntry> AppCatalogSnapshot() const {
+        std::lock_guard lock(catalog_mutex);
+        return app_catalog;
+    }
+
+    void EndActiveStreamSession() {
+        std::unique_ptr<ActiveSession> dead;
+        {
+            std::lock_guard lock(session_mutex);
+            if (!session) {
+                return;
+            }
+            dead = std::move(session);
+        }
+        dead->active = false;
+        if (dead->enet_sock != INVALID_SOCKET) {
+            closesocket(dead->enet_sock);
+            dead->enet_sock = INVALID_SOCKET;
+        }
+        if (dead->enet_thread.joinable()) {
+            dead->enet_thread.join();
+        }
+        if (dead->video) {
+            dead->video->Stop();
+        }
+        if (dead->audio) {
+            dead->audio->Stop();
+        }
+        if (dead->input) {
+            dead->input->Shutdown();
+        }
+        if (dead->is_steam_launch) {
+            CloseBigPictureIfNeeded(true);
+        }
+        if (vdisplay) {
+            (void)vdisplay->RestorePhysicalDisplays();
+        }
+    }
+
+    void StartMediaPipelines(ActiveSession* sess, const RtspAnnounceParams& sdp) {
+        sess->width = sdp.width;
+        sess->height = sdp.height;
+        sess->fps = std::min(sdp.fps, config.target_fps_cap);
+        sess->codec = sdp.codec;
+        if (sdp.codec == streaming::Codec::Av1 && !hw_probe.hw_av1) {
+            sess->codec = hw_probe.hw_hevc ? streaming::Codec::Hevc : streaming::Codec::H264;
+        } else if (sdp.codec == streaming::Codec::Hevc && !hw_probe.hw_hevc) {
+            sess->codec = streaming::Codec::H264;
+        }
+        sess->bitrate_kbps = std::min(sdp.bitrate_kbps, config.max_bitrate_kbps);
+        sess->fec_percentage = sdp.fec_percentage;
+        sess->audio_channels = sdp.audio_channels;
+        sess->hdr = sdp.hdr;
+
+        std::string capture_gdi;
+        if (sess->use_virtual_display && vdisplay && vdisplay->IsVirtualDisplayAvailable()) {
+            if (auto vd = vdisplay->IsolateVirtualDisplay(sess->width, sess->height, sess->fps)) {
+                capture_gdi = vd->virtual_gdi_name;
+            }
+        }
+
+        // Launch requested app (Steam Big Picture + game URI) after virtual display is active.
+        if (sess->app.is_steam || sess->app.is_big_picture) {
+            sess->is_steam_launch = true;
+            std::thread([app = sess->app, root = steam_root] {
+                (void)LaunchHostApp(app, root);
+            }).detach();
+        }
+
+        sess->input = std::make_unique<WinInputInjector>();
+        sess->input->Initialize();
+
+        if (!sess->video) {
+            sess->video = std::make_unique<VideoCapturePipeline>();
+        }
+        if (!sess->video->Running()) {
+            VideoStreamParams vp;
+            vp.width = sess->width;
+            vp.height = sess->height;
+            vp.fps = sess->fps;
+            vp.codec = sess->codec;
+            vp.bitrate_kbps = sess->bitrate_kbps;
+            vp.fec_percentage = sess->fec_percentage;
+            vp.packet_size = sdp.packet_size;
+            vp.hdr = sess->hdr;
+            vp.target_gdi_device = capture_gdi;
+            vp.client_ip = sess->client_ip;
+            vp.video_bind_port = 0;
+            (void)sess->video->Start(vp);
+        }
+
+        if (!sess->audio) {
+            sess->audio = std::make_unique<AudioCapturePipeline>();
+        }
+        if (!sess->audio->Running()) {
+            AudioStreamParams ap;
+            ap.channels = sess->audio_channels;
+            ap.bitrate_bps = 160000;
+            ap.audio_bind_port = 0;
+            ap.client_ip = sess->client_ip;
+            (void)sess->audio->Start(ap);
+        }
+    }
+
+    void RunEnetControlLoop(ActiveSession* sess) {
+        std::array<std::uint8_t, 2048> buf{};
+        sockaddr_in peer_addr{};
+        bool peer_connected = false;
+        std::uint16_t peer_id = 0x0001u;
+        std::uint8_t out_session_id = 1;
+        sess->last_activity = std::chrono::steady_clock::now();
+
+        while (!stop_requested.load() && sess->active) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(sess->enet_sock, &fds);
+            timeval tv{0, 100000};
+            if (select(0, &fds, nullptr, nullptr, &tv) <= 0) {
+                if (peer_connected &&
+                    std::chrono::steady_clock::now() - sess->last_activity > std::chrono::seconds(20)) {
+                    log::Info("host", "Streaming client timed out; ending session.");
+                    std::thread([this] { EndActiveStreamSession(); }).detach();
+                    return;
+                }
+                continue;
+            }
+            sockaddr_in from{};
+            int flen = sizeof(from);
+            const int n = recvfrom(sess->enet_sock, reinterpret_cast<char*>(buf.data()),
+                                   static_cast<int>(buf.size()), 0,
+                                   reinterpret_cast<sockaddr*>(&from), &flen);
+            if (n < 2) {
+                continue;
+            }
+            sess->last_activity = std::chrono::steady_clock::now();
+            const std::span<const std::uint8_t> dg(buf.data(), static_cast<std::size_t>(n));
+            const std::uint16_t hdr = ReadBe16(dg.data());
+            const bool has_time = (hdr & 0x8000u) != 0;
+            const std::uint16_t recv_sent_time = (has_time && dg.size() >= 4) ? ReadBe16(dg.data() + 2) : 0;
+            std::size_t off = has_time ? 4u : 2u;
+
+            while (off + 4 <= dg.size()) {
+                const std::uint8_t cmd_byte = dg[off];
+                const std::uint8_t cmd_num = cmd_byte & 0x0Fu;
+                const bool need_ack = (cmd_byte & 0x80u) != 0;
+                const std::uint8_t ch = dg[off + 1];
+                const std::uint16_t rseq = ReadBe16(dg.data() + off + 2);
+
+                if (cmd_num == 2 && off + 48 <= dg.size()) { // CONNECT
+                    peer_addr = from;
+                    peer_connected = true;
+                    peer_id = ReadBe16(dg.data() + off + 4);
+                    if (peer_id == 0 || peer_id == 0x0FFFu) {
+                        peer_id = 1;
+                    }
+                    const std::uint32_t cid = ReadBe32(dg.data() + off + 40);
+                    const auto vc = BuildEnetVerifyConnectReply(peer_id, 1, out_session_id, 1, MonotonicMs16(), cid);
+                    sendto(sess->enet_sock, reinterpret_cast<const char*>(vc.data()),
+                           static_cast<int>(vc.size()), 0, reinterpret_cast<const sockaddr*>(&peer_addr),
+                           sizeof(peer_addr));
+                    off += 48;
+                } else if (cmd_num == 1) { // ACKNOWLEDGE
+                    off += 8;
+                } else if (cmd_num == 4) { // DISCONNECT
+                    if (need_ack && peer_connected) {
+                        const auto ack = BuildHostEnetAckPacket(peer_id, out_session_id, ch, rseq,
+                                                                recv_sent_time, MonotonicMs16());
+                        sendto(sess->enet_sock, reinterpret_cast<const char*>(ack.data()),
+                               static_cast<int>(ack.size()), 0, reinterpret_cast<const sockaddr*>(&peer_addr),
+                               sizeof(peer_addr));
+                    }
+                    std::thread([this] { EndActiveStreamSession(); }).detach();
+                    return;
+                } else if (cmd_num == 5) { // PING
+                    if (need_ack && peer_connected) {
+                        const auto ack = BuildHostEnetAckPacket(peer_id, out_session_id, ch, rseq,
+                                                                recv_sent_time, MonotonicMs16());
+                        sendto(sess->enet_sock, reinterpret_cast<const char*>(ack.data()),
+                               static_cast<int>(ack.size()), 0, reinterpret_cast<const sockaddr*>(&peer_addr),
+                               sizeof(peer_addr));
+                    }
+                    off += 4;
+                } else if (cmd_num == 6 && off + 6 <= dg.size()) { // SEND_RELIABLE
+                    const std::uint16_t dlen = ReadBe16(dg.data() + off + 4);
+                    if (off + 6 + dlen > dg.size()) {
+                        break;
+                    }
+                    if (need_ack && peer_connected) {
+                        const auto ack = BuildHostEnetAckPacket(peer_id, out_session_id, ch, rseq,
+                                                                recv_sent_time, MonotonicMs16());
+                        sendto(sess->enet_sock, reinterpret_cast<const char*>(ack.data()),
+                               static_cast<int>(ack.size()), 0, reinterpret_cast<const sockaddr*>(&peer_addr),
+                               sizeof(peer_addr));
+                    }
+                    const auto payload = dg.subspan(off + 6, dlen);
+                    HandleEncryptedControlPayload(sess, payload);
+                    off += 6 + dlen;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    void HandleEncryptedControlPayload(ActiveSession* sess, std::span<const std::uint8_t> enc) {
+        if (enc.size() < 24 || ReadLe16(enc.data()) != 0x0001u) {
+            return;
+        }
+        const std::uint32_t seq = ReadLe32(enc.data() + 4);
+        const auto tag = enc.subspan(8, 16);
+        const auto ct = enc.subspan(24);
+        std::array<std::uint8_t, 12> iv{};
+        iv[0] = static_cast<std::uint8_t>(seq & 0xFFu);
+        iv[1] = static_cast<std::uint8_t>((seq >> 8) & 0xFFu);
+        iv[2] = static_cast<std::uint8_t>((seq >> 16) & 0xFFu);
+        iv[3] = static_cast<std::uint8_t>((seq >> 24) & 0xFFu);
+        iv[10] = 'C';
+        iv[11] = 'C';
+
+        std::vector<std::uint8_t> pt;
+        if (!Aes128GcmDecrypt(sess->ri_key, iv, tag, ct, pt) || pt.size() < 4) {
+            return;
+        }
+        const std::uint16_t ptype = ReadLe16(pt.data());
+        const std::uint16_t plen = ReadLe16(pt.data() + 2);
+        const std::span<const std::uint8_t> body(
+            pt.data() + 4, std::min<std::size_t>(plen, pt.size() - 4));
+
+        if (ptype == 0x0307u || ptype == 0x0302u) { // START_B or REQUEST_IDR_FRAME
+            if (sess->video) {
+                sess->video->RequestIdr();
+            }
+        } else if (ptype == 0x0206u) { // INPUT_DATA
+            if (sess->input) {
+                sess->input->InjectInputPacket(body);
+            }
+        }
+    }
+
+    std::string HandleRtspTransaction(std::string_view raw, const std::string& client_ip) {
+        RtspServerRequest req;
+        if (!ParseRtspRequest(raw, req)) {
+            return "RTSP/1.0 400 Bad Request\r\nCSeq: 1\r\n\r\n";
+        }
+        std::lock_guard lock(session_mutex);
+        if (!session) {
+            return std::format("RTSP/1.0 404 Not Found\r\nCSeq: {}\r\n\r\n", req.cseq);
+        }
+        session->client_ip = client_ip;
+
+        if (req.method == "OPTIONS") {
+            return BuildRtspOkResponse(req.cseq, {{"Public", "OPTIONS, DESCRIBE, SETUP, ANNOUNCE, PLAY"}});
+        }
+        if (req.method == "DESCRIBE") {
+            const std::uint16_t ap = session->audio ? session->audio->BoundPort() : 48000;
+            const std::uint16_t vp = session->video ? session->video->BoundPort() : 47998;
+            return BuildRtspOkResponse(req.cseq, {}, BuildRtspDescribeSdp(ap, vp));
+        }
+        if (req.method == "SETUP") {
+            const std::string low_target = ToLower(req.target);
+            if (low_target.find("audio") != std::string::npos) {
+                if (!session->audio) {
+                    session->audio = std::make_unique<AudioCapturePipeline>();
+                    (void)session->audio->Start({2, 160000, 0, client_ip});
+                }
+                const std::uint16_t port = session->audio->BoundPort();
+                return BuildRtspOkResponse(
+                    req.cseq,
+                    {{"Session", session->rtsp_session_id},
+                     {"Transport", std::format("unicast;server_port={}", port)},
+                     {"X-SS-Ping-Payload", "454D5544454E4155"}});
+            }
+            if (low_target.find("video") != std::string::npos) {
+                if (!session->video) {
+                    session->video = std::make_unique<VideoCapturePipeline>();
+                    VideoStreamParams vp;
+                    vp.width = session->width;
+                    vp.height = session->height;
+                    vp.fps = session->fps;
+                    vp.codec = session->codec;
+                    vp.bitrate_kbps = session->bitrate_kbps;
+                    vp.client_ip = client_ip;
+                    (void)session->video->Start(vp);
+                }
+                const std::uint16_t port = session->video->BoundPort();
+                return BuildRtspOkResponse(
+                    req.cseq,
+                    {{"Session", session->rtsp_session_id},
+                     {"Transport", std::format("unicast;server_port={}", port)},
+                     {"X-SS-Ping-Payload", "454D5544454E5649"}});
+            }
+            // Control channel
+            return BuildRtspOkResponse(
+                req.cseq,
+                {{"Session", session->rtsp_session_id},
+                 {"Transport", std::format("unicast;server_port={}", session->enet_port)},
+                 {"X-SS-Connect-Data", std::to_string(session->connect_data)}});
+        }
+        if (req.method == "ANNOUNCE") {
+            const RtspAnnounceParams sdp = ParseAnnounceSdp(req.body);
+            session->width = sdp.width;
+            session->height = sdp.height;
+            session->fps = sdp.fps;
+            session->codec = sdp.codec;
+            session->bitrate_kbps = sdp.bitrate_kbps;
+            session->fec_percentage = sdp.fec_percentage;
+            session->audio_channels = sdp.audio_channels;
+            session->hdr = sdp.hdr;
+            return BuildRtspOkResponse(req.cseq, {{"Session", session->rtsp_session_id}});
+        }
+        if (req.method == "PLAY") {
+            RtspAnnounceParams sdp;
+            sdp.width = session->width;
+            sdp.height = session->height;
+            sdp.fps = session->fps;
+            sdp.codec = session->codec;
+            sdp.bitrate_kbps = session->bitrate_kbps;
+            sdp.fec_percentage = session->fec_percentage;
+            sdp.audio_channels = session->audio_channels;
+            sdp.hdr = session->hdr;
+            StartMediaPipelines(session.get(), sdp);
+            return BuildRtspOkResponse(req.cseq, {{"Session", session->rtsp_session_id}});
+        }
+        return BuildRtspOkResponse(req.cseq);
+    }
+
+    void RunRtspLoop() {
+        while (!stop_requested.load()) {
+            if (rtsp_sock == INVALID_SOCKET) {
+                break;
+            }
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(rtsp_sock, &fds);
+            timeval tv{0, 200000};
+            if (select(0, &fds, nullptr, nullptr, &tv) <= 0) {
+                continue;
+            }
+            sockaddr_in peer{};
+            int plen = sizeof(peer);
+            SOCKET c = accept(rtsp_sock, reinterpret_cast<sockaddr*>(&peer), &plen);
+            if (c == INVALID_SOCKET) {
+                continue;
+            }
+            char ip_buf[INET_ADDRSTRLEN]{};
+            inet_ntop(AF_INET, &peer.sin_addr, ip_buf, sizeof(ip_buf));
+            std::string ip_str(ip_buf);
+
+            std::thread([this, c, ip = std::move(ip_str)] {
+                struct Closer {
+                    SOCKET s;
+                    ~Closer() { closesocket(s); }
+                } closer{c};
+                DWORD tmo = 5000;
+                setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tmo), sizeof(tmo));
+                std::string buf;
+                std::array<char, 4096> chunk{};
+                while (buf.size() < 65536) {
+                    const int n = recv(c, chunk.data(), static_cast<int>(chunk.size()), 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    buf.append(chunk.data(), static_cast<std::size_t>(n));
+                    RtspServerRequest dummy;
+                    if (ParseRtspRequest(buf, dummy)) {
+                        const std::string resp = HandleRtspTransaction(buf, ip);
+                        SendAllTcp(c, resp.data(), resp.size());
+                        break;
+                    }
+                }
+            }).detach();
+        }
+    }
+
+    void RunMdnsResponderLoop() {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) {
+            return;
+        }
+        int reuse = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        sockaddr_in bind_addr{};
+        bind_addr.sin_family = AF_INET;
+        bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        bind_addr.sin_port = htons(5353);
+        if (bind(s, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) {
+            // Fallback to non-5353 socket if mDNS port is exclusively held, still send periodic announcements.
+        } else {
+            ip_mreq mreq{};
+            mreq.imr_multiaddr.s_addr = htonl(0xE00000FBu); // 224.0.0.251
+            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+            setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+        }
+
+        sockaddr_in mcast{};
+        mcast.sin_family = AF_INET;
+        mcast.sin_addr.s_addr = htonl(0xE00000FBu);
+        mcast.sin_port = htons(5353);
+
+        auto broadcast_announcement = [&](std::uint16_t tx_id) {
+            const auto pkt = BuildHostMdnsAnnouncement(
+                config.host_name,
+                local_ip_host,
+                active_http_port,
+                active_https_port,
+                active_rom_port,
+                vdisplay ? vdisplay->IsVirtualDisplayAvailable() : false,
+                tx_id);
+            sendto(s, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&mcast), sizeof(mcast));
+        };
+
+        broadcast_announcement(0);
+        auto last_announce = std::chrono::steady_clock::now();
+        std::array<std::uint8_t, 1500> rx{};
+        while (!stop_requested.load()) {
+            fd_set fds;
+            FD_ZERO(&fds);
+            FD_SET(s, &fds);
+            timeval tv{0, 250000};
+            if (select(0, &fds, nullptr, nullptr, &tv) > 0) {
+                sockaddr_in from{};
+                int flen = sizeof(from);
+                const int n = recvfrom(s, reinterpret_cast<char*>(rx.data()), static_cast<int>(rx.size()), 0,
+                                       reinterpret_cast<sockaddr*>(&from), &flen);
+                if (n > 0) {
+                    std::uint16_t tx_id = 0;
+                    if (IsRelevantMdnsQuery(std::span<const std::uint8_t>(rx.data(), static_cast<std::size_t>(n)), tx_id)) {
+                        broadcast_announcement(tx_id);
+                    }
+                }
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_announce >= std::chrono::seconds(15)) {
+                broadcast_announcement(0);
+                last_announce = now;
+            }
+        }
+        closesocket(s);
+    }
+
+    std::string BuildStatusJsonString() const {
+        const auto pending = pairing ? pairing->PendingStatus() : PendingPairStatus{};
+        const auto paired_list = pairing ? pairing->PairedClients() : std::vector<PairedClient>{};
+        const std::size_t rom_count = rom_server ? rom_server->CatalogCount() : 0;
+        const std::size_t steam_count = [&] {
+            std::size_t c = 0;
+            for (const HostAppEntry& a : AppCatalogSnapshot()) {
+                if (a.is_steam && !a.is_big_picture) {
+                    ++c;
+                }
+            }
+            return c;
+        }();
+        std::string active_app;
+        std::string active_client;
+        bool streaming_now = false;
+        double enc_fps = 0.0;
+        {
+            std::lock_guard lock(const_cast<std::mutex&>(session_mutex));
+            if (session && session->active) {
+                streaming_now = true;
+                active_app = session->app.title;
+                active_client = session->client_ip;
+                if (session->video) {
+                    enc_fps = session->video->Stats().encoded_fps;
+                }
+            }
+        }
+        const JsonValue root = JsonObject({
+            {"running", JsonBool(!stop_requested.load())},
+            {"host_name", JsonString(config.host_name)},
+            {"unique_id", JsonString(config.unique_id)},
+            {"local_ip", JsonString(local_ip)},
+            {"http_port", JsonNumber(active_http_port)},
+            {"https_port", JsonNumber(active_https_port)},
+            {"rtsp_port", JsonNumber(active_rtsp_port)},
+            {"rom_port", JsonNumber(active_rom_port)},
+            {"gpu_name", JsonString(hw_probe.gpu_name)},
+            {"gpu_vram_mb", JsonNumber(static_cast<double>(hw_probe.gpu_vram_mb))},
+            {"hw_av1", JsonBool(hw_probe.hw_av1)},
+            {"hw_hevc", JsonBool(hw_probe.hw_hevc)},
+            {"hw_h264", JsonBool(hw_probe.hw_h264)},
+            {"link_speed_mbps", JsonNumber(static_cast<double>(hw_probe.link_speed_mbps))},
+            {"virtual_display_ready", JsonBool(hw_probe.virtual_display_ready)},
+            {"optimal_summary", JsonString(optimal.summary)},
+            {"preferred_codec", JsonString(config.preferred_codec)},
+            {"max_bitrate_kbps", JsonNumber(config.max_bitrate_kbps)},
+            {"target_fps_cap", JsonNumber(config.target_fps_cap)},
+            {"paired_clients", JsonNumber(static_cast<double>(paired_list.size()))},
+            {"steam_games", JsonNumber(static_cast<double>(steam_count))},
+            {"lan_roms", JsonNumber(static_cast<double>(rom_count))},
+            {"streaming", JsonBool(streaming_now)},
+            {"active_app", JsonString(active_app)},
+            {"active_client", JsonString(active_client)},
+            {"encoded_fps", JsonNumber(enc_fps)},
+            {"pending_pair", JsonObject({
+                {"active", JsonBool(pending.active)},
+                {"unique_id", JsonString(pending.unique_id)},
+                {"client_address", JsonString(pending.client_address)},
+            })},
+        });
+        return WriteJson(root) + "\n";
+    }
+
+    void WriteStatusFile() const {
+        if (user_data_dir.empty()) {
+            return;
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(HostDir(user_data_dir), ec);
+        (void)WriteFileAtomic(HostStatusPath(user_data_dir), BuildStatusJsonString());
+    }
+
+    void StopAll() {
+        stop_requested.store(true);
+        EndActiveStreamSession();
+        if (pairing) {
+            pairing->CancelPendingPairing();
+        }
+        if (rtsp_sock != INVALID_SOCKET) {
+            closesocket(rtsp_sock);
+            rtsp_sock = INVALID_SOCKET;
+        }
+        if (http_srv) http_srv->Stop();
+        if (https_srv) https_srv->Stop();
+        if (rom_server) rom_server->Stop();
+        if (mdns_thread.joinable()) mdns_thread.join();
+        if (rtsp_thread.joinable()) rtsp_thread.join();
+        if (watchdog_thread.joinable()) watchdog_thread.join();
+        WriteStatusFile();
+    }
+};
+
+HostServer::HostServer(std::filesystem::path user_data_dir)
+    : impl_(std::make_unique<Impl>(std::move(user_data_dir))) {}
+
+HostServer::~HostServer() {
+    Stop();
+}
+
+Status HostServer::Start() {
+    Stop();
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    impl_->stop_requested.store(false);
+    impl_->config = LoadOrCreateHostConfig(impl_->user_data_dir);
+    impl_->hw_probe = ProbeHostHardware();
+    impl_->optimal = ComputeOptimalHostProfile(impl_->hw_probe);
+    if (impl_->config.auto_optimize) {
+        ApplyOptimalSettingsToConfig(impl_->hw_probe, impl_->optimal, impl_->config);
+        (void)SaveHostConfig(impl_->user_data_dir, impl_->config);
+    }
+
+    impl_->local_ip = DetectPrimaryLanIpAndMac(impl_->local_mac, impl_->local_ip_host);
+
+    impl_->vdisplay = std::make_unique<VirtualDisplayManager>(
+        impl_->user_data_dir.empty() ? std::filesystem::path{} : (HostDir(impl_->user_data_dir) / "display_backup.json"));
+    impl_->vdisplay->RecoverStaleBackupIfNeeded();
+
+    impl_->pairing = std::make_unique<PairingStore>(HostDir(impl_->user_data_dir));
+    if (const Status st = impl_->pairing->Initialize(); !st.ok) {
+        return st;
+    }
+
+    impl_->RefreshAppCatalog();
+
+    // 1. Start LAN ROM HTTP server
+    impl_->rom_server = std::make_unique<LanRomServer>(
+        impl_->user_data_dir, impl_->config.host_name, impl_->config.unique_id);
+    if (impl_->config.serve_lan_roms) {
+        if (!impl_->rom_server->Start(impl_->config.preferred_rom_port).ok) {
+            (void)impl_->rom_server->Start(0);
+        }
+        impl_->active_rom_port = impl_->rom_server->Port();
+    }
+
+    // 2. Bind RTSP server (prefer config port, fallback to 48020 or ephemeral so Apollo never conflicts)
+    SOCKET rsock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (rsock == INVALID_SOCKET) {
+        return Status::Fail("Failed creating RTSP socket.");
+    }
+    int opt = 1;
+    setsockopt(rsock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&opt), sizeof(opt));
+    auto try_bind_rtsp = [&](std::uint16_t p) -> bool {
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_ANY);
+        a.sin_port = htons(p);
+        return bind(rsock, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0 && listen(rsock, 16) == 0;
+    };
+    if (!try_bind_rtsp(impl_->config.preferred_rtsp_port) && !try_bind_rtsp(48020) && !try_bind_rtsp(0)) {
+        closesocket(rsock);
+        return Status::Fail("Failed binding RTSP port.");
+    }
+    sockaddr_in rb{};
+    int rlen = sizeof(rb);
+    getsockname(rsock, reinterpret_cast<sockaddr*>(&rb), &rlen);
+    impl_->rtsp_sock = rsock;
+    impl_->active_rtsp_port = ntohs(rb.sin_port);
+
+    // 3. Start HTTPS SChannel mTLS server (/applist, /appasset, /launch, /resume, /cancel, /pair?phrase=pairchallenge)
+    impl_->https_srv = std::make_unique<WinHttpServer>();
+    auto https_handler = [this](const HttpServerRequest& req) -> HttpServerResponse {
+        const auto params = ParseQueryString(req.query);
+        auto get = [&](std::string_view k) -> std::string {
+            const auto it = params.find(std::string(k));
+            return it != params.end() ? it->second : std::string();
+        };
+        const std::string uid = get("uniqueid");
+
+        if (req.path == "/pair") {
+            const std::string xml = impl_->pairing->HandlePairRequest(
+                params, req.client_address, true, impl_->config.auto_approve_lan_pin);
+            impl_->WriteStatusFile();
+            return HttpServerResponse::Text(200, "application/xml", xml);
+        }
+
+        if (!impl_->pairing->IsClientPaired(uid, req.client_cert_fingerprint)) {
+            return HttpServerResponse::Text(
+                401, "application/xml",
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"401\" status_message=\"Unauthorized\"/>");
+        }
+
+        if (req.path == "/applist") {
+            impl_->RefreshAppCatalog();
+            const std::vector<HostAppEntry> apps = impl_->AppCatalogSnapshot();
+            return HttpServerResponse::Text(200, "application/xml", FormatAppListXml(apps));
+        }
+
+        if (req.path == "/appasset") {
+            const int app_id = std::atoi(get("appid").c_str());
+            for (const HostAppEntry& app : impl_->AppCatalogSnapshot()) {
+                if (app.id == app_id && !app.cover_path.empty()) {
+                    if (const auto bytes = ReadBinaryFile(app.cover_path)) {
+                        return HttpServerResponse::Bytes(200, "image/jpeg", *bytes);
+                    }
+                }
+            }
+            return HttpServerResponse::Text(404, "text/plain", "Asset not found");
+        }
+
+        if (req.path == "/launch" || req.path == "/resume") {
+            const int app_id = std::atoi(get("appid").c_str());
+            const auto apps = impl_->AppCatalogSnapshot();
+            HostAppEntry chosen;
+            for (const HostAppEntry& a : apps) {
+                if (a.id == app_id) {
+                    chosen = a;
+                    break;
+                }
+            }
+            if (chosen.id == 0 && !apps.empty()) {
+                chosen = apps.front();
+            }
+
+            const bool use_vd = get("virtualDisplay") != "0" && impl_->config.isolate_virtual_display;
+            const std::string rikey_hex = get("rikey");
+            const std::uint32_t rikeyid = static_cast<std::uint32_t>(std::strtoul(get("rikeyid").c_str(), nullptr, 10));
+
+            impl_->EndActiveStreamSession();
+            auto sess = std::make_unique<Impl::ActiveSession>();
+            sess->app_id = chosen.id;
+            sess->app = chosen;
+            sess->active = true;
+            sess->width = std::clamp(std::atoi(get("mode").c_str()), 640, 3840);
+            if (const std::string m = get("mode"); !m.empty()) {
+                // mode=WxHxFPS
+                const auto x1 = m.find('x');
+                const auto x2 = x1 == std::string::npos ? std::string::npos : m.find('x', x1 + 1);
+                if (x1 != std::string::npos) {
+                    sess->width = std::clamp(std::atoi(m.substr(0, x1).c_str()), 640, 3840);
+                    if (x2 != std::string::npos) {
+                        sess->height = std::clamp(std::atoi(m.substr(x1 + 1, x2 - x1 - 1).c_str()), 480, 2160);
+                        sess->fps = std::clamp(std::atoi(m.substr(x2 + 1).c_str()), 30, 240);
+                    }
+                }
+            }
+            sess->hdr = get("hdrMode") == "1";
+            sess->use_virtual_display = use_vd;
+            sess->ri_key_id = rikeyid;
+            if (auto rk = streaming::HexToBytes(rikey_hex); rk && rk->size() >= 16) {
+                std::memcpy(sess->ri_key.data(), rk->data(), 16);
+            }
+            sess->rtsp_session_id = std::format("EMUDEN{:08X}", rikeyid);
+            sess->client_ip = req.client_address;
+            sess->connect_data = 0x454D5501u;
+
+            // Bind ENet UDP control socket
+            SOCKET cs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (cs == INVALID_SOCKET) {
+                return HttpServerResponse::Text(
+                    500, "application/xml",
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"500\" status_message=\"Control socket error\"/>");
+            }
+            sockaddr_in ca{};
+            ca.sin_family = AF_INET;
+            ca.sin_addr.s_addr = htonl(INADDR_ANY);
+            ca.sin_port = htons(0);
+            bind(cs, reinterpret_cast<const sockaddr*>(&ca), sizeof(ca));
+            int clen = sizeof(ca);
+            getsockname(cs, reinterpret_cast<sockaddr*>(&ca), &clen);
+            sess->enet_sock = cs;
+            sess->enet_port = ntohs(ca.sin_port);
+            Impl::ActiveSession* raw_sess = sess.get();
+            {
+                std::lock_guard lock(impl_->session_mutex);
+                impl_->session = std::move(sess);
+            }
+            raw_sess->enet_thread = std::thread([this, raw_sess] { impl_->RunEnetControlLoop(raw_sess); });
+
+            const std::string rtsp_url = std::format("rtsp://{}:{}/", impl_->local_ip, impl_->active_rtsp_port);
+            const std::string tag = (req.path == "/resume") ? "resume" : "gamesession";
+            const std::string xml = std::format(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<root status_code=\"200\">\n"
+                "  <{}>1</{}>\n"
+                "  <sessionUrl0>{}</sessionUrl0>\n"
+                "</root>\n",
+                tag, tag, rtsp_url);
+            impl_->WriteStatusFile();
+            return HttpServerResponse::Text(200, "application/xml", xml);
+        }
+
+        if (req.path == "/cancel") {
+            impl_->EndActiveStreamSession();
+            impl_->WriteStatusFile();
+            return HttpServerResponse::Text(
+                200, "application/xml",
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><cancel>1</cancel></root>\n");
+        }
+
+        return HttpServerResponse::Text(404, "text/plain", "Unknown HTTPS endpoint");
+    };
+
+    if (!impl_->https_srv->Start(impl_->config.preferred_https_port, true,
+                                 impl_->pairing->Identity().cert_pem,
+                                 impl_->pairing->Identity().key_pem,
+                                 https_handler).ok) {
+        if (!impl_->https_srv->Start(47964, true,
+                                     impl_->pairing->Identity().cert_pem,
+                                     impl_->pairing->Identity().key_pem,
+                                     https_handler).ok) {
+            const Status st = impl_->https_srv->Start(0, true,
+                                                      impl_->pairing->Identity().cert_pem,
+                                                      impl_->pairing->Identity().key_pem,
+                                                      https_handler);
+            if (!st.ok) {
+                return st;
+            }
+        }
+    }
+    impl_->active_https_port = impl_->https_srv->Port();
+
+    // 4. Start plain HTTP server (/serverinfo, /pair, /unpair, /emuden/*)
+    impl_->http_srv = std::make_unique<WinHttpServer>();
+    auto http_handler = [this](const HttpServerRequest& req) -> HttpServerResponse {
+        const auto params = ParseQueryString(req.query);
+        auto get = [&](std::string_view k) -> std::string {
+            const auto it = params.find(std::string(k));
+            return it != params.end() ? it->second : std::string();
+        };
+
+        if (req.path == "/serverinfo") {
+            ServerInfoParams p;
+            p.hostname = impl_->config.host_name;
+            p.unique_id = impl_->config.unique_id;
+            p.mac = impl_->local_mac;
+            p.https_port = impl_->active_https_port;
+            p.rom_port = impl_->active_rom_port;
+            p.local_ip = req.client_address == "127.0.0.1" ? "127.0.0.1" : impl_->local_ip;
+            p.paired = impl_->pairing->IsClientPaired(get("uniqueid"));
+            p.hw_av1 = impl_->hw_probe.hw_av1;
+            p.hw_hevc = impl_->hw_probe.hw_hevc;
+            p.hdr = impl_->hw_probe.hw_av1 || impl_->hw_probe.hw_hevc;
+            p.virtual_display_capable = impl_->vdisplay && impl_->vdisplay->IsVirtualDisplayAvailable();
+            p.gpu_name = impl_->hw_probe.gpu_name;
+            p.optimal_summary = impl_->optimal.summary;
+            p.max_fps = impl_->config.target_fps_cap;
+            {
+                std::lock_guard lock(impl_->session_mutex);
+                if (impl_->session && impl_->session->active) {
+                    p.current_game_id = impl_->session->app_id;
+                }
+            }
+            return HttpServerResponse::Text(200, "application/xml", BuildServerInfoXml(p));
+        }
+
+        if (req.path == "/pair") {
+            impl_->WriteStatusFile();
+            const std::string xml = impl_->pairing->HandlePairRequest(
+                params, req.client_address, false, impl_->config.auto_approve_lan_pin);
+            impl_->WriteStatusFile();
+            return HttpServerResponse::Text(200, "application/xml", xml);
+        }
+
+        if (req.path == "/unpair") {
+            const std::string xml = impl_->pairing->HandleUnpair(get("uniqueid"));
+            impl_->WriteStatusFile();
+            return HttpServerResponse::Text(200, "application/xml", xml);
+        }
+
+        // Localhost-only management API for EmuDEN UI & emuden-host CLI
+        if (IsLocalhostIp(req.client_address)) {
+            if (req.path == "/emuden/status") {
+                return HttpServerResponse::Text(200, "application/json", impl_->BuildStatusJsonString());
+            }
+            if (req.path == "/emuden/pin") {
+                const Status st = SubmitPairingPin(get("pin"));
+                impl_->WriteStatusFile();
+                return HttpServerResponse::Text(
+                    st.ok ? 200 : 400,
+                    "application/json",
+                    WriteJson(JsonObject({{"ok", JsonBool(st.ok)}, {"error", JsonString(st.error)}})));
+            }
+            if (req.path == "/emuden/optimize") {
+                RunAutoOptimize();
+                return HttpServerResponse::Text(200, "application/json", impl_->BuildStatusJsonString());
+            }
+            if (req.path == "/emuden/rescan") {
+                impl_->RefreshAppCatalog();
+                if (impl_->rom_server) {
+                    impl_->rom_server->RefreshCatalog();
+                }
+                impl_->WriteStatusFile();
+                return HttpServerResponse::Text(200, "application/json", impl_->BuildStatusJsonString());
+            }
+        }
+
+        return HttpServerResponse::Text(404, "text/plain", "Unknown endpoint");
+    };
+
+    std::uint16_t try_http = impl_->config.preferred_http_port;
+    if (!impl_->http_srv->Start(try_http, false, {}, {}, http_handler).ok) {
+        if (!impl_->http_srv->Start(47969, false, {}, {}, http_handler).ok) {
+            const Status st = impl_->http_srv->Start(0, false, {}, {}, http_handler);
+            if (!st.ok) {
+                return st;
+            }
+        }
+    }
+    impl_->active_http_port = impl_->http_srv->Port();
+
+    http_port_.store(impl_->active_http_port);
+    https_port_.store(impl_->active_https_port);
+    rtsp_port_.store(impl_->active_rtsp_port);
+    rom_port_.store(impl_->active_rom_port);
+
+    impl_->rtsp_thread = std::thread(&Impl::RunRtspLoop, impl_.get());
+    impl_->mdns_thread = std::thread(&Impl::RunMdnsResponderLoop, impl_.get());
+    impl_->watchdog_thread = std::thread([this] {
+        while (!impl_->stop_requested.load()) {
+            impl_->WriteStatusFile();
+            for (int i = 0; i < 20 && !impl_->stop_requested.load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        }
+    });
+
+    running_.store(true);
+    impl_->WriteStatusFile();
+    log::Info("host", "EmuDEN Host running (http={}, https={}, rtsp={}, rom={}, gpu='{}')",
+              impl_->active_http_port, impl_->active_https_port, impl_->active_rtsp_port,
+              impl_->active_rom_port, impl_->hw_probe.gpu_name);
+    return {};
+}
+
+void HostServer::Stop() {
+    if (impl_) {
+        impl_->StopAll();
+    }
+    running_.store(false);
+    http_port_.store(0);
+    https_port_.store(0);
+    rtsp_port_.store(0);
+    rom_port_.store(0);
+}
+
+std::string HostServer::StatusJson() const {
+    return impl_ ? impl_->BuildStatusJsonString() : "{}\n";
+}
+
+Status HostServer::SubmitPairingPin(std::string_view pin) {
+    if (!impl_ || !impl_->pairing) {
+        return Status::Fail("Pairing store not initialized.");
+    }
+    const Status st = impl_->pairing->SubmitPin(pin);
+    impl_->WriteStatusFile();
+    return st;
+}
+
+void HostServer::RunAutoOptimize() {
+    if (!impl_) {
+        return;
+    }
+    impl_->config.auto_optimize = true;
+    impl_->hw_probe = ProbeHostHardware();
+    impl_->optimal = ComputeOptimalHostProfile(impl_->hw_probe);
+    ApplyOptimalSettingsToConfig(impl_->hw_probe, impl_->optimal, impl_->config);
+    (void)SaveHostConfig(impl_->user_data_dir, impl_->config);
+    impl_->WriteStatusFile();
+}
+
+const HostConfig& HostServer::Config() const {
+    return impl_->config;
+}
+
+const HostHardwareProbe& HostServer::HardwareProbe() const {
+    return impl_->hw_probe;
+}
+
+const HostOptimalProfile& HostServer::OptimalProfile() const {
+    return impl_->optimal;
+}
+
+} // namespace den::host

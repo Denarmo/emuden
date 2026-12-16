@@ -32,7 +32,7 @@ if(DEN_BUILD_TESTS)
 endif()
 
 # Order matters: a directory never includes one listed after it.
-foreach(dir base platform net streaming patching states gfx input ui store library plugins online engine player achievements system update sync app)
+foreach(dir base platform net streaming patching states gfx input ui store library plugins online engine player achievements system update sync host app)
     if(EXISTS "${CMAKE_SOURCE_DIR}/${dir}/CMakeLists.txt")
         add_subdirectory(${dir})
     endif()

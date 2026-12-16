@@ -305,7 +305,7 @@ bool IsDesktopAppTitle(std::string_view title) {
 
 } // namespace
 
-std::vector<std::uint8_t> BuildMdnsNvStreamQuery(std::uint16_t transaction_id) {
+std::vector<std::uint8_t> BuildMdnsServiceQuery(std::string_view service_name, std::uint16_t transaction_id) {
     std::vector<std::uint8_t> pkt;
     pkt.reserve(64);
     AppendBe16(pkt, transaction_id);
@@ -314,10 +314,14 @@ std::vector<std::uint8_t> BuildMdnsNvStreamQuery(std::uint16_t transaction_id) {
     AppendBe16(pkt, 0);      // ANCOUNT
     AppendBe16(pkt, 0);      // NSCOUNT
     AppendBe16(pkt, 0);      // ARCOUNT
-    AppendDnsName(pkt, "_nvstream._tcp.local");
+    AppendDnsName(pkt, service_name);
     AppendBe16(pkt, 12);     // QTYPE = PTR
     AppendBe16(pkt, 0x8001); // QCLASS = IN with unicast-response bit
     return pkt;
+}
+
+std::vector<std::uint8_t> BuildMdnsNvStreamQuery(std::uint16_t transaction_id) {
+    return BuildMdnsServiceQuery("_nvstream._tcp.local", transaction_id);
 }
 
 std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8_t> packet) {
@@ -343,10 +347,43 @@ std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8
         std::string target;
         std::uint16_t port = 47989;
     };
+    struct TxtMeta {
+        bool is_apollo = false;
+        bool is_emuden_host = false;
+        std::uint16_t http_port = 0;
+        std::uint16_t https_port = 0;
+        std::uint16_t rom_port = 0;
+    };
     std::vector<std::string> ptr_instances;
     std::vector<SrvRecord> srvs;
     std::map<std::string, std::string> a_records;
-    std::map<std::string, bool> apollo_flags;
+    std::map<std::string, TxtMeta> txt_meta;
+
+    auto parse_txt_kv = [](TxtMeta& meta, std::string_view kv) {
+        const std::string low = ToLower(Trim(kv));
+        if (low.find("apollo") != std::string::npos || low.find("virtual_display") != std::string::npos) {
+            meta.is_apollo = true;
+        }
+        if (low == "emuden_host=1" || low == "emuden_host=true") {
+            meta.is_emuden_host = true;
+            meta.is_apollo = true;
+        } else if (low.starts_with("http_port=")) {
+            const int p = ParseInt(low.substr(10), 0);
+            if (p > 0 && p <= 65535) {
+                meta.http_port = static_cast<std::uint16_t>(p);
+            }
+        } else if (low.starts_with("https_port=")) {
+            const int p = ParseInt(low.substr(11), 0);
+            if (p > 0 && p <= 65535) {
+                meta.https_port = static_cast<std::uint16_t>(p);
+            }
+        } else if (low.starts_with("rom_port=")) {
+            const int p = ParseInt(low.substr(9), 0);
+            if (p > 0 && p <= 65535) {
+                meta.rom_port = static_cast<std::uint16_t>(p);
+            }
+        }
+    };
 
     const std::uint32_t total_rr = static_cast<std::uint32_t>(ancount) + nscount + arcount;
     for (std::uint32_t i = 0; i < total_rr && off < packet.size(); ++i) {
@@ -362,7 +399,9 @@ std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8
         const std::size_t rdata_start = off;
         const std::string lower_name = ToLower(name);
 
-        if (type == 12 && lower_name.find("_nvstream._tcp") != std::string::npos) {
+        if (type == 12 &&
+            (lower_name.find("_nvstream._tcp") != std::string::npos ||
+             lower_name.find("_emuden-host._tcp") != std::string::npos)) {
             std::string ptr_target;
             std::size_t r = rdata_start;
             if (ReadDnsName(packet, r, ptr_target)) {
@@ -381,11 +420,26 @@ std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8
                                                packet[rdata_start + 2], packet[rdata_start + 3]);
             a_records[ToLower(name)] = ip;
         } else if (type == 16) {
-            // TXT record: check for Apollo metadata hints.
-            std::string_view txt(reinterpret_cast<const char*>(packet.data() + rdata_start), rdlen);
-            if (ToLower(txt).find("apollo") != std::string::npos ||
-                ToLower(txt).find("virtual_display") != std::string::npos) {
-                apollo_flags[lower_name] = true;
+            TxtMeta& meta = txt_meta[lower_name];
+            if (lower_name.find("_emuden-host._tcp") != std::string::npos) {
+                meta.is_emuden_host = true;
+                meta.is_apollo = true;
+            }
+            std::size_t p = 0;
+            bool parsed_len_prefixed = false;
+            while (p < rdlen) {
+                const std::uint8_t slen = packet[rdata_start + p];
+                if (slen > 0 && p + 1 + slen <= rdlen) {
+                    parsed_len_prefixed = true;
+                    parse_txt_kv(meta, std::string_view(reinterpret_cast<const char*>(packet.data() + rdata_start + p + 1),
+                                                        slen));
+                    p += 1 + slen;
+                } else {
+                    break;
+                }
+            }
+            if (!parsed_len_prefixed || p != rdlen) {
+                parse_txt_kv(meta, std::string_view(reinterpret_cast<const char*>(packet.data() + rdata_start), rdlen));
             }
         }
         off = rdata_start + rdlen;
@@ -399,12 +453,29 @@ std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8
         }
         DiscoveredHost host;
         host.address = a_it->second;
-        host.http_port = srv.port != 0 ? srv.port : 47989;
-        host.https_port = static_cast<std::uint16_t>(host.http_port > 5 ? host.http_port - 5 : 47984);
-        // Strip "._nvstream._tcp.local" from the service instance for a clean display name.
-        const std::size_t suffix = ToLower(srv.instance).find("._nvstream._tcp");
+        const std::string low_inst = ToLower(srv.instance);
+        const auto txt_it = txt_meta.find(low_inst);
+        const TxtMeta meta = txt_it != txt_meta.end() ? txt_it->second : TxtMeta{};
+        const bool is_emuden_svc = low_inst.find("._emuden-host._tcp") != std::string::npos;
+
+        if (is_emuden_svc && meta.http_port != 0) {
+            host.http_port = meta.http_port;
+            host.rom_port = srv.port != 0 ? srv.port : meta.rom_port;
+        } else {
+            host.http_port = meta.http_port != 0 ? meta.http_port : (srv.port != 0 ? srv.port : 47989);
+            host.rom_port = meta.rom_port;
+        }
+        host.https_port = meta.https_port != 0
+                              ? meta.https_port
+                              : static_cast<std::uint16_t>(host.http_port > 5 ? host.http_port - 5 : 47984);
+
+        std::size_t suffix = low_inst.find("._nvstream._tcp");
+        if (suffix == std::string::npos) {
+            suffix = low_inst.find("._emuden-host._tcp");
+        }
         host.name = suffix != std::string::npos ? srv.instance.substr(0, suffix) : srv.instance;
-        host.is_apollo = apollo_flags[ToLower(srv.instance)];
+        host.is_apollo = meta.is_apollo || is_emuden_svc;
+        host.is_emuden_host = meta.is_emuden_host || is_emuden_svc;
         hosts.push_back(std::move(host));
     }
 
@@ -412,7 +483,15 @@ std::vector<DiscoveredHost> ParseMdnsNvStreamResponse(std::span<const std::uint8
     if (hosts.empty() && !ptr_instances.empty() && a_records.size() == 1) {
         DiscoveredHost host;
         const std::string& inst = ptr_instances.front();
-        const std::size_t suffix = ToLower(inst).find("._nvstream._tcp");
+        const std::string low_inst = ToLower(inst);
+        std::size_t suffix = low_inst.find("._nvstream._tcp");
+        if (suffix == std::string::npos) {
+            suffix = low_inst.find("._emuden-host._tcp");
+            if (suffix != std::string::npos) {
+                host.is_emuden_host = true;
+                host.is_apollo = true;
+            }
+        }
         host.name = suffix != std::string::npos ? inst.substr(0, suffix) : inst;
         host.address = a_records.begin()->second;
         hosts.push_back(std::move(host));
@@ -425,11 +504,14 @@ std::vector<DiscoveredHost> DiscoverLanHosts(int timeout_ms) {
     if (!sock) {
         return {};
     }
-    const std::vector<std::uint8_t> query = BuildMdnsNvStreamQuery(0x4152);
-    (*sock)->SendTo({MDNS_MULTICAST_IPV4, MDNS_PORT}, query);
+    const std::vector<std::uint8_t> nv_query = BuildMdnsNvStreamQuery(0x4152);
+    const std::vector<std::uint8_t> den_query = BuildMdnsServiceQuery("_emuden-host._tcp.local", 0x4544);
+    (*sock)->SendTo({MDNS_MULTICAST_IPV4, MDNS_PORT}, nv_query);
+    (*sock)->SendTo({MDNS_MULTICAST_IPV4, MDNS_PORT}, den_query);
     for (const pal::net::Interface& iface : pal::net::LocalInterfaces()) {
         if (iface.broadcast != 0) {
-            (*sock)->SendTo({iface.broadcast, MDNS_PORT}, query);
+            (*sock)->SendTo({iface.broadcast, MDNS_PORT}, nv_query);
+            (*sock)->SendTo({iface.broadcast, MDNS_PORT}, den_query);
         }
     }
 
@@ -443,10 +525,21 @@ std::vector<DiscoveredHost> DiscoverLanHosts(int timeout_ms) {
                 if (host.address.empty() && dgram->from.ip != 0) {
                     host.address = pal::net::Address{dgram->from.ip, 0}.ToString();
                 }
-                const bool exists = std::any_of(found.begin(), found.end(), [&](const DiscoveredHost& h) {
+                if (host.address.empty()) {
+                    continue;
+                }
+                auto existing = std::find_if(found.begin(), found.end(), [&](const DiscoveredHost& h) {
                     return h.address == host.address && h.http_port == host.http_port;
                 });
-                if (!exists && !host.address.empty()) {
+                if (existing != found.end()) {
+                    if (host.is_emuden_host) {
+                        existing->is_emuden_host = true;
+                        existing->is_apollo = true;
+                        if (host.rom_port != 0) {
+                            existing->rom_port = host.rom_port;
+                        }
+                    }
+                } else {
                     found.push_back(std::move(host));
                 }
             }
@@ -496,6 +589,15 @@ Result<ServerInfo> ParseServerInfoXml(std::string_view xml) {
     info.supports_apollo_virtual_display =
         vd || info.virtual_display_capable || info.virtual_display_driver_ready || !perm.empty() ||
         lower_xml.find("apollo") != std::string::npos;
+    info.is_emuden_host = xml_bool(XmlTagText(xml, "EmuDENHost"));
+    const int rom_p = ParseInt(XmlTagText(xml, "EmuDENRomPort"), 0);
+    info.rom_port = (rom_p > 0 && rom_p <= 65535) ? static_cast<std::uint16_t>(rom_p) : 0;
+    info.gpu_name = XmlTagText(xml, "EmuDENGpu");
+    info.optimal_summary = XmlTagText(xml, "EmuDENOptimalSummary");
+    info.max_fps = std::clamp(ParseInt(XmlTagText(xml, "EmuDENMaxFps"), 120), 30, 240);
+    if (info.is_emuden_host) {
+        info.supports_apollo_virtual_display = info.supports_apollo_virtual_display || info.virtual_display_capable;
+    }
     return info;
 }
 
@@ -523,6 +625,9 @@ Result<std::vector<RemoteApp>> ParseAppListXml(std::string_view xml) {
         app.id = ParseInt(XmlTagText(block, "ID"), 0);
         app.title = XmlTagText(block, "AppTitle");
         app.hdr_supported = ParseInt(XmlTagText(block, "IsHdrSupported"), 0) == 1;
+        app.is_steam = ParseInt(XmlTagText(block, "IsSteam"), 0) == 1;
+        app.steam_appid = XmlTagText(block, "SteamAppId");
+        app.has_cover = ParseInt(XmlTagText(block, "HasCover"), 0) == 1;
         if (app.id != 0 && !app.title.empty()) {
             apps.push_back(std::move(app));
         }
@@ -915,6 +1020,31 @@ Result<std::vector<RemoteApp>> FetchAppList(const HostProfile& host,
     return ParseAppListXml(resp.body);
 }
 
+Result<std::vector<std::uint8_t>> FetchAppAsset(const HostProfile& host,
+                                               const ClientIdentity& identity,
+                                               int app_id,
+                                               const PairingTransport* custom_transport) {
+    if (identity.cert_pem.empty() || identity.key_pem.empty()) {
+        return Status::Fail("Client certificate or private key is missing.");
+    }
+    const PairingTransport transport = ResolveTransport(custom_transport);
+    pal::artemis::MutualTlsRequest req;
+    req.url = std::format("https://{}:{}/appasset?uniqueid={}&uuid={}&appid={}&AssetType=2&AssetIdx=0",
+                          host.address, host.https_port, identity.unique_id, RandomUuidHex(),
+                          static_cast<std::uint32_t>(app_id));
+    req.client_cert_pem = identity.cert_pem;
+    req.client_key_pem = identity.key_pem;
+    req.pinned_server_cert_pem = host.server_cert_pem;
+    req.timeout_seconds = 10;
+    const pal::artemis::MutualTlsResponse resp = transport.mtls_get(req);
+    if (!resp.ok()) {
+        return Status::Fail(resp.error.empty() ? std::format("HTTP {} fetching /appasset.", resp.status)
+                                               : resp.error);
+    }
+    std::vector<std::uint8_t> out(resp.body.begin(), resp.body.end());
+    return out;
+}
+
 Result<PairResult> PairWithHost(const HostProfile& host,
                                 const ClientIdentity& identity,
                                 std::string_view pin,
@@ -970,6 +1100,16 @@ Result<PairResult> PairWithHost(const HostProfile& host,
     }
     result.host.https_port = info->https_port;
     result.host.supports_apollo_virtual_display = info->supports_apollo_virtual_display;
+    result.host.is_emuden_host = info->is_emuden_host || host.is_emuden_host;
+    if (info->rom_port != 0) {
+        result.host.rom_port = info->rom_port;
+    }
+    if (!info->gpu_name.empty()) {
+        result.host.gpu_name = info->gpu_name;
+    }
+    if (!info->optimal_summary.empty()) {
+        result.host.optimal_summary = info->optimal_summary;
+    }
     result.host.client_cert_fingerprint = identity.fingerprint_sha256;
 
     // If the host already recognizes this client certificate, verify via mutual-TLS /applist.

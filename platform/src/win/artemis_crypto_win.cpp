@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <format>
 #include <vector>
@@ -69,6 +70,15 @@ struct NCryptKeyHandle {
     ~NCryptKeyHandle() {
         if (h) {
             NCryptFreeObject(h);
+        }
+    }
+};
+
+struct PersistedNCryptKeyGuard {
+    NCRYPT_KEY_HANDLE h = 0;
+    ~PersistedNCryptKeyGuard() {
+        if (h) {
+            NCryptDeleteKey(h, 0);
         }
     }
 };
@@ -589,11 +599,33 @@ MutualTlsResponse MutualTlsHttpGet(const MutualTlsRequest& request) {
         resp.error = std::format("NCryptOpenStorageProvider failed (0x{:08x}).", static_cast<std::uint32_t>(nst));
         return resp;
     }
-    NCryptKeyHandle nkey;
-    nst = NCryptImportKey(prov.h, 0, BCRYPT_RSAPRIVATE_BLOB, nullptr, &nkey.h, priv_blob->data(),
-                          static_cast<DWORD>(priv_blob->size()), 0);
+
+    static std::atomic<std::uint64_t> client_key_seq{0};
+    std::wstring container_name =
+        std::format(L"EmuDEN_Client_TLS_{}_{}", GetCurrentProcessId(), ++client_key_seq);
+    NCryptBuffer name_buf{};
+    name_buf.BufferType = NCRYPTBUFFER_PKCS_KEY_NAME;
+    name_buf.cbBuffer = static_cast<ULONG>((container_name.size() + 1) * sizeof(wchar_t));
+    name_buf.pvBuffer = container_name.data();
+    NCryptBufferDesc import_desc{};
+    import_desc.ulVersion = NCRYPTBUFFER_VERSION;
+    import_desc.cBuffers = 1;
+    import_desc.pBuffers = &name_buf;
+
+    PersistedNCryptKeyGuard nkey;
+    nst = NCryptImportKey(prov.h, 0, BCRYPT_RSAPRIVATE_BLOB, &import_desc, &nkey.h, priv_blob->data(),
+                          static_cast<DWORD>(priv_blob->size()),
+                          NCRYPT_OVERWRITE_KEY_FLAG | NCRYPT_DO_NOT_FINALIZE_FLAG);
     if (nst != ERROR_SUCCESS) {
         resp.error = std::format("NCryptImportKey failed (0x{:08x}).", static_cast<std::uint32_t>(nst));
+        return resp;
+    }
+    const DWORD usage = NCRYPT_ALLOW_ALL_USAGES;
+    NCryptSetProperty(nkey.h, NCRYPT_KEY_USAGE_PROPERTY,
+                      reinterpret_cast<PBYTE>(const_cast<DWORD*>(&usage)), sizeof(usage), 0);
+    nst = NCryptFinalizeKey(nkey.h, 0);
+    if (nst != ERROR_SUCCESS) {
+        resp.error = std::format("NCryptFinalizeKey failed (0x{:08x}).", static_cast<std::uint32_t>(nst));
         return resp;
     }
 
@@ -604,9 +636,13 @@ MutualTlsResponse MutualTlsHttpGet(const MutualTlsRequest& request) {
         resp.error = std::format("CertCreateCertificateContext failed ({}).", GetLastError());
         return resp;
     }
-    if (!CertSetCertificateContextProperty(client_cert.ctx, CERT_NCRYPT_KEY_HANDLE_PROP_ID,
-                                           CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG,
-                                           reinterpret_cast<const void*>(nkey.h))) {
+    CRYPT_KEY_PROV_INFO kpi{};
+    kpi.pwszContainerName = container_name.data();
+    kpi.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
+    kpi.dwProvType = 0;
+    kpi.dwFlags = 0;
+    kpi.dwKeySpec = 0;
+    if (!CertSetCertificateContextProperty(client_cert.ctx, CERT_KEY_PROV_INFO_PROP_ID, 0, &kpi)) {
         resp.error = std::format("CertSetCertificateContextProperty failed ({}).", GetLastError());
         return resp;
     }

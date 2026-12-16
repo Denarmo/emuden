@@ -29,6 +29,7 @@
 
 #include "den/base/result.h"
 #include "den/platform/media_decode.h"
+#include "den/streaming/fec.h"
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/types.h"
 
@@ -141,15 +142,7 @@ bool ParseApolloFrameHeader(std::span<const std::uint8_t> payload,
                             ParsedFrameHeader& out,
                             int app_version_minor = 450);
 
-/// nanors GF(256) Vandermonde parity encoder/decoder matching Apollo & moonlight-common-c.
-std::vector<std::vector<std::uint8_t>> EncodeNanoRsParity(
-    const std::vector<std::vector<std::uint8_t>>& data_shards,
-    std::size_t parity_count);
-
-bool RecoverNanoRsDataShards(std::vector<std::vector<std::uint8_t>>& data_shards,
-                             std::vector<bool>& data_present,
-                             const std::vector<std::vector<std::uint8_t>>& parity_shards,
-                             const std::vector<bool>& parity_present);
+// nanors GF(256) parity encode/decode lives in den/streaming/fec.h.
 
 struct DepacketizedFrame {
     std::uint32_t frame_index = 0;

@@ -16,14 +16,18 @@ Set-Location $root
 if ($Build) {
     & (Join-Path $PSScriptRoot 'build.ps1') -Preset win -BuildDir $BuildDir -Target den_app -Version $Version
     if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+    & (Join-Path $PSScriptRoot 'build.ps1') -Preset win -BuildDir $BuildDir -Target emuden-host -Version $Version
+    if ($LASTEXITCODE -ne 0) { throw 'host build failed' }
 }
 $bin = Join-Path $BuildDir 'bin'
 $exe = Join-Path $bin 'emuden.exe'
+$hostExe = Join-Path $bin 'emuden-host.exe'
 if (-not (Test-Path $exe)) { throw "no ${exe}: build first (tools\build.ps1 -Preset win) or pass -Build" }
 
 if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
 New-Item -ItemType Directory -Force $Out | Out-Null
 Copy-Item $exe $Out
+if (Test-Path $hostExe) { Copy-Item $hostExe $Out }
 Get-ChildItem $bin -Filter *.dll | Copy-Item -Destination $Out
 # Assets come from the source tree, so a stale copy in the build folder never ships.
 Copy-Item -Recurse (Join-Path $root 'assets') (Join-Path $Out 'assets')
@@ -43,6 +47,7 @@ $third = [ordered]@{
     'LZMA-SDK.txt'      = '.deps\lzma-sdk-src\DOC\lzma-sdk.txt'
     'glslang.txt'       = '.deps\glslang-src\LICENSE.txt'
     'SPIRV-Cross.txt'   = '.deps\spirvcross-src\LICENSE'
+    'Opus.txt'          = '.deps\opus-src\COPYING'
     'Google-Sans-OFL.txt' = 'assets\fonts\OFL.txt'
 }
 foreach ($name in $third.Keys) {
