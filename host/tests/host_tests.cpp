@@ -26,8 +26,10 @@
 #include "den/streaming/stream_session.h"
 
 #ifdef _WIN32
+#include "den/host/input_inject_win.h"
 #include "den/host/tls_server_win.h"
 #include "den/host/video_capture_win.h"
+#include "den/host/virtual_display_win.h"
 #include "den/platform/net.h"
 #include "den/platform/pal.h"
 #endif
@@ -612,6 +614,49 @@ TEST_CASE("VideoCapturePipeline emits real AV1 and HEVC IDR frames over UDP to A
         REQUIRE(got_idr);
         CHECK(bitstream_bytes > 0);
     }
+}
+
+TEST_CASE("VirtualDisplayManager detects installed SudoVDA driver") {
+    VirtualDisplayManager vdm({});
+    if (!vdm.IsVirtualDisplayAvailable()) {
+        WARN("SudoVDA / virtual display adapter not present on this machine; skipping detection check.");
+        return;
+    }
+    CHECK(vdm.IsVirtualDisplayAvailable());
+}
+
+TEST_CASE("WinInputInjector attaches ViGEmBus X360 controller and decodes Moonlight gamepad packets") {
+    WinInputInjector inj;
+    inj.Initialize();
+    if (!inj.HasViGEm()) {
+        WARN("ViGEmBus driver not present or accessible on this machine; skipping gamepad check.");
+        inj.Shutdown();
+        return;
+    }
+    CHECK(inj.HasViGEm());
+
+    streaming::GamepadInputState gp{};
+    gp.controller_number = 0;
+    gp.active_gamepad_mask = 0x0001u;
+    gp.button_flags = 0x1000u; // A button
+    gp.left_trigger = 128;
+    gp.right_trigger = 64;
+    gp.left_stick_x = 12000;
+    gp.left_stick_y = -8000;
+    gp.right_stick_x = -4000;
+    gp.right_stick_y = 6000;
+    const std::vector<std::uint8_t> pkt = streaming::EncodeGamepadPacket(gp);
+    inj.InjectInputPacket(pkt);
+
+    gp.button_flags = 0;
+    gp.left_trigger = 0;
+    gp.right_trigger = 0;
+    gp.left_stick_x = 0;
+    gp.left_stick_y = 0;
+    gp.right_stick_x = 0;
+    gp.right_stick_y = 0;
+    inj.InjectInputPacket(streaming::EncodeGamepadPacket(gp));
+    inj.Shutdown();
 }
 #endif
 

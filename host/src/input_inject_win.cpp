@@ -4,10 +4,13 @@
 #include "den/host/input_inject_win.h"
 
 #include <windows.h>
+#include <setupapi.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <vector>
 
 #include "den/base/log.h"
 
@@ -15,19 +18,50 @@ namespace den::host {
 
 namespace {
 
+constexpr GUID kViGemBusInterfaceGuid = {
+    0x96E42B22u, 0xF5E9u, 0x42F8u, {0xB0u, 0x43u, 0xEDu, 0x0Fu, 0x93u, 0x2Fu, 0x01u, 0x4Fu}};
+
+constexpr ULONG kVigemCommonVersion = 0x0001u;
+constexpr DWORD kIoctlVigemPluginTarget =
+    CTL_CODE(FILE_DEVICE_BUS_EXTENDER, 0x801, METHOD_BUFFERED, FILE_WRITE_DATA);
+constexpr DWORD kIoctlVigemUnplugTarget =
+    CTL_CODE(FILE_DEVICE_BUS_EXTENDER, 0x802, METHOD_BUFFERED, FILE_WRITE_DATA);
+constexpr DWORD kIoctlVigemCheckVersion =
+    CTL_CODE(FILE_DEVICE_BUS_EXTENDER, 0x803, METHOD_BUFFERED, FILE_WRITE_DATA);
+constexpr DWORD kIoctlVigemWaitDeviceReady =
+    CTL_CODE(FILE_DEVICE_BUS_EXTENDER, 0x804, METHOD_BUFFERED, FILE_WRITE_DATA);
+constexpr DWORD kIoctlXusbSubmitReport =
+    CTL_CODE(FILE_DEVICE_BUS_EXTENDER, 0xA02, METHOD_BUFFERED, FILE_WRITE_DATA);
+
+struct VigemCheckVersion {
+    ULONG Size;
+    ULONG Version;
+};
+
+struct VigemPluginTarget {
+    ULONG Size;
+    ULONG SerialNo;
+    ULONG TargetType; // 0 = Xbox360Wired
+    USHORT VendorId;
+    USHORT ProductId;
+};
+
+struct VigemUnplugTarget {
+    ULONG Size;
+    ULONG SerialNo;
+};
+
+struct VigemWaitDeviceReady {
+    ULONG Size;
+    ULONG SerialNo;
+};
+
 std::uint16_t ReadLe16(const std::uint8_t* p) {
     return static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8));
 }
 
 std::int16_t ReadBe16S(const std::uint8_t* p) {
     return static_cast<std::int16_t>((static_cast<std::uint16_t>(p[0]) << 8) | p[1]);
-}
-
-std::uint32_t ReadBe32(const std::uint8_t* p) {
-    return (static_cast<std::uint32_t>(p[0]) << 24) |
-           (static_cast<std::uint32_t>(p[1]) << 16) |
-           (static_cast<std::uint32_t>(p[2]) << 8) |
-           static_cast<std::uint32_t>(p[3]);
 }
 
 std::uint32_t ReadLe32(const std::uint8_t* p) {
@@ -48,6 +82,12 @@ struct XusbReport {
     std::int16_t thumb_ry = 0;
 };
 #pragma pack(pop)
+
+struct XusbSubmitReport {
+    ULONG Size;
+    ULONG SerialNo;
+    XusbReport Report;
+};
 
 using PVigemClient = void*;
 using PVigemTarget = void*;
@@ -87,6 +127,10 @@ std::uint16_t MapMoonlightButtonsToXusb(std::uint32_t nv_flags) {
 
 struct WinInputInjector::Impl {
     RumbleCallback on_rumble;
+    HANDLE bus_handle = INVALID_HANDLE_VALUE;
+    ULONG direct_serial = 1;
+    bool direct_pad_plugged = false;
+
     HMODULE vigem_dll = nullptr;
     PVigemClient vigem_client = nullptr;
     PVigemTarget x360_pad = nullptr;
@@ -101,7 +145,66 @@ struct WinInputInjector::Impl {
     FnTargetRemove fn_target_remove = nullptr;
     FnX360Update fn_x360_update = nullptr;
 
+    bool TryOpenDirectViGEmBus() {
+        HDEVINFO devs = SetupDiGetClassDevsW(
+            &kViGemBusInterfaceGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (devs == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        SP_DEVICE_INTERFACE_DATA if_data{};
+        if_data.cbSize = sizeof(if_data);
+        for (DWORD i = 0; SetupDiEnumDeviceInterfaces(devs, nullptr, &kViGemBusInterfaceGuid, i, &if_data); ++i) {
+            DWORD needed = 0;
+            SetupDiGetDeviceInterfaceDetailW(devs, &if_data, nullptr, 0, &needed, nullptr);
+            if (needed == 0) {
+                continue;
+            }
+            std::vector<std::uint8_t> buf(needed, 0);
+            auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(buf.data());
+            detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+            if (!SetupDiGetDeviceInterfaceDetailW(devs, &if_data, detail, needed, &needed, nullptr)) {
+                continue;
+            }
+            HANDLE h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == nullptr || h == INVALID_HANDLE_VALUE) {
+                continue;
+            }
+            VigemCheckVersion ver{sizeof(VigemCheckVersion), kVigemCommonVersion};
+            DWORD br = 0;
+            if (!DeviceIoControl(h, kIoctlVigemCheckVersion, &ver, sizeof(ver), nullptr, 0, &br, nullptr)) {
+                CloseHandle(h);
+                continue;
+            }
+            bool plugged = false;
+            for (ULONG serial = 1; serial <= 4; ++serial) {
+                VigemPluginTarget plug{sizeof(VigemPluginTarget), serial, 0, 0x045Eu, 0x028Eu};
+                if (DeviceIoControl(h, kIoctlVigemPluginTarget, &plug, sizeof(plug), nullptr, 0, &br, nullptr)) {
+                    VigemWaitDeviceReady wr{sizeof(VigemWaitDeviceReady), serial};
+                    DeviceIoControl(h, kIoctlVigemWaitDeviceReady, &wr, sizeof(wr), nullptr, 0, &br, nullptr);
+                    direct_serial = serial;
+                    plugged = true;
+                    break;
+                }
+            }
+            if (plugged) {
+                bus_handle = h;
+                direct_pad_plugged = true;
+                SetupDiDestroyDeviceInfoList(devs);
+                log::Info("host", "ViGEmBus direct virtual Xbox 360 controller attached (serial={}).", direct_serial);
+                return true;
+            }
+            CloseHandle(h);
+        }
+        SetupDiDestroyDeviceInfoList(devs);
+        return false;
+    }
+
     void TryLoadViGEm() {
+        if (TryOpenDirectViGEmBus()) {
+            return;
+        }
         const wchar_t* candidates[] = {
             L"ViGEmClient.dll",
             L"C:\\Program Files\\ViGEm Bus Driver\\ViGEmClient.dll",
@@ -154,6 +257,16 @@ struct WinInputInjector::Impl {
     }
 
     void CloseViGEm() {
+        if (bus_handle != INVALID_HANDLE_VALUE) {
+            if (direct_pad_plugged) {
+                VigemUnplugTarget unplug{sizeof(VigemUnplugTarget), direct_serial};
+                DWORD br = 0;
+                DeviceIoControl(bus_handle, kIoctlVigemUnplugTarget, &unplug, sizeof(unplug), nullptr, 0, &br, nullptr);
+                direct_pad_plugged = false;
+            }
+            CloseHandle(bus_handle);
+            bus_handle = INVALID_HANDLE_VALUE;
+        }
         if (vigem_client && x360_pad) {
             if (fn_target_remove) fn_target_remove(vigem_client, x360_pad);
             if (fn_target_free) fn_target_free(x360_pad);
@@ -190,14 +303,16 @@ void WinInputInjector::Shutdown() {
 }
 
 bool WinInputInjector::HasViGEm() const {
-    return impl_ && impl_->vigem_client != nullptr && impl_->x360_pad != nullptr;
+    return impl_ &&
+           ((impl_->bus_handle != INVALID_HANDLE_VALUE && impl_->direct_pad_plugged) ||
+            (impl_->vigem_client != nullptr && impl_->x360_pad != nullptr));
 }
 
 void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
     if (packet.size() < 8) {
         return;
     }
-    const std::uint32_t inner_type = ReadBe32(packet.data() + 4);
+    const std::uint32_t inner_type = ReadLe32(packet.data() + 4);
     const std::uint8_t* p = packet.data() + 8;
     const std::size_t rem = packet.size() - 8;
 
@@ -253,9 +368,9 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
     }
 
     // 0x00000003 (key down) / 0x00000004 (key up)
-    if ((inner_type == 0x00000003u || inner_type == 0x00000004u) && rem >= 2) {
+    if ((inner_type == 0x00000003u || inner_type == 0x00000004u) && rem >= 3) {
         const bool up = (inner_type == 0x00000004u);
-        const std::uint16_t vk = static_cast<std::uint16_t>(p[0] | (static_cast<std::uint16_t>(p[1]) << 8));
+        const std::uint16_t vk = ReadLe16(p + 1);
         INPUT in{};
         in.type = INPUT_KEYBOARD;
         in.ki.wVk = static_cast<WORD>(vk & 0xFFu);
@@ -282,7 +397,13 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
         rep.thumb_ly = static_cast<std::int16_t>(ReadLe16(p + 14));
         rep.thumb_rx = static_cast<std::int16_t>(ReadLe16(p + 16));
         rep.thumb_ry = static_cast<std::int16_t>(ReadLe16(p + 18));
-        impl_->fn_x360_update(impl_->vigem_client, impl_->x360_pad, rep);
+        if (impl_->bus_handle != INVALID_HANDLE_VALUE && impl_->direct_pad_plugged) {
+            XusbSubmitReport sub{sizeof(XusbSubmitReport), impl_->direct_serial, rep};
+            DWORD br = 0;
+            DeviceIoControl(impl_->bus_handle, kIoctlXusbSubmitReport, &sub, sizeof(sub), nullptr, 0, &br, nullptr);
+        } else if (impl_->fn_x360_update) {
+            impl_->fn_x360_update(impl_->vigem_client, impl_->x360_pad, rep);
+        }
     }
 }
 

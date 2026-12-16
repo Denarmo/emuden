@@ -297,8 +297,8 @@ MutualTlsResponse MutualTlsHttpGet(const MutualTlsRequest& request) {
         return resp;
     }
     jmethodID mid = jni.env->GetStaticMethodID(
-        cls, "mutualTlsHttpGet",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)[Ljava/lang/String;");
+        cls, "mutualTlsHttpGetRaw",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)[Ljava/lang/Object;");
     if (!mid) {
         resp.error = TakeException(jni.env);
         return resp;
@@ -314,9 +314,24 @@ MutualTlsResponse MutualTlsHttpGet(const MutualTlsRequest& request) {
         resp.error = TakeException(jni.env);
         return resp;
     }
-    const std::string status_str = TakeString(jni.env, jni.env->GetObjectArrayElement(arr, 0));
-    resp.status = static_cast<int>(std::strtol(status_str.c_str(), nullptr, 10));
-    resp.body = TakeString(jni.env, jni.env->GetObjectArrayElement(arr, 1));
+    if (jobject status_obj = jni.env->GetObjectArrayElement(arr, 0)) {
+        if (jclass int_cls = jni.env->GetObjectClass(status_obj)) {
+            if (jmethodID int_val = jni.env->GetMethodID(int_cls, "intValue", "()I")) {
+                resp.status = static_cast<int>(jni.env->CallIntMethod(status_obj, int_val));
+            }
+        }
+    }
+    if (jobject body_obj = jni.env->GetObjectArrayElement(arr, 1)) {
+        auto body_bytes = static_cast<jbyteArray>(body_obj);
+        const jsize len = jni.env->GetArrayLength(body_bytes);
+        if (len > 0) {
+            jbyte* raw = jni.env->GetByteArrayElements(body_bytes, nullptr);
+            if (raw) {
+                resp.body.assign(reinterpret_cast<const char*>(raw), static_cast<std::size_t>(len));
+                jni.env->ReleaseByteArrayElements(body_bytes, raw, JNI_ABORT);
+            }
+        }
+    }
     resp.error = TakeString(jni.env, jni.env->GetObjectArrayElement(arr, 2));
     return resp;
 }

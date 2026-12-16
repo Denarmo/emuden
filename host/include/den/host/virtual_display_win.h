@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "den/base/result.h"
@@ -63,11 +65,17 @@ public:
     std::string ActiveVirtualGdiName() const;
 
 private:
+    void CleanupSudoVdaLocked();
+
     std::filesystem::path backup_file_;
     mutable std::mutex mutex_;
     bool isolated_ = false;
     std::string active_virtual_gdi_;
     std::vector<ActiveDisplayBackupEntry> backup_entries_;
+    void* sudovda_handle_ = nullptr;
+    bool sudovda_display_added_ = false;
+    std::atomic<bool> watchdog_stop_{false};
+    std::thread watchdog_thread_;
 };
 
 } // namespace den::host

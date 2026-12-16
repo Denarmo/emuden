@@ -6,10 +6,12 @@
 // Refresh Apps, Network Auto-Tune, Stream Settings, and Unpair actions.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -53,6 +55,49 @@ std::filesystem::path HostShortcutsDir() {
 
 std::filesystem::path HostCoverFile(const streaming::HostProfile& host, int app_id) {
     return StreamingDir() / "covers" / host.id / (std::to_string(app_id) + ".jpg");
+}
+
+bool HasValidImageMagicBytes(std::string_view data) {
+    if (data.size() < 512) {
+        return false;
+    }
+    const auto u = [&](std::size_t i) { return static_cast<unsigned char>(data[i]); };
+    if (u(0) == 0xFF && u(1) == 0xD8 && u(2) == 0xFF) { // JPEG
+        return true;
+    }
+    if (u(0) == 0x89 && u(1) == 'P' && u(2) == 'N' && u(3) == 'G') { // PNG
+        return true;
+    }
+    if (u(0) == 'R' && u(1) == 'I' && u(2) == 'F' && u(3) == 'F' && u(8) == 'W' && u(9) == 'E' && u(10) == 'B' &&
+        u(11) == 'P') { // WebP
+        return true;
+    }
+    return false;
+}
+
+bool HasValidImageMagicFile(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || std::filesystem::file_size(path, ec) < 512) {
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return false;
+    }
+    std::array<char, 12> hdr{};
+    in.read(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+    if (in.gcount() < 12) {
+        return false;
+    }
+    const auto u = [&](std::size_t i) { return static_cast<unsigned char>(hdr[i]); };
+    if (u(0) == 0xFF && u(1) == 0xD8 && u(2) == 0xFF) {
+        return true;
+    }
+    if (u(0) == 0x89 && u(1) == 'P' && u(2) == 'N' && u(3) == 'G') {
+        return true;
+    }
+    return u(0) == 'R' && u(1) == 'I' && u(2) == 'F' && u(3) == 'F' && u(8) == 'W' && u(9) == 'E' && u(10) == 'B' &&
+           u(11) == 'P';
 }
 
 std::mutex& CoverCacheMutex() {
@@ -100,14 +145,15 @@ void StartCoverFetchJob(const streaming::HostProfile& host, std::vector<streamin
                 }
                 const std::filesystem::path dest = dir / "covers" / host.id / (std::to_string(app.id) + ".jpg");
                 std::error_code ec;
-                if (std::filesystem::is_regular_file(dest, ec)) {
+                if (HasValidImageMagicFile(dest)) {
                     continue;
                 }
                 std::string payload;
-                if (identity && app.has_cover) {
+                if (identity) {
                     if (auto bytes = streaming::FetchAppAsset(host, *identity, app.id)) {
-                        if (bytes->size() >= 512) {
-                            payload.assign(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+                        const std::string_view raw(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+                        if (HasValidImageMagicBytes(raw)) {
+                            payload.assign(raw);
                         }
                     }
                 }
@@ -125,7 +171,7 @@ void StartCoverFetchJob(const streaming::HostProfile& host, std::vector<streamin
                         req.url = url;
                         req.timeout_seconds = 8;
                         const pal::HttpResponse res = pal::HttpGet(req);
-                        if (res.status == 200 && res.body.size() >= 512) {
+                        if (res.status == 200 && HasValidImageMagicBytes(res.body)) {
                             payload = res.body;
                             break;
                         }
@@ -443,12 +489,11 @@ void BuildPairedPcTabContent(
         apps.push_back(std::move(desktop));
     }
 
-    // Queue missing Steam cover downloads asynchronously so box art populates live.
+    // Queue missing or previously corrupted Steam cover downloads so box art populates live.
     std::vector<streaming::RemoteApp> missing_covers;
-    std::error_code ec;
     for (const streaming::RemoteApp& app : apps) {
         if ((app.has_cover || (app.is_steam && !app.steam_appid.empty())) &&
-            !std::filesystem::is_regular_file(HostCoverFile(host, app.id), ec)) {
+            !HasValidImageMagicFile(HostCoverFile(host, app.id))) {
             missing_covers.push_back(app);
         }
     }
@@ -527,7 +572,7 @@ void BuildPairedPcTabContent(
             }
             std::string cover_path;
             const std::filesystem::path cf = HostCoverFile(host, app.id);
-            if (std::filesystem::is_regular_file(cf, ec)) {
+            if (HasValidImageMagicFile(cf)) {
                 cover_path = PathToUtf8(cf);
             }
             auto* tile = row->Emplace<ui::Tile>(app.title, std::move(cover_path), GRID_COVER_W, GRID_COVER_H);

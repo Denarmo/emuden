@@ -202,6 +202,79 @@ public final class ArtemisCrypto {
     }
 
     /**
+     * Binary-safe mutual-TLS HTTP/1.1 GET for endpoints like /appasset that return JPEG/PNG bytes.
+     * Returns [Integer statusCode, byte[] bodyBytes, String error].
+     */
+    public static Object[] mutualTlsHttpGetRaw(String urlStr, String clientCertPem, String clientKeyPem,
+                                               String pinnedServerCertPem, int timeoutSeconds) {
+        HttpsURLConnection conn = null;
+        try {
+            X509Certificate clientCert = parseCertificate(clientCertPem);
+            PrivateKey clientKey = parsePrivateKey(clientKeyPem);
+            final byte[] pinnedDer = (pinnedServerCertPem != null && !pinnedServerCertPem.isEmpty())
+                    ? pemToDer(pinnedServerCertPem)
+                    : null;
+
+            KeyStore ks = KeyStore.getInstance("PKCS12");
+            ks.load(null, null);
+            ks.setKeyEntry("client", clientKey, new char[0], new Certificate[] {clientCert});
+
+            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(ks, new char[0]);
+
+            TrustManager[] trustManagers = new TrustManager[] {
+                new X509TrustManager() {
+                    @Override
+                    public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+
+                    @Override
+                    public void checkServerTrusted(X509Certificate[] chain, String authType)
+                            throws CertificateException {
+                        if (pinnedDer != null) {
+                            if (chain == null || chain.length == 0
+                                    || !Arrays.equals(chain[0].getEncoded(), pinnedDer)) {
+                                throw new CertificateException(
+                                        "Host TLS certificate did not match paired certificate.");
+                            }
+                        }
+                    }
+
+                    @Override
+                    public X509Certificate[] getAcceptedIssuers() {
+                        return new X509Certificate[0];
+                    }
+                }
+            };
+
+            SSLContext ssl = SSLContext.getInstance("TLS");
+            ssl.init(kmf.getKeyManagers(), trustManagers, RNG);
+
+            URL url = new URL(urlStr);
+            conn = (HttpsURLConnection) url.openConnection();
+            conn.setSSLSocketFactory(ssl.getSocketFactory());
+            conn.setHostnameVerifier((hostname, session) -> true);
+            conn.setInstanceFollowRedirects(false);
+            int ms = Math.max(1, timeoutSeconds) * 1000;
+            conn.setConnectTimeout(ms);
+            conn.setReadTimeout(ms);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "EmuDEN");
+            conn.setRequestProperty("Connection", "close");
+
+            int code = conn.getResponseCode();
+            InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            byte[] bodyBytes = stream != null ? readToEof(stream) : new byte[0];
+            return new Object[] {Integer.valueOf(code), bodyBytes, ""};
+        } catch (Exception e) {
+            return new Object[] {Integer.valueOf(0), new byte[0], describe(e)};
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    /**
      * Plain HTTP/1.1 GET over a raw TCP Socket so LAN Sunshine/Apollo port 47989 pairing works on
      * Android even though network_security.xml disables cleartext for HttpURLConnection/WebView.
      * Returns [statusCode, body, error].
