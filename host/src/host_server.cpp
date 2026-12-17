@@ -246,7 +246,8 @@ struct HostServer::Impl {
         int app_id = 0;
         HostAppEntry app;
         bool is_steam_launch = false;
-        bool active = false;
+        std::atomic<bool> active{false};
+        std::atomic<bool> game_exited_naturally{false};
         int width = 1920;
         int height = 1080;
         int fps = 60;
@@ -265,7 +266,14 @@ struct HostServer::Impl {
 
         SOCKET enet_sock = INVALID_SOCKET;
         std::uint16_t enet_port = 0;
+        std::mutex enet_peer_mutex;
+        sockaddr_in peer_addr{};
+        bool peer_connected = false;
+        std::uint16_t peer_id = 1;
+        std::uint8_t out_session_id = 1;
+
         std::thread enet_thread;
+        std::thread game_monitor_thread;
         std::unique_ptr<VideoCapturePipeline> video;
         std::unique_ptr<AudioCapturePipeline> audio;
         std::unique_ptr<WinInputInjector> input;
@@ -303,22 +311,49 @@ struct HostServer::Impl {
         return app_catalog;
     }
 
-    void EndActiveStreamSession() {
+    void EndActiveStreamSession(bool notify_client = false, const ActiveSession* expected_session = nullptr) {
         std::unique_ptr<ActiveSession> dead;
         {
             std::lock_guard lock(session_mutex);
-            if (!session) {
+            if (!session || (expected_session != nullptr && session.get() != expected_session)) {
                 return;
             }
             dead = std::move(session);
         }
-        dead->active = false;
+        dead->active.store(false);
+        if (notify_client && dead->enet_sock != INVALID_SOCKET) {
+            sockaddr_in peer_addr{};
+            bool peer_connected = false;
+            std::uint16_t peer_id = 1;
+            std::uint8_t out_session_id = 1;
+            {
+                std::lock_guard peer_lock(dead->enet_peer_mutex);
+                peer_addr = dead->peer_addr;
+                peer_connected = dead->peer_connected;
+                peer_id = dead->peer_id;
+                out_session_id = dead->out_session_id;
+            }
+            if (peer_connected) {
+                for (int i = 0; i < 3; ++i) {
+                    const auto disc = BuildHostEnetDisconnectPacket(peer_id, out_session_id, 1, MonotonicMs16());
+                    sendto(dead->enet_sock, reinterpret_cast<const char*>(disc.data()),
+                           static_cast<int>(disc.size()), 0,
+                           reinterpret_cast<const sockaddr*>(&peer_addr), sizeof(peer_addr));
+                    if (i + 1 < 3) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                }
+            }
+        }
         if (dead->enet_sock != INVALID_SOCKET) {
             closesocket(dead->enet_sock);
             dead->enet_sock = INVALID_SOCKET;
         }
         if (dead->enet_thread.joinable()) {
             dead->enet_thread.join();
+        }
+        if (dead->game_monitor_thread.joinable()) {
+            dead->game_monitor_thread.join();
         }
         if (dead->video) {
             dead->video->Stop();
@@ -329,12 +364,19 @@ struct HostServer::Impl {
         if (dead->input) {
             dead->input->Shutdown();
         }
+        if (dead->is_steam_launch && !dead->app.is_big_picture && !dead->app.steam_appid.empty() &&
+            !dead->game_exited_naturally.load()) {
+            log::Info("host", "Stream ended while Steam app {} ({}) was active; closing game.",
+                      dead->app.steam_appid, dead->app.title);
+            TerminateSteamGame(dead->app.steam_appid, dead->app.install_dir);
+        }
         if (dead->is_steam_launch) {
             CloseBigPictureIfNeeded(true);
         }
         if (vdisplay) {
             (void)vdisplay->RestorePhysicalDisplays();
         }
+        WriteStatusFile();
     }
 
     void StartMediaPipelines(ActiveSession* sess, const RtspAnnounceParams& sdp) {
@@ -365,6 +407,47 @@ struct HostServer::Impl {
             std::thread([app = sess->app, root = steam_root] {
                 (void)LaunchHostApp(app, root);
             }).detach();
+        }
+
+        if (sess->app.is_steam && !sess->app.is_big_picture && !sess->app.steam_appid.empty() &&
+            !sess->game_monitor_thread.joinable()) {
+            const std::string appid = sess->app.steam_appid;
+            const std::filesystem::path install_dir = sess->app.install_dir;
+            sess->game_monitor_thread = std::thread([this, sess, appid, install_dir] {
+                bool ever_running = false;
+                std::optional<std::chrono::steady_clock::time_point> stopped_since;
+                while (!stop_requested.load() && sess->active.load()) {
+                    for (int i = 0; i < 5 && !stop_requested.load() && sess->active.load(); ++i) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
+                    if (stop_requested.load() || !sess->active.load()) {
+                        break;
+                    }
+                    const bool running = IsSteamGameRunning(appid, install_dir);
+                    if (!ever_running) {
+                        if (running) {
+                            ever_running = true;
+                            stopped_since.reset();
+                            log::Info("host", "Steam game {} detected as running during stream.", appid);
+                        }
+                        continue;
+                    }
+                    if (running) {
+                        stopped_since.reset();
+                    } else {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (!stopped_since) {
+                            stopped_since = now;
+                        } else if (now - *stopped_since >= std::chrono::seconds(3)) {
+                            log::Info("host", "Steam game {} exited; closing stream.", appid);
+                            sess->game_exited_naturally.store(true);
+                            sess->active.store(false);
+                            std::thread([this, expected = sess] { EndActiveStreamSession(true, expected); }).detach();
+                            return;
+                        }
+                    }
+                }
+            });
         }
 
         sess->input = std::make_unique<WinInputInjector>();
@@ -411,7 +494,7 @@ struct HostServer::Impl {
         std::uint8_t out_session_id = 1;
         sess->last_activity = std::chrono::steady_clock::now();
 
-        while (!stop_requested.load() && sess->active) {
+        while (!stop_requested.load() && sess->active.load()) {
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(sess->enet_sock, &fds);
@@ -420,7 +503,7 @@ struct HostServer::Impl {
                 if (peer_connected &&
                     std::chrono::steady_clock::now() - sess->last_activity > std::chrono::seconds(20)) {
                     log::Info("host", "Streaming client timed out; ending session.");
-                    std::thread([this] { EndActiveStreamSession(); }).detach();
+                    std::thread([this, expected = sess] { EndActiveStreamSession(false, expected); }).detach();
                     return;
                 }
                 continue;
@@ -454,6 +537,13 @@ struct HostServer::Impl {
                     if (peer_id == 0 || peer_id == 0x0FFFu) {
                         peer_id = 1;
                     }
+                    {
+                        std::lock_guard peer_lock(sess->enet_peer_mutex);
+                        sess->peer_addr = peer_addr;
+                        sess->peer_connected = true;
+                        sess->peer_id = peer_id;
+                        sess->out_session_id = out_session_id;
+                    }
                     const std::uint32_t cid = ReadBe32(dg.data() + off + 40);
                     const auto vc = BuildEnetVerifyConnectReply(peer_id, 1, out_session_id, 1, MonotonicMs16(), cid);
                     sendto(sess->enet_sock, reinterpret_cast<const char*>(vc.data()),
@@ -470,7 +560,7 @@ struct HostServer::Impl {
                                static_cast<int>(ack.size()), 0, reinterpret_cast<const sockaddr*>(&peer_addr),
                                sizeof(peer_addr));
                     }
-                    std::thread([this] { EndActiveStreamSession(); }).detach();
+                    std::thread([this, expected = sess] { EndActiveStreamSession(false, expected); }).detach();
                     return;
                 } else if (cmd_num == 5) { // PING
                     if (need_ack && peer_connected) {
@@ -857,7 +947,7 @@ struct HostServer::Impl {
         std::uint64_t g_pkts = 0;
         {
             std::lock_guard lock(const_cast<std::mutex&>(session_mutex));
-            if (session && session->active) {
+            if (session && session->active.load()) {
                 streaming_now = true;
                 active_app = session->app.title;
                 active_client = session->client_ip;
@@ -1092,7 +1182,7 @@ Status HostServer::Start() {
             auto sess = std::make_unique<Impl::ActiveSession>();
             sess->app_id = chosen.id;
             sess->app = chosen;
-            sess->active = true;
+            sess->active.store(true);
             sess->width = std::clamp(std::atoi(get("mode").c_str()), 640, 3840);
             if (const std::string m = get("mode"); !m.empty()) {
                 // mode=WxHxFPS
@@ -1211,7 +1301,7 @@ Status HostServer::Start() {
                 impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, impl_->local_ip_host);
             {
                 std::lock_guard lock(impl_->session_mutex);
-                if (impl_->session && impl_->session->active) {
+                if (impl_->session && impl_->session->active.load()) {
                     p.current_game_id = impl_->session->app_id;
                 }
             }

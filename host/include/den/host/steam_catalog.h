@@ -22,6 +22,7 @@ struct HostAppEntry {
     bool is_big_picture = false;
     std::string steam_appid;
     std::filesystem::path cover_path;
+    std::filesystem::path install_dir;
 };
 
 /// Resolves a deterministic Moonlight App ID for a Steam AppID string (`100000 + steam_id`).
@@ -46,5 +47,14 @@ Status LaunchHostApp(const HostAppEntry& app, const std::optional<std::filesyste
 
 /// Closes Steam Big Picture overlay if `was_steam` is true and closes gently.
 void CloseBigPictureIfNeeded(bool was_steam);
+
+/// Returns true if `file_path` resides cleanly inside `dir_path` (normalized, case-insensitive).
+bool IsPathUnderDirectory(const std::filesystem::path& file_path, const std::filesystem::path& dir_path);
+
+/// Returns true if the given Steam AppID is currently running (via Steam registry or install-dir processes).
+bool IsSteamGameRunning(std::string_view steam_appid, const std::filesystem::path& install_dir);
+
+/// Gracefully closes (WM_CLOSE) and force-terminates any remaining processes belonging to a Steam game.
+void TerminateSteamGame(std::string_view steam_appid, const std::filesystem::path& install_dir);
 
 } // namespace den::host

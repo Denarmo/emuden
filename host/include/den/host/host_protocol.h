@@ -114,4 +114,10 @@ std::vector<std::uint8_t> BuildHostEnetSendReliable(std::uint16_t peer_id,
                                                     std::uint16_t sent_time_ms,
                                                     std::span<const std::uint8_t> payload);
 
+/// Encodes ENet DISCONNECT packet (12 bytes) to terminate a connected client peer.
+std::vector<std::uint8_t> BuildHostEnetDisconnectPacket(std::uint16_t peer_id,
+                                                        std::uint8_t session_id,
+                                                        std::uint16_t reliable_seq,
+                                                        std::uint16_t sent_time_ms);
+
 } // namespace den::host

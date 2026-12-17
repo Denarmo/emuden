@@ -530,4 +530,21 @@ std::vector<std::uint8_t> BuildHostEnetSendReliable(std::uint16_t peer_id,
     return pkt;
 }
 
+std::vector<std::uint8_t> BuildHostEnetDisconnectPacket(std::uint16_t peer_id,
+                                                        std::uint8_t session_id,
+                                                        std::uint16_t reliable_seq,
+                                                        std::uint16_t sent_time_ms) {
+    std::vector<std::uint8_t> pkt;
+    pkt.reserve(12);
+    const std::uint16_t hdr = static_cast<std::uint16_t>(
+        0x8000u | ((static_cast<std::uint16_t>(session_id) & 0x03u) << 12) | (peer_id & 0x0FFFu));
+    AppendBe16(pkt, hdr);
+    AppendBe16(pkt, sent_time_ms);
+    pkt.push_back(0x84u); // ENET_PROTOCOL_COMMAND_DISCONNECT (4) | ACKNOWLEDGE (0x80)
+    pkt.push_back(0xFFu); // channelID = 255
+    AppendBe16(pkt, reliable_seq);
+    AppendBe32(pkt, 0u);
+    return pkt;
+}
+
 } // namespace den::host

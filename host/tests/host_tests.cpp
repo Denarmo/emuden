@@ -96,8 +96,9 @@ TEST_CASE("steam catalog and serverinfo XML round-trip cleanly through client pa
     TempDir tmp;
     const std::filesystem::path steam_root = tmp.dir / "Steam";
     const std::filesystem::path steamapps = steam_root / "steamapps";
+    const std::filesystem::path game_dir = steamapps / "common" / "ELDEN RING";
     const std::filesystem::path libcache = steam_root / "appcache" / "librarycache";
-    std::filesystem::create_directories(steamapps);
+    std::filesystem::create_directories(game_dir);
     std::filesystem::create_directories(libcache);
 
     WriteFileAtomic(steamapps / "libraryfolders.vdf",
@@ -115,6 +116,7 @@ TEST_CASE("steam catalog and serverinfo XML round-trip cleanly through client pa
     CHECK(catalog[1].is_big_picture);
     CHECK(catalog[2].title == "ELDEN RING");
     CHECK(catalog[2].steam_appid == "1245620");
+    CHECK(catalog[2].install_dir.lexically_normal() == game_dir.lexically_normal());
     CHECK_FALSE(catalog[2].cover_path.empty());
     CHECK(BuildBigPictureLaunchUri(catalog[2]) == "steam://rungameid/1245620");
 
@@ -686,4 +688,33 @@ TEST_CASE("FindSteamCoverArt resolves modern Steam hashed librarycache subfolder
 
     const std::filesystem::path found2 = FindSteamCoverArt(tmp.dir, "993090");
     CHECK(found2 == app2_b / "library_capsule.jpg");
+}
+
+TEST_CASE("IsPathUnderDirectory matches descendants case-insensitively and rejects siblings") {
+    const std::filesystem::path dir("C:/Steam/steamapps/common/Game");
+    CHECK(IsPathUnderDirectory("C:/Steam/steamapps/common/Game/game.exe", dir));
+    CHECK(IsPathUnderDirectory("c:\\steam\\steamapps\\common\\game\\Bin\\Win64\\Ship.exe", dir));
+    CHECK(IsPathUnderDirectory("C:/Steam/steamapps/common/Game/game.exe",
+                               std::filesystem::path("C:\\Steam\\steamapps\\common\\Game\\")));
+    CHECK_FALSE(IsPathUnderDirectory("C:/Steam/steamapps/common/Game2/game.exe", dir));
+    CHECK_FALSE(IsPathUnderDirectory(dir, dir));
+    CHECK_FALSE(IsPathUnderDirectory(std::filesystem::path{}, dir));
+    CHECK_FALSE(IsPathUnderDirectory("C:/Steam/steamapps/common/Game/game.exe", std::filesystem::path{}));
+}
+
+TEST_CASE("BuildHostEnetDisconnectPacket encodes ENet DISCONNECT with ACKNOWLEDGE flag") {
+    const std::vector<std::uint8_t> pkt = BuildHostEnetDisconnectPacket(7, 2, 1, 0x1234);
+    REQUIRE(pkt.size() == 12);
+    const std::uint16_t hdr = (static_cast<std::uint16_t>(pkt[0]) << 8) | pkt[1];
+    CHECK(hdr == (0x8000u | (2u << 12) | 7u));
+    CHECK(pkt[2] == 0x12);
+    CHECK(pkt[3] == 0x34);
+    CHECK(pkt[4] == 0x84);
+    CHECK(pkt[5] == 0xFF);
+    CHECK(pkt[6] == 0x00);
+    CHECK(pkt[7] == 0x01);
+    CHECK(pkt[8] == 0x00);
+    CHECK(pkt[9] == 0x00);
+    CHECK(pkt[10] == 0x00);
+    CHECK(pkt[11] == 0x00);
 }
