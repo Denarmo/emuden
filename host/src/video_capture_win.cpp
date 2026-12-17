@@ -173,6 +173,9 @@ struct VideoCapturePipeline::Impl {
     std::mutex endpoint_mutex;
     sockaddr_in client_addr{};
     bool has_client_addr = false;
+    bool punch_pending = false;
+    std::chrono::steady_clock::time_point punch_deadline{};
+    std::chrono::steady_clock::time_point last_punch_sent{};
 
     std::mutex stats_mutex;
     VideoPipelineStats stats;
@@ -1593,8 +1596,28 @@ struct VideoCapturePipeline::Impl {
     }
 
     void RunPingThread() {
+        static constexpr char kPunch[] = "EMUDEN_PUNCH_V1";
         std::array<char, 256> buf{};
         while (!stop.load()) {
+            {
+                sockaddr_in target{};
+                bool do_punch = false;
+                const auto now = std::chrono::steady_clock::now();
+                {
+                    std::lock_guard lock(endpoint_mutex);
+                    if (punch_pending && has_client_addr && now < punch_deadline &&
+                        now - last_punch_sent >= std::chrono::milliseconds(90)) {
+                        target = client_addr;
+                        last_punch_sent = now;
+                        do_punch = true;
+                    }
+                }
+                if (do_punch && udp_sock != INVALID_SOCKET) {
+                    sendto(udp_sock, kPunch, static_cast<int>(sizeof(kPunch) - 1), 0,
+                           reinterpret_cast<const sockaddr*>(&target), sizeof(target));
+                }
+            }
+
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(udp_sock, &fds);
@@ -1616,6 +1639,7 @@ struct VideoCapturePipeline::Impl {
                     }
                     client_addr = from;
                     has_client_addr = true;
+                    punch_pending = false;
                 }
                 {
                     std::lock_guard lock(stats_mutex);
@@ -1961,9 +1985,20 @@ void VideoCapturePipeline::SetClientEndpoint(std::string_view ip, std::uint16_t 
     ca.sin_port = htons(port);
     const std::string ip_s(ip);
     if (inet_pton(AF_INET, ip_s.c_str(), &ca.sin_addr) == 1) {
-        std::lock_guard lock(impl_->endpoint_mutex);
-        impl_->client_addr = ca;
-        impl_->has_client_addr = true;
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard lock(impl_->endpoint_mutex);
+            impl_->client_addr = ca;
+            impl_->has_client_addr = true;
+            impl_->punch_pending = true;
+            impl_->punch_deadline = now + std::chrono::seconds(5);
+            impl_->last_punch_sent = now;
+        }
+        if (impl_->udp_sock != INVALID_SOCKET) {
+            static constexpr char kPunch[] = "EMUDEN_PUNCH_V1";
+            sendto(impl_->udp_sock, kPunch, static_cast<int>(sizeof(kPunch) - 1), 0,
+                   reinterpret_cast<const sockaddr*>(&ca), sizeof(ca));
+        }
     }
 }
 

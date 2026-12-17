@@ -23,10 +23,12 @@
 #include "den/streaming/fec.h"
 #include "den/streaming/lan_rom_client.h"
 #include "den/streaming/moonlight_protocol.h"
+#include "den/streaming/reverse_bridge.h"
 #include "den/streaming/stream_session.h"
 
 #ifdef _WIN32
 #include "den/host/input_inject_win.h"
+#include "den/host/parent_lan_bridge_win.h"
 #include "den/host/tls_server_win.h"
 #include "den/host/video_capture_win.h"
 #include "den/host/virtual_display_win.h"
@@ -734,3 +736,145 @@ TEST_CASE("ParseAnnounceSdp preserves custom video packetSize") {
     CHECK(parsed.packet_size == 1200);
     CHECK(parsed.codec == streaming::Codec::Av1);
 }
+
+#ifdef _WIN32
+TEST_CASE("ParseIpv4Cidr, FormatIpv4Subnet, and IsIpInSubnets handle /22 and /24 accurately") {
+    const auto batcasa = ParseIpv4Cidr("192.168.68.56/22");
+    REQUIRE(batcasa.has_value());
+    CHECK(FormatIpv4Subnet(*batcasa) == "192.168.68.0/22");
+
+    const std::array<Ipv4Subnet, 1> locals{*batcasa};
+    CHECK(IsIpInSubnets(pal::net::Address::Parse("192.168.68.1")->ip, locals));
+    CHECK(IsIpInSubnets(pal::net::Address::Parse("192.168.71.200")->ip, locals));
+    CHECK_FALSE(IsIpInSubnets(pal::net::Address::Parse("192.168.1.40")->ip, locals));
+    CHECK_FALSE(IsIpInSubnets(pal::net::Address::Parse("192.168.72.1")->ip, locals));
+
+    const auto parent = ParseIpv4Cidr("192.168.1.1");
+    REQUIRE(parent.has_value());
+    CHECK(FormatIpv4Subnet(*parent) == "192.168.1.0/24");
+}
+
+TEST_CASE("ParentLanBridge bridges WinHttpServer to ReverseHostBridge and rejects non-whitelisted ports") {
+    pal::net::SetLoopbackOnly(true);
+
+    WinHttpServer http_srv;
+    REQUIRE(http_srv.Start(
+        0, false, {}, {},
+        [](const HttpServerRequest& req) {
+            if (req.path == "/serverinfo") {
+                ServerInfoParams p;
+                p.hostname = "BRIDGE-PC";
+                p.unique_id = "bridge-uid-1";
+                p.https_port = 47984;
+                p.local_ip = "192.168.68.56";
+                p.auto_pair_lan = true;
+                return HttpServerResponse::Text(200, "application/xml", BuildServerInfoXml(p));
+            }
+            return HttpServerResponse::Text(404, "text/plain", "Not found");
+        }).ok);
+
+    streaming::ReverseHostBridge client_bridge(0, 0);
+    REQUIRE(client_bridge.Start().ok);
+
+    ParentLanBridge host_bridge;
+    ParentBridgeHostAdvertisement adv;
+    adv.host_name = "BRIDGE-PC";
+    adv.unique_id = "bridge-uid-1";
+    adv.local_ip = "192.168.68.56";
+    adv.target_connect_ip = "127.0.0.1";
+    adv.http_port = http_srv.Port();
+    adv.https_port = 47984;
+    adv.rtsp_port = 48010;
+    adv.rom_port = 0;
+    adv.auto_pair_lan = true;
+    host_bridge.Start(adv, {}, false);
+    host_bridge.ConnectToClient("127.0.0.1", client_bridge.BridgePort());
+
+    streaming::BridgedHostEndpoint ep;
+    const double t0 = pal::NowSeconds();
+    while (pal::NowSeconds() - t0 < 3.0) {
+        ep = client_bridge.ResolveByKey("bridge-uid-1", {}, {});
+        if (ep.active) {
+            break;
+        }
+        pal::SleepMs(10);
+    }
+    REQUIRE(ep.active);
+    CHECK(host_bridge.HasBridgedClientIp("127.0.0.1"));
+
+    const pal::HttpResponse resp = pal::artemis::PlainHttpGet(
+        std::format("http://{}:{}/serverinfo?uniqueid=0123456789abcdef&uuid=1111", ep.address, ep.http_port), 5);
+    REQUIRE(resp.ok());
+    const auto info = streaming::ParseServerInfoXml(resp.body);
+    REQUIRE(info.ok());
+    CHECK(info.value().hostname == "BRIDGE-PC");
+    CHECK(info.value().unique_id == "bridge-uid-1");
+    CHECK(info.value().auto_pair_lan);
+
+    host_bridge.Stop();
+    client_bridge.Stop();
+    http_srv.Stop();
+
+    // Verify ParentLanBridge rejects OPEN frames targeting non-whitelisted ports.
+    auto forbidden_res = pal::net::ListenTcp(0);
+    auto mock_cli_res = pal::net::ListenTcp(0);
+    REQUIRE(forbidden_res.ok());
+    REQUIRE(mock_cli_res.ok());
+    auto forbidden_srv = forbidden_res.take();
+    auto mock_cli_srv = mock_cli_res.take();
+
+    ParentLanBridge whitelist_bridge;
+    whitelist_bridge.Start(adv, {}, false);
+    whitelist_bridge.ConnectToClient("127.0.0.1", mock_cli_srv->Port());
+
+    std::unique_ptr<pal::net::TcpConnection> accepted;
+    const double wt0 = pal::NowSeconds();
+    while (pal::NowSeconds() - wt0 < 2.0 && !accepted) {
+        accepted = mock_cli_srv->Accept();
+        pal::SleepMs(5);
+    }
+    REQUIRE(accepted != nullptr);
+
+    std::vector<std::uint8_t> rx;
+    std::array<std::uint8_t, 2048> rtmp{};
+    streaming::BridgeFrame hf;
+    const double ht0 = pal::NowSeconds();
+    bool got_hello = false;
+    while (pal::NowSeconds() - ht0 < 2.0 && !got_hello) {
+        const long n = accepted->Receive(rtmp);
+        if (n > 0) {
+            rx.insert(rx.end(), rtmp.begin(), rtmp.begin() + n);
+            if (streaming::TryDecodeBridgeFrame(rx, hf)) {
+                got_hello = (hf.type == streaming::BridgeFrameType::Hello);
+            }
+        } else {
+            pal::SleepMs(2);
+        }
+    }
+    REQUIRE(got_hello);
+
+    const auto bad_open = streaming::EncodeBridgeOpenFrame(42, forbidden_srv->Port());
+    REQUIRE(accepted->Send(bad_open) > 0);
+
+    streaming::BridgeFrame cf;
+    bool got_close = false;
+    const double ct0 = pal::NowSeconds();
+    while (pal::NowSeconds() - ct0 < 2.0 && !got_close) {
+        const long n = accepted->Receive(rtmp);
+        if (n > 0) {
+            rx.insert(rx.end(), rtmp.begin(), rtmp.begin() + n);
+            while (streaming::TryDecodeBridgeFrame(rx, cf)) {
+                if (cf.type == streaming::BridgeFrameType::Close && cf.stream_id == 42) {
+                    got_close = true;
+                    break;
+                }
+            }
+        } else {
+            pal::SleepMs(2);
+        }
+    }
+    CHECK(got_close);
+    CHECK(forbidden_srv->Accept() == nullptr);
+    whitelist_bridge.Stop();
+}
+#endif

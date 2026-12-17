@@ -27,6 +27,7 @@
 #include "den/platform/pal.h"
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/network_quality.h"
+#include "den/streaming/reverse_bridge.h"
 #include "den/streaming/types.h"
 
 #ifdef _WIN32
@@ -587,6 +588,17 @@ public:
                 trigger_auto_discover = true;
             }
         }
+        for (streaming::DiscoveredHost& bh : streaming::ReverseHostBridge::Global().ListDiscoveredHosts()) {
+            const bool dup = std::any_of(discovered.begin(), discovered.end(), [&](const streaming::DiscoveredHost& h) {
+                if (!bh.unique_id.empty() && !h.unique_id.empty() && h.unique_id == bh.unique_id) {
+                    return true;
+                }
+                return h.address == bh.address && h.http_port == bh.http_port;
+            });
+            if (!dup) {
+                discovered.push_back(std::move(bh));
+            }
+        }
         if (trigger_auto_discover) {
             StartDiscoverJob();
         }
@@ -668,5 +680,15 @@ private:
 
 DEN_REGISTER_SCREEN("artemis", ArtemisScreen);
 DEN_REGISTER_RAIL(45, "PC Streaming", "artemis");
+DEN_REGISTRAR([](Registry& r) {
+    r.AddStartup([] {
+        (void)streaming::ReverseHostBridge::Global().Start();
+        streaming::ReverseHostBridge::Global().SetOnChange([] { BumpUiRevision(); });
+    });
+    r.AddShutdown([] {
+        streaming::ReverseHostBridge::Global().SetOnChange({});
+        streaming::ReverseHostBridge::Global().Stop();
+    });
+});
 
 } // namespace den::app

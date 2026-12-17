@@ -29,6 +29,7 @@
 
 #include "den/base/result.h"
 #include "den/platform/media_decode.h"
+#include "den/platform/net.h"
 #include "den/streaming/fec.h"
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/types.h"
@@ -295,16 +296,22 @@ private:
     void ControlLoop(std::string host_address,
                      std::uint16_t control_port,
                      std::uint32_t connect_data,
-                     std::array<std::uint8_t, 16> ri_key);
+                     std::array<std::uint8_t, 16> ri_key,
+                     std::unique_ptr<pal::net::UdpSocket> prebound_sock,
+                     bool bridged_udp_punch);
     void VideoLoop(std::string host_address,
                    std::uint16_t video_port,
                    std::string ping_payload,
-                   ResolvedStreamProfile profile);
+                   ResolvedStreamProfile profile,
+                   std::unique_ptr<pal::net::UdpSocket> prebound_sock,
+                   bool bridged_udp_punch);
     void VideoDecodeLoop(ResolvedStreamProfile profile);
     void AudioLoop(std::string host_address,
                    std::uint16_t audio_port,
                    std::string ping_payload,
-                   int channels);
+                   int channels,
+                   std::unique_ptr<pal::net::UdpSocket> prebound_sock,
+                   bool bridged_udp_punch);
 
     mutable std::mutex state_mu_;
     StreamStats stats_;

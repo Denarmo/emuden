@@ -35,6 +35,7 @@
 #include "den/platform/refresh.h"
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/network_quality.h"
+#include "den/streaming/reverse_bridge.h"
 #include "den/streaming/types.h"
 #include "page_widths.h"
 
@@ -331,10 +332,15 @@ void StartNetworkProbeForHost(const streaming::HostProfile& host, bool apply_set
     Svc().jobs->Run(
         "artemis.probe",
         [host, caps, stream_cfg, metrics_out, profile_out](Job&) {
+            const streaming::BridgedHostEndpoint bridge_ep = streaming::ResolveHostForBridge(host);
             streaming::ProbeConfig cfg;
-            cfg.host_address = host.address;
-            cfg.port = host.http_port;
+            cfg.host_address = bridge_ep.active ? bridge_ep.address : host.address;
+            cfg.port = bridge_ep.active && bridge_ep.http_port != 0 ? bridge_ep.http_port : host.http_port;
             *metrics_out = streaming::ProbeHostNetwork(cfg);
+            if (bridge_ep.active && bridge_ep.rtt_ms > 0.0) {
+                metrics_out->min_rtt_ms = std::max(metrics_out->min_rtt_ms, bridge_ep.rtt_ms);
+                metrics_out->avg_rtt_ms = std::max(metrics_out->avg_rtt_ms, bridge_ep.rtt_ms);
+            }
             *profile_out = streaming::SelectOptimalProfile(*metrics_out, caps, stream_cfg);
             return Status{};
         },

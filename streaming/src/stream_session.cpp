@@ -24,6 +24,7 @@
 #include "den/streaming/fec.h"
 #include "den/streaming/frame_pacer.h"
 #include "den/streaming/network_quality.h"
+#include "den/streaming/reverse_bridge.h"
 
 namespace den::streaming {
 
@@ -1149,16 +1150,25 @@ void StreamSession::RunSession(StreamSessionConfig config) {
     // 1. Query /serverinfo for current game, HTTPS port, and Apollo virtual display support.
     SetStatus(StreamState::Connecting, "Querying " + config.host.name + "...");
     HostProfile host = config.host;
+    BridgedHostEndpoint bridge_ep = ResolveHostForBridge(host);
     ServerInfo info{};
     const double t_serverinfo = pal::NowSeconds();
     if (auto si = FetchServerInfo(host, id->unique_id)) {
         info = *si;
-        host.https_port = info.https_port;
+        if (!info.unique_id.empty()) {
+            host.unique_id = info.unique_id;
+            if (!bridge_ep.active) {
+                bridge_ep = ResolveHostForBridge(host);
+            }
+        }
+        if (info.https_port != 0) {
+            host.https_port = info.https_port;
+        }
         host.supports_apollo_virtual_display =
             host.supports_apollo_virtual_display || info.supports_apollo_virtual_display;
-        log::Info("artemis", "/serverinfo completed in {:.1f} ms (https_port={}, vd={}, currentgame={})",
+        log::Info("artemis", "/serverinfo completed in {:.1f} ms (https_port={}, vd={}, currentgame={}, bridged={})",
                   (pal::NowSeconds() - t_serverinfo) * 1000.0, host.https_port,
-                  host.supports_apollo_virtual_display, info.current_game_id);
+                  host.supports_apollo_virtual_display, info.current_game_id, bridge_ep.active);
     } else {
         log::Warn("artemis", "/serverinfo failed in {:.1f} ms (continuing with saved host): {}",
                   (pal::NowSeconds() - t_serverinfo) * 1000.0, si.error());
@@ -1190,11 +1200,15 @@ void StreamSession::RunSession(StreamSessionConfig config) {
     }
 
     ProbeConfig pcfg;
-    pcfg.host_address = host.address;
-    pcfg.port = host.http_port;
+    pcfg.host_address = bridge_ep.active ? bridge_ep.address : host.address;
+    pcfg.port = bridge_ep.active ? bridge_ep.http_port : host.http_port;
     pcfg.probe_count = 6;
     pcfg.timeout_ms = 2400;
-    const NetworkMetrics metrics = ProbeHostNetwork(pcfg);
+    NetworkMetrics metrics = ProbeHostNetwork(pcfg);
+    if (bridge_ep.active && bridge_ep.rtt_ms > 0.0) {
+        metrics.min_rtt_ms = std::max(metrics.min_rtt_ms, bridge_ep.rtt_ms);
+        metrics.avg_rtt_ms = std::max(metrics.avg_rtt_ms, bridge_ep.rtt_ms);
+    }
     StreamSettings settings = config.settings;
     if (host.supports_apollo_virtual_display) {
         settings.virtual_display = true;
@@ -1278,8 +1292,30 @@ void StreamSession::RunSession(StreamSessionConfig config) {
     // 4. Stateless per-request RTSP negotiation (Apollo closes the TCP socket after each command).
     SetStatus(StreamState::Connecting, "Negotiating RTSP session...");
     RtspEndpoint rtsp_ep = ParseRtspEndpoint(launch->rtsp_session_url, host.address);
-    if (rtsp_ep.host.empty() || rtsp_ep.host == "0.0.0.0" || rtsp_ep.host == "::") {
+    if (bridge_ep.active && bridge_ep.rtsp_port != 0) {
+        rtsp_ep.host = bridge_ep.address;
+        rtsp_ep.port = bridge_ep.rtsp_port;
+    } else if (rtsp_ep.host.empty() || rtsp_ep.host == "0.0.0.0" || rtsp_ep.host == "::") {
         rtsp_ep.host = host.address;
+    }
+
+    const bool bridged_punch = bridge_ep.active && !bridge_ep.client_lan_ip.empty();
+    std::unique_ptr<pal::net::UdpSocket> pre_audio_sock;
+    std::unique_ptr<pal::net::UdpSocket> pre_video_sock;
+    std::unique_ptr<pal::net::UdpSocket> pre_control_sock;
+    if (bridged_punch) {
+        auto a_res = pal::net::OpenUdp(0, false);
+        auto v_res = pal::net::OpenUdp(0, false);
+        auto c_res = pal::net::OpenUdp(0, false);
+        if (!a_res || !v_res || !c_res) {
+            return fail("[UDP] Could not pre-bind client UDP sockets for cross-router NAT punch.");
+        }
+        pre_audio_sock = a_res.take();
+        pre_video_sock = v_res.take();
+        pre_control_sock = c_res.take();
+        pre_video_sock->SetReceiveBufferSize(4 * 1024 * 1024);
+        pre_audio_sock->SetReceiveBufferSize(512 * 1024);
+        pre_control_sock->SetReceiveBufferSize(512 * 1024);
     }
 
     const std::string base_rtsp = std::format("rtsp://{}:{}", rtsp_ep.host, rtsp_ep.port);
@@ -1313,8 +1349,23 @@ void StreamSession::RunSession(StreamSessionConfig config) {
         return fail(r.error());
     }
 
+    auto make_setup_headers = [&](std::string_view session_id, std::uint16_t fallback_port,
+                                  const std::unique_ptr<pal::net::UdpSocket>& pre_sock) {
+        const std::uint16_t local_p = pre_sock ? pre_sock->Port() : fallback_port;
+        std::vector<std::pair<std::string, std::string>> h;
+        if (!session_id.empty()) {
+            h.emplace_back("Session", std::string(session_id));
+        }
+        h.emplace_back("Transport", std::format("unicast;X-GS-ClientPort={}-{}", local_p, local_p + 1));
+        if (bridged_punch && pre_sock) {
+            h.emplace_back("X-EmuDEN-Client-IP", bridge_ep.client_lan_ip);
+            h.emplace_back("X-EmuDEN-Client-Port", std::to_string(local_p));
+        }
+        return h;
+    };
+
     auto setup_audio = rtsp_step("RTSP SETUP audio", "SETUP", base_rtsp + "/streamid=audio/0/0",
-                                 {{"Transport", "unicast;X-GS-ClientPort=50000-50001"}});
+                                 make_setup_headers({}, 50000, pre_audio_sock));
     if (!setup_audio) {
         return fail(setup_audio.error());
     }
@@ -1327,8 +1378,7 @@ void StreamSession::RunSession(StreamSessionConfig config) {
                                        : "";
 
     auto setup_video = rtsp_step("RTSP SETUP video", "SETUP", base_rtsp + "/streamid=video/0/0",
-                                 {{"Session", rtsp_session},
-                                  {"Transport", "unicast;X-GS-ClientPort=50002-50003"}});
+                                 make_setup_headers(rtsp_session, 50002, pre_video_sock));
     if (!setup_video) {
         return fail(setup_video.error());
     }
@@ -1339,8 +1389,7 @@ void StreamSession::RunSession(StreamSessionConfig config) {
                                        : "";
 
     auto setup_ctrl = rtsp_step("RTSP SETUP control", "SETUP", base_rtsp + "/streamid=control/13/0",
-                                {{"Session", rtsp_session},
-                                 {"Transport", "unicast;X-GS-ClientPort=50004-50005"}});
+                                make_setup_headers(rtsp_session, 50004, pre_control_sock));
     if (!setup_ctrl) {
         return fail(setup_ctrl.error());
     }
@@ -1369,21 +1418,23 @@ void StreamSession::RunSession(StreamSessionConfig config) {
 
     // 5. Spawn Control, Video, and Audio threads.
     SetStatus(StreamState::Connecting, "Connecting A/V & control channels...");
-    log::Info("artemis", "Starting A/V & control channels (ctrl={}, video={}, audio={})",
-              control_port, video_port, audio_port);
+    log::Info("artemis", "Starting A/V & control channels (ctrl={}, video={}, audio={}, punch={})",
+              control_port, video_port, audio_port, bridged_punch);
     control_thread_ = std::thread(&StreamSession::ControlLoop, this, rtsp_ep.host, control_port,
-                                  connect_data, ri_key);
+                                  connect_data, ri_key, std::move(pre_control_sock), bridged_punch);
     video_decode_thread_ = std::thread(&StreamSession::VideoDecodeLoop, this, profile);
     video_thread_ = std::thread(&StreamSession::VideoLoop, this, rtsp_ep.host, video_port,
-                                video_ping, profile);
+                                video_ping, profile, std::move(pre_video_sock), bridged_punch);
     audio_thread_ = std::thread(&StreamSession::AudioLoop, this, rtsp_ep.host, audio_port,
-                                audio_ping, profile.audio_channels);
+                                audio_ping, profile.audio_channels, std::move(pre_audio_sock), bridged_punch);
 }
 
 void StreamSession::ControlLoop(std::string host_address,
                                 std::uint16_t control_port,
                                 std::uint32_t connect_data,
-                                std::array<std::uint8_t, 16> ri_key) {
+                                std::array<std::uint8_t, 16> ri_key,
+                                std::unique_ptr<pal::net::UdpSocket> prebound_sock,
+                                bool bridged_udp_punch) {
     const auto dst = pal::net::Address::Parse(host_address);
     if (!dst) {
         const std::string err = "[ENet control] Invalid control host IP: " + host_address;
@@ -1391,16 +1442,20 @@ void StreamSession::ControlLoop(std::string host_address,
         stop_requested_.store(true, std::memory_order_release);
         return;
     }
-    const pal::net::Address peer{dst->ip, control_port};
-    auto sock_res = pal::net::OpenUdp(0, false);
-    if (!sock_res) {
-        const std::string err = "[ENet control] Could not open control UDP socket: " + sock_res.error();
-        SetStatus(StreamState::Failed, err, err);
-        stop_requested_.store(true, std::memory_order_release);
-        return;
+    pal::net::Address peer{dst->ip, control_port};
+    bool peer_ready = !bridged_udp_punch;
+    std::unique_ptr<pal::net::UdpSocket> sock = std::move(prebound_sock);
+    if (!sock) {
+        auto sock_res = pal::net::OpenUdp(0, false);
+        if (!sock_res) {
+            const std::string err = "[ENet control] Could not open control UDP socket: " + sock_res.error();
+            SetStatus(StreamState::Failed, err, err);
+            stop_requested_.store(true, std::memory_order_release);
+            return;
+        }
+        sock = sock_res.take();
+        sock->SetReceiveBufferSize(512 * 1024);
     }
-    auto sock = sock_res.take();
-    sock->SetReceiveBufferSize(512 * 1024);
 
     std::random_device rd;
     const std::uint32_t connect_id = (static_cast<std::uint32_t>(rd()) | 1u);
@@ -1414,14 +1469,21 @@ void StreamSession::ControlLoop(std::string host_address,
     std::uint32_t enc_seq = 0;
 
     auto send_connect = [&] {
+        if (!peer_ready) {
+            return;
+        }
         const auto pkt = BuildEnetConnectPacket(connect_id, connect_data, MonotonicMs16(), 0);
         sock->SendTo(peer, pkt);
     };
 
     const double connect_start = pal::NowSeconds();
-    send_connect();
-    log::Info("artemis", "[ENet control] CONNECT sent to {}:{} (connect_data={})",
-              host_address, control_port, connect_data);
+    if (peer_ready) {
+        send_connect();
+        log::Info("artemis", "[ENet control] CONNECT sent to {}:{} (connect_data={})",
+                  host_address, control_port, connect_data);
+    } else {
+        log::Info("artemis", "[ENet control] Waiting for host UDP NAT punch on port {}...", sock->Port());
+    }
     double last_connect_sent = connect_start;
     double last_periodic_ping = connect_start;
     double last_enet_ping = connect_start;
@@ -1459,7 +1521,7 @@ void StreamSession::ControlLoop(std::string host_address,
                 stop_requested_.store(true, std::memory_order_release);
                 break;
             }
-            if (now - last_connect_sent >= 0.25) {
+            if (peer_ready && now - last_connect_sent >= 0.25) {
                 send_connect();
                 last_connect_sent = now;
             }
@@ -1468,6 +1530,19 @@ void StreamSession::ControlLoop(std::string host_address,
         bool had_activity = false;
         while (auto dg = sock->Receive()) {
             had_activity = true;
+            if (bridged_udp_punch && dg->from.ip != 0 && dg->from.port != 0 &&
+                (!peer_ready || (IsUdpPunchPacket(dg->data) && dg->from != peer))) {
+                peer = dg->from;
+                peer_ready = true;
+                log::Info("artemis", "[ENet control] [NAT punch] Learned direct peer {}", peer.ToString());
+                if (!connected) {
+                    send_connect();
+                    last_connect_sent = pal::NowSeconds();
+                }
+            }
+            if (IsUdpPunchPacket(dg->data)) {
+                continue;
+            }
             if (!connected) {
                 EnetVerifyConnectInfo vc{};
                 if (ParseEnetVerifyConnect(dg->data, vc)) {
@@ -1620,7 +1695,9 @@ void StreamSession::ControlLoop(std::string host_address,
 void StreamSession::VideoLoop(std::string host_address,
                               std::uint16_t video_port,
                               std::string ping_payload,
-                              ResolvedStreamProfile profile) {
+                              ResolvedStreamProfile profile,
+                              std::unique_ptr<pal::net::UdpSocket> prebound_sock,
+                              bool bridged_udp_punch) {
     const auto dst = pal::net::Address::Parse(host_address);
     if (!dst) {
         const std::string err = "[Video] Invalid video host IP: " + host_address;
@@ -1629,22 +1706,28 @@ void StreamSession::VideoLoop(std::string host_address,
         video_queue_cv_.notify_all();
         return;
     }
-    const pal::net::Address peer{dst->ip, video_port};
-    auto sock_res = pal::net::OpenUdp(0, false);
-    if (!sock_res) {
-        const std::string err = "[Video] Could not open video UDP socket: " + sock_res.error();
-        SetStatus(StreamState::Failed, err, err);
-        stop_requested_.store(true, std::memory_order_release);
-        video_queue_cv_.notify_all();
-        return;
+    pal::net::Address peer{dst->ip, video_port};
+    bool peer_ready = !bridged_udp_punch;
+    std::unique_ptr<pal::net::UdpSocket> sock = std::move(prebound_sock);
+    if (!sock) {
+        auto sock_res = pal::net::OpenUdp(0, false);
+        if (!sock_res) {
+            const std::string err = "[Video] Could not open video UDP socket: " + sock_res.error();
+            SetStatus(StreamState::Failed, err, err);
+            stop_requested_.store(true, std::memory_order_release);
+            video_queue_cv_.notify_all();
+            return;
+        }
+        sock = sock_res.take();
+        sock->SetReceiveBufferSize(4 * 1024 * 1024);
     }
-    auto sock = sock_res.take();
-    sock->SetReceiveBufferSize(4 * 1024 * 1024);
 
     ApolloVideoDepacketizer depacketizer(profile.codec, 2);
     AdaptiveBitrateController abr(profile, true);
     std::uint32_t ping_seq = 1;
-    sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+    if (peer_ready) {
+        sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+    }
     const double video_start = pal::NowSeconds();
     double last_ping = video_start;
     double last_abr = video_start;
@@ -1654,7 +1737,7 @@ void StreamSession::VideoLoop(std::string host_address,
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const double now = pal::NowSeconds();
-        if (now - last_ping >= 0.50) {
+        if (peer_ready && now - last_ping >= 0.50) {
             sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
             last_ping = now;
         }
@@ -1666,6 +1749,17 @@ void StreamSession::VideoLoop(std::string host_address,
         bool got_packet = false;
         while (auto dg = sock->Receive()) {
             got_packet = true;
+            if (bridged_udp_punch && dg->from.ip != 0 && dg->from.port != 0 &&
+                (!peer_ready || (IsUdpPunchPacket(dg->data) && dg->from != peer))) {
+                peer = dg->from;
+                peer_ready = true;
+                log::Info("artemis", "[Video] [NAT punch] Learned direct peer {}", peer.ToString());
+                sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+                last_ping = now;
+            }
+            if (IsUdpPunchPacket(dg->data)) {
+                continue;
+            }
             saw_video_packet = true;
             const bool was_waiting = depacketizer.WaitingForIdr();
             bool needs_idr = false;
@@ -1835,18 +1929,24 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
 void StreamSession::AudioLoop(std::string host_address,
                               std::uint16_t audio_port,
                               std::string ping_payload,
-                              int channels) {
+                              int channels,
+                              std::unique_ptr<pal::net::UdpSocket> prebound_sock,
+                              bool bridged_udp_punch) {
     const auto dst = pal::net::Address::Parse(host_address);
     if (!dst) {
         return;
     }
-    const pal::net::Address peer{dst->ip, audio_port};
-    auto sock_res = pal::net::OpenUdp(0, false);
-    if (!sock_res) {
-        return;
+    pal::net::Address peer{dst->ip, audio_port};
+    bool peer_ready = !bridged_udp_punch;
+    std::unique_ptr<pal::net::UdpSocket> sock = std::move(prebound_sock);
+    if (!sock) {
+        auto sock_res = pal::net::OpenUdp(0, false);
+        if (!sock_res) {
+            return;
+        }
+        sock = sock_res.take();
+        sock->SetReceiveBufferSize(512 * 1024);
     }
-    auto sock = sock_res.take();
-    sock->SetReceiveBufferSize(512 * 1024);
 
     const int eff_ch = std::clamp(channels, 1, 2);
     auto decoder = pal::media::OpusAudioDecoder::Create(48000, eff_ch);
@@ -1866,13 +1966,15 @@ void StreamSession::AudioLoop(std::string host_address,
     }
 
     std::uint32_t ping_seq = 1;
-    sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+    if (peer_ready) {
+        sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+    }
     double last_ping = pal::NowSeconds();
 
     std::vector<std::int16_t> pcm;
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const double now = pal::NowSeconds();
-        if (now - last_ping >= 0.50) {
+        if (peer_ready && now - last_ping >= 0.50) {
             sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
             last_ping = now;
         }
@@ -1880,6 +1982,17 @@ void StreamSession::AudioLoop(std::string host_address,
         bool got = false;
         while (auto dg = sock->Receive()) {
             got = true;
+            if (bridged_udp_punch && dg->from.ip != 0 && dg->from.port != 0 &&
+                (!peer_ready || (IsUdpPunchPacket(dg->data) && dg->from != peer))) {
+                peer = dg->from;
+                peer_ready = true;
+                log::Info("artemis", "[Audio] [NAT punch] Learned direct peer {}", peer.ToString());
+                sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+                last_ping = now;
+            }
+            if (IsUdpPunchPacket(dg->data)) {
+                continue;
+            }
             if (dg->data.size() <= 12) {
                 continue;
             }

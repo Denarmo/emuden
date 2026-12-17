@@ -17,6 +17,7 @@
 #include "den/platform/artemis_crypto.h"
 #include "den/platform/net.h"
 #include "den/platform/pal.h"
+#include "den/streaming/reverse_bridge.h"
 
 namespace den::streaming {
 
@@ -660,6 +661,32 @@ std::vector<DiscoveredHost> DiscoverLanHosts(int timeout_ms) {
         }
         pal::SleepMs(10);
     }
+
+    for (DiscoveredHost& bh : ReverseHostBridge::Global().ListDiscoveredHosts()) {
+        auto existing = std::find_if(found.begin(), found.end(), [&](const DiscoveredHost& h) {
+            if (!bh.unique_id.empty() && !h.unique_id.empty() && h.unique_id == bh.unique_id) {
+                return true;
+            }
+            return h.address == bh.address && h.http_port == bh.http_port;
+        });
+        if (existing != found.end()) {
+            if (bh.is_emuden_host) {
+                existing->is_emuden_host = true;
+                existing->is_apollo = true;
+                if (bh.rom_port != 0) {
+                    existing->rom_port = bh.rom_port;
+                }
+            }
+            if (bh.auto_pair_lan) {
+                existing->auto_pair_lan = true;
+            }
+            if (!bh.unique_id.empty() && existing->unique_id.empty()) {
+                existing->unique_id = bh.unique_id;
+            }
+        } else {
+            found.push_back(std::move(bh));
+        }
+    }
     return found;
 }
 
@@ -906,31 +933,59 @@ std::string ComputePairingChallengeHash(std::string_view pin,
     return Sha256Hex(combined.data(), combined.size());
 }
 
+namespace {
+
+HostProfile EffectiveHostForTransport(const HostProfile& host) {
+    const BridgedHostEndpoint ep = ResolveHostForBridge(host);
+    if (!ep.active) {
+        return host;
+    }
+    HostProfile eff = host;
+    eff.address = ep.address;
+    if (ep.http_port != 0) {
+        eff.http_port = ep.http_port;
+    }
+    if (ep.https_port != 0) {
+        eff.https_port = ep.https_port;
+    }
+    if (ep.rom_port != 0) {
+        eff.rom_port = ep.rom_port;
+    }
+    return eff;
+}
+
+} // namespace
+
 std::string BuildServerInfoUrl(const HostProfile& host, std::string_view client_unique_id) {
-    return std::format("http://{}:{}/serverinfo?uniqueid={}&uuid={}", host.address, host.http_port,
+    const HostProfile eff = EffectiveHostForTransport(host);
+    return std::format("http://{}:{}/serverinfo?uniqueid={}&uuid={}", eff.address, eff.http_port,
                        client_unique_id, RandomUuidHex());
 }
 
 std::string BuildAppListUrl(const HostProfile& host, std::string_view client_unique_id) {
-    return std::format("https://{}:{}/applist?uniqueid={}&uuid={}", host.address, host.https_port,
+    const HostProfile eff = EffectiveHostForTransport(host);
+    return std::format("https://{}:{}/applist?uniqueid={}&uuid={}", eff.address, eff.https_port,
                        client_unique_id, RandomUuidHex());
 }
 
 std::string BuildPairStageUrl(const HostProfile& host,
                               std::string_view client_unique_id,
                               std::string_view stage_params) {
+    const HostProfile eff = EffectiveHostForTransport(host);
     return std::format("http://{}:{}/pair?uniqueid={}&uuid={}&devicename=roth&updateState=1&{}",
-                       host.address, host.http_port, client_unique_id, RandomUuidHex(), stage_params);
+                       eff.address, eff.http_port, client_unique_id, RandomUuidHex(), stage_params);
 }
 
 std::string BuildUnpairUrl(const HostProfile& host, std::string_view client_unique_id) {
-    return std::format("http://{}:{}/unpair?uniqueid={}&uuid={}", host.address, host.http_port,
+    const HostProfile eff = EffectiveHostForTransport(host);
+    return std::format("http://{}:{}/unpair?uniqueid={}&uuid={}", eff.address, eff.http_port,
                        client_unique_id, RandomUuidHex());
 }
 
 std::string BuildLaunchUrl(const HostProfile& host,
                            std::string_view client_unique_id,
                            const LaunchParams& params) {
+    const HostProfile eff = EffectiveHostForTransport(host);
     const char* verb = params.resume ? "resume" : "launch";
     const int surround_info = params.profile.audio_channels == 8 ? 0x00FF0008
                               : params.profile.audio_channels == 6 ? 0x003F0006
@@ -939,7 +994,7 @@ std::string BuildLaunchUrl(const HostProfile& host,
         "https://{}:{}/{}?uniqueid={}&uuid={}&appid={}&mode={}x{}x{}&additionalStates=1&sops={}"
         "&rikey={}&rikeyid={}&localAudioPlayMode={}&surroundAudioInfo={}&remoteControllersBitmap={}"
         "&gcmap={}&gcpersist=1&hdrMode={}&virtualDisplay={}&scaleFactor=100&corever=0",
-        host.address, host.https_port, verb, client_unique_id, RandomUuidHex(),
+        eff.address, eff.https_port, verb, client_unique_id, RandomUuidHex(),
         static_cast<std::uint32_t>(params.app_id),
         params.profile.width, params.profile.height, params.profile.fps, params.sops ? 1 : 0,
         params.ri_key_hex, params.ri_key_id, params.local_audio_play_mode ? 1 : 0, surround_info,
@@ -948,7 +1003,8 @@ std::string BuildLaunchUrl(const HostProfile& host,
 }
 
 std::string BuildCancelUrl(const HostProfile& host, std::string_view client_unique_id) {
-    return std::format("https://{}:{}/cancel?uniqueid={}&uuid={}", host.address, host.https_port,
+    const HostProfile eff = EffectiveHostForTransport(host);
+    return std::format("https://{}:{}/cancel?uniqueid={}&uuid={}", eff.address, eff.https_port,
                        client_unique_id, RandomUuidHex());
 }
 
@@ -1142,10 +1198,11 @@ Result<std::vector<std::uint8_t>> FetchAppAsset(const HostProfile& host,
     if (identity.cert_pem.empty() || identity.key_pem.empty()) {
         return Status::Fail("Client certificate or private key is missing.");
     }
+    const HostProfile eff = EffectiveHostForTransport(host);
     const PairingTransport transport = ResolveTransport(custom_transport);
     pal::artemis::MutualTlsRequest req;
     req.url = std::format("https://{}:{}/appasset?uniqueid={}&uuid={}&appid={}&AssetType=2&AssetIdx=0",
-                          host.address, host.https_port, identity.unique_id, RandomUuidHex(),
+                          eff.address, eff.https_port, identity.unique_id, RandomUuidHex(),
                           static_cast<std::uint32_t>(app_id));
     req.client_cert_pem = identity.cert_pem;
     req.client_key_pem = identity.key_pem;

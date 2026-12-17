@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "den/base/result.h"
 
@@ -23,11 +24,13 @@ struct HostConfig {
     bool serve_lan_roms = true;
     bool expose_steam_library = true;
     bool auto_approve_lan_pin = true;
+    bool enable_parent_lan_bridge = true;
     int config_version = 2;
     int max_bitrate_kbps = 120000;
     int target_fps_cap = 120;
     std::string preferred_codec = "auto"; // auto, av1, hevc, h264
     int fec_percentage = 15;
+    std::vector<std::string> extra_parent_subnets;
 };
 
 /// Returns the host subdirectory `<data_dir>/host`.

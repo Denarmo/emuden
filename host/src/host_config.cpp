@@ -96,6 +96,7 @@ HostConfig LoadOrCreateHostConfig(const std::filesystem::path& user_data_dir) {
             cfg.expose_steam_library = BoolVal(*parsed, "expose_steam_library", true);
             const int ver = static_cast<int>(NumVal(*parsed, "config_version", 1));
             cfg.auto_approve_lan_pin = BoolVal(*parsed, "auto_approve_lan_pin", true);
+            cfg.enable_parent_lan_bridge = BoolVal(*parsed, "enable_parent_lan_bridge", true);
             cfg.config_version = ver;
             if (ver < 2) {
                 cfg.auto_approve_lan_pin = true;
@@ -110,6 +111,17 @@ HostConfig LoadOrCreateHostConfig(const std::filesystem::path& user_data_dir) {
                 cfg.preferred_codec = "auto";
             }
             cfg.fec_percentage = std::clamp(static_cast<int>(NumVal(*parsed, "fec_percentage", 15)), 0, 50);
+            if (const JsonValue* subs = parsed->Find("extra_parent_subnets");
+                subs && subs->kind == JsonValue::Kind::Array) {
+                for (const JsonValue& item : subs->items) {
+                    if (item.kind == JsonValue::Kind::String) {
+                        const std::string s = Trim(item.string);
+                        if (!s.empty()) {
+                            cfg.extra_parent_subnets.push_back(s);
+                        }
+                    }
+                }
+            }
         } else {
             dirty = true;
         }
@@ -146,11 +158,21 @@ Status SaveHostConfig(const std::filesystem::path& user_data_dir, const HostConf
         {"serve_lan_roms", JsonBool(cfg.serve_lan_roms)},
         {"expose_steam_library", JsonBool(cfg.expose_steam_library)},
         {"auto_approve_lan_pin", JsonBool(cfg.auto_approve_lan_pin)},
+        {"enable_parent_lan_bridge", JsonBool(cfg.enable_parent_lan_bridge)},
         {"config_version", JsonNumber(cfg.config_version)},
         {"max_bitrate_kbps", JsonNumber(cfg.max_bitrate_kbps)},
         {"target_fps_cap", JsonNumber(cfg.target_fps_cap)},
         {"preferred_codec", JsonString(cfg.preferred_codec)},
         {"fec_percentage", JsonNumber(cfg.fec_percentage)},
+        {"extra_parent_subnets",
+         [&] {
+             JsonValue arr;
+             arr.kind = JsonValue::Kind::Array;
+             for (const std::string& s : cfg.extra_parent_subnets) {
+                 arr.items.push_back(JsonString(s));
+             }
+             return arr;
+         }()},
     });
     if (!WriteFileAtomic(HostConfigPath(user_data_dir), WriteJson(root) + "\n")) {
         return Status::Fail("Could not write host_config.json.");

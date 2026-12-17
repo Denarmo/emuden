@@ -31,6 +31,7 @@
 #include "den/host/input_inject_win.h"
 #include "den/host/lan_rom_server.h"
 #include "den/host/pairing_store.h"
+#include "den/host/parent_lan_bridge_win.h"
 #include "den/host/steam_catalog.h"
 #include "den/host/tls_server_win.h"
 #include "den/host/video_capture_win.h"
@@ -38,6 +39,7 @@
 #include "den/library/steam.h"
 #include "den/platform/net.h"
 #include "den/streaming/moonlight_protocol.h"
+#include "den/streaming/reverse_bridge.h"
 
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
@@ -229,6 +231,7 @@ struct HostServer::Impl {
     std::unique_ptr<LanRomServer> rom_server;
     std::unique_ptr<WinHttpServer> http_srv;
     std::unique_ptr<WinHttpServer> https_srv;
+    std::unique_ptr<ParentLanBridge> parent_bridge;
     std::function<void()> restart_callback;
 
     std::optional<std::filesystem::path> steam_root;
@@ -272,6 +275,10 @@ struct HostServer::Impl {
         bool peer_connected = false;
         std::uint16_t peer_id = 1;
         std::uint8_t out_session_id = 1;
+
+        std::mutex punch_mutex;
+        std::string punch_client_ip;
+        std::uint16_t punch_client_control_port = 0;
 
         std::thread enet_thread;
         std::thread game_monitor_thread;
@@ -494,8 +501,32 @@ struct HostServer::Impl {
         std::uint16_t peer_id = 0x0001u;
         std::uint8_t out_session_id = 1;
         sess->last_activity = std::chrono::steady_clock::now();
+        auto last_punch = std::chrono::steady_clock::now() - std::chrono::seconds(1);
 
         while (!stop_requested.load() && sess->active.load()) {
+            if (!peer_connected && sess->enet_sock != INVALID_SOCKET) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last_punch >= std::chrono::milliseconds(100)) {
+                    std::string p_ip;
+                    std::uint16_t p_port = 0;
+                    {
+                        std::lock_guard plock(sess->punch_mutex);
+                        p_ip = sess->punch_client_ip;
+                        p_port = sess->punch_client_control_port;
+                    }
+                    if (!p_ip.empty() && p_port != 0) {
+                        sockaddr_in punch_dst{};
+                        punch_dst.sin_family = AF_INET;
+                        punch_dst.sin_port = htons(p_port);
+                        if (inet_pton(AF_INET, p_ip.c_str(), &punch_dst.sin_addr) == 1) {
+                            sendto(sess->enet_sock, streaming::kEmudenUdpPunchMagic.data(),
+                                   static_cast<int>(streaming::kEmudenUdpPunchMagic.size()), 0,
+                                   reinterpret_cast<const sockaddr*>(&punch_dst), sizeof(punch_dst));
+                        }
+                        last_punch = now;
+                    }
+                }
+            }
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(sess->enet_sock, &fds);
@@ -519,6 +550,9 @@ struct HostServer::Impl {
             }
             sess->last_activity = std::chrono::steady_clock::now();
             const std::span<const std::uint8_t> dg(buf.data(), static_cast<std::size_t>(n));
+            if (streaming::IsUdpPunchPacket(dg)) {
+                continue;
+            }
             const std::uint16_t hdr = ReadBe16(dg.data());
             const bool has_time = (hdr & 0x8000u) != 0;
             const std::uint16_t recv_sent_time = (has_time && dg.size() >= 4) ? ReadBe16(dg.data() + 2) : 0;
@@ -651,7 +685,32 @@ struct HostServer::Impl {
         if (!session) {
             return std::format("RTSP/1.0 404 Not Found\r\nCSeq: {}\r\n\r\n", req.cseq);
         }
-        session->client_ip = client_ip;
+        std::string effective_client_ip = client_ip;
+        std::uint16_t punch_client_port = 0;
+        bool has_emuden_client_ip = false;
+        if (client_ip == "127.0.0.1" || client_ip == local_ip) {
+            if (const auto ip_it = req.headers.find("x-emuden-client-ip"); ip_it != req.headers.end()) {
+                const std::string cand_ip = Trim(ip_it->second);
+                in_addr parsed_ip{};
+                if (!cand_ip.empty() && inet_pton(AF_INET, cand_ip.c_str(), &parsed_ip) == 1 &&
+                    streaming::IsPrivateOrLoopbackIpv4(ntohl(parsed_ip.s_addr))) {
+                    effective_client_ip = cand_ip;
+                    has_emuden_client_ip = true;
+                }
+            }
+            if (const auto port_it = req.headers.find("x-emuden-client-port"); port_it != req.headers.end()) {
+                const int p = std::atoi(port_it->second.c_str());
+                if (p > 0 && p <= 65535) {
+                    punch_client_port = static_cast<std::uint16_t>(p);
+                }
+            }
+        }
+        if (has_emuden_client_ip || session->client_ip.empty() ||
+            (client_ip != "127.0.0.1" && client_ip != local_ip)) {
+            session->client_ip = effective_client_ip;
+        } else {
+            effective_client_ip = session->client_ip;
+        }
 
         if (req.method == "OPTIONS") {
             return BuildRtspOkResponse(req.cseq, {{"Public", "OPTIONS, DESCRIBE, SETUP, ANNOUNCE, PLAY"}});
@@ -666,7 +725,10 @@ struct HostServer::Impl {
             if (low_target.find("audio") != std::string::npos) {
                 if (!session->audio) {
                     session->audio = std::make_unique<AudioCapturePipeline>();
-                    (void)session->audio->ReservePort(0, client_ip);
+                    (void)session->audio->ReservePort(0, effective_client_ip);
+                }
+                if (punch_client_port != 0) {
+                    session->audio->SetClientEndpoint(effective_client_ip, punch_client_port);
                 }
                 const std::uint16_t port = session->audio->BoundPort();
                 return BuildRtspOkResponse(
@@ -678,7 +740,10 @@ struct HostServer::Impl {
             if (low_target.find("video") != std::string::npos) {
                 if (!session->video) {
                     session->video = std::make_unique<VideoCapturePipeline>();
-                    (void)session->video->ReservePort(0, client_ip);
+                    (void)session->video->ReservePort(0, effective_client_ip);
+                }
+                if (punch_client_port != 0) {
+                    session->video->SetClientEndpoint(effective_client_ip, punch_client_port);
                 }
                 const std::uint16_t port = session->video->BoundPort();
                 return BuildRtspOkResponse(
@@ -688,6 +753,23 @@ struct HostServer::Impl {
                      {"X-SS-Ping-Payload", "454D5544454E5649"}});
             }
             // Control channel
+            if (punch_client_port != 0 && !effective_client_ip.empty()) {
+                {
+                    std::lock_guard plock(session->punch_mutex);
+                    session->punch_client_ip = effective_client_ip;
+                    session->punch_client_control_port = punch_client_port;
+                }
+                if (session->enet_sock != INVALID_SOCKET) {
+                    sockaddr_in punch_dst{};
+                    punch_dst.sin_family = AF_INET;
+                    punch_dst.sin_port = htons(punch_client_port);
+                    if (inet_pton(AF_INET, effective_client_ip.c_str(), &punch_dst.sin_addr) == 1) {
+                        sendto(session->enet_sock, streaming::kEmudenUdpPunchMagic.data(),
+                               static_cast<int>(streaming::kEmudenUdpPunchMagic.size()), 0,
+                               reinterpret_cast<const sockaddr*>(&punch_dst), sizeof(punch_dst));
+                    }
+                }
+            }
             return BuildRtspOkResponse(
                 req.cseq,
                 {{"Session", session->rtsp_session_id},
@@ -1015,6 +1097,32 @@ struct HostServer::Impl {
                 {"unique_id", JsonString(pending.unique_id)},
                 {"client_address", JsonString(pending.client_address)},
             })},
+            {"parent_lan_subnets",
+             [&] {
+                 JsonValue arr;
+                 arr.kind = JsonValue::Kind::Array;
+                 if (parent_bridge) {
+                     for (const std::string& sub : parent_bridge->ParentSubnets()) {
+                         arr.items.push_back(JsonString(sub));
+                     }
+                 }
+                 return arr;
+             }()},
+            {"bridged_clients",
+             [&] {
+                 JsonValue arr;
+                 arr.kind = JsonValue::Kind::Array;
+                 if (parent_bridge) {
+                     for (const BridgedClientStatus& c : parent_bridge->BridgedClients()) {
+                         arr.items.push_back(JsonObject({
+                             {"client_ip", JsonString(c.client_ip)},
+                             {"bridge_port", JsonNumber(c.bridge_port)},
+                             {"connected", JsonBool(c.connected)},
+                         }));
+                     }
+                 }
+                 return arr;
+             }()},
         });
         return WriteJson(root) + "\n";
     }
@@ -1031,6 +1139,10 @@ struct HostServer::Impl {
     void StopAll() {
         stop_requested.store(true);
         EndActiveStreamSession();
+        if (parent_bridge) {
+            parent_bridge->Stop();
+            parent_bridge.reset();
+        }
         if (pairing) {
             pairing->CancelPendingPairing();
         }
@@ -1390,6 +1502,20 @@ Status HostServer::Start() {
 
     impl_->rtsp_thread = std::thread(&Impl::RunRtspLoop, impl_.get());
     impl_->mdns_thread = std::thread(&Impl::RunMdnsResponderLoop, impl_.get());
+    if (impl_->config.enable_parent_lan_bridge) {
+        impl_->parent_bridge = std::make_unique<ParentLanBridge>();
+        ParentBridgeHostAdvertisement adv;
+        adv.host_name = impl_->config.host_name;
+        adv.unique_id = impl_->config.unique_id;
+        adv.local_ip = impl_->local_ip;
+        adv.http_port = impl_->active_http_port;
+        adv.https_port = impl_->active_https_port;
+        adv.rtsp_port = impl_->active_rtsp_port;
+        adv.rom_port = impl_->active_rom_port;
+        adv.virtual_display_ready = impl_->vdisplay && impl_->vdisplay->IsVirtualDisplayAvailable();
+        adv.auto_pair_lan = impl_->config.auto_approve_lan_pin;
+        impl_->parent_bridge->Start(std::move(adv), impl_->config.extra_parent_subnets, true);
+    }
     impl_->watchdog_thread = std::thread([this] {
         while (!impl_->stop_requested.load()) {
             impl_->WriteStatusFile();

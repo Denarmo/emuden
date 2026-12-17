@@ -37,6 +37,7 @@
 #include "den/streaming/frame_pacer.h"
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/network_quality.h"
+#include "den/streaming/reverse_bridge.h"
 #include "den/streaming/stream_session.h"
 #include "den/streaming/types.h"
 
@@ -1797,4 +1798,232 @@ TEST_CASE("network quality: ProbeHostNetwork warms up connection and keeps exact
     CHECK(m.samples_received == 4);
     CHECK(m.packet_loss_pct == Approx(0.0));
     CHECK(accepted.load() >= 5);
+}
+
+TEST_CASE("reverse bridge: frame codec, punch detection, and private IPv4 helpers") {
+    const std::vector<std::uint8_t> payload = {'h', 'e', 'l', 'l', 'o'};
+    const std::vector<std::uint8_t> f1 = EncodeBridgeFrame(BridgeFrameType::Hello, 0, payload);
+    const std::vector<std::uint8_t> f2 = EncodeBridgeOpenFrame(7, 47989);
+    const std::vector<std::uint8_t> f3 = EncodeBridgeWindowFrame(7, 65536);
+
+    std::vector<std::uint8_t> stream;
+    // Partial feed should return false cleanly without consuming bytes.
+    stream.insert(stream.end(), f1.begin(), f1.begin() + 4);
+    BridgeFrame out;
+    bool proto_err = false;
+    CHECK_FALSE(TryDecodeBridgeFrame(stream, out, &proto_err));
+    CHECK_FALSE(proto_err);
+    CHECK(stream.size() == 4);
+
+    stream.insert(stream.end(), f1.begin() + 4, f1.end());
+    stream.insert(stream.end(), f2.begin(), f2.end());
+    stream.insert(stream.end(), f3.begin(), f3.end());
+
+    REQUIRE(TryDecodeBridgeFrame(stream, out, &proto_err));
+    CHECK_FALSE(proto_err);
+    CHECK(out.type == BridgeFrameType::Hello);
+    CHECK(out.stream_id == 0);
+    CHECK(out.payload == payload);
+
+    REQUIRE(TryDecodeBridgeFrame(stream, out, &proto_err));
+    CHECK(out.type == BridgeFrameType::Open);
+    CHECK(out.stream_id == 7);
+    REQUIRE(out.payload.size() == 2);
+    CHECK(((static_cast<std::uint16_t>(out.payload[0]) << 8) | out.payload[1]) == 47989);
+
+    REQUIRE(TryDecodeBridgeFrame(stream, out, &proto_err));
+    CHECK(out.type == BridgeFrameType::Window);
+    CHECK(out.stream_id == 7);
+    CHECK(stream.empty());
+
+    // Oversized / invalid length flags protocol error and clears buffer.
+    std::vector<std::uint8_t> bad = {static_cast<std::uint8_t>(BridgeFrameType::Data), 0, 0, 0, 1, 0x7F, 0, 0, 0};
+    CHECK_FALSE(TryDecodeBridgeFrame(bad, out, &proto_err));
+    CHECK(proto_err);
+    CHECK(bad.empty());
+
+    const std::array<std::uint8_t, 15> punch = {'E', 'M', 'U', 'D', 'E', 'N', '_', 'P', 'U', 'N', 'C', 'H', '_', 'V', '1'};
+    const std::array<std::uint8_t, 4> ping = {'P', 'I', 'N', 'G'};
+    CHECK(IsUdpPunchPacket(punch));
+    CHECK_FALSE(IsUdpPunchPacket(ping));
+
+    CHECK(IsPrivateIpv4(den::pal::net::Address::Parse("192.168.1.40")->ip));
+    CHECK(IsPrivateIpv4(den::pal::net::Address::Parse("10.0.0.5")->ip));
+    CHECK(IsPrivateIpv4(den::pal::net::Address::Parse("172.16.4.2")->ip));
+    CHECK_FALSE(IsPrivateIpv4(den::pal::net::Address::Parse("127.0.0.1")->ip));
+    CHECK_FALSE(IsPrivateIpv4(den::pal::net::Address::Parse("8.8.8.8")->ip));
+    CHECK(IsPrivateOrLoopbackIpv4(den::pal::net::Address::Parse("127.0.0.1")->ip));
+}
+
+TEST_CASE("reverse bridge: beacon reply, loopback multiplexing, and 1 MiB flow-controlled transfer") {
+    den::pal::net::SetLoopbackOnly(true);
+    ReverseHostBridge bridge(0, 0);
+    REQUIRE(bridge.Start().ok);
+    const std::uint16_t beacon_port = bridge.BeaconPort();
+    const std::uint16_t bridge_port = bridge.BridgePort();
+    REQUIRE(beacon_port != 0);
+    REQUIRE(bridge_port != 0);
+
+    // Verify UDP beacon replies with client bridge_port.
+    {
+        auto udp_res = den::pal::net::OpenUdp(0, false);
+        REQUIRE(udp_res.ok());
+        auto udp = std::move(udp_res.value());
+        const std::string hello_udp = std::string(kEmudenHostHelloPrefix) + "{\"host_name\":\"TEST-PC\"}";
+        REQUIRE(udp->SendTo(den::pal::net::Address::Loopback(beacon_port),
+                            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(hello_udp.data()),
+                                                          hello_udp.size())));
+        std::string reply_str;
+        const double t0 = den::pal::NowSeconds();
+        while (den::pal::NowSeconds() - t0 < 2.0) {
+            if (auto dg = udp->Receive()) {
+                reply_str.assign(reinterpret_cast<const char*>(dg->data.data()), dg->data.size());
+                break;
+            }
+            den::pal::SleepMs(5);
+        }
+        REQUIRE(reply_str.starts_with(kEmudenClientBridgePrefix));
+        const auto parsed = den::ParseJson(reply_str.substr(kEmudenClientBridgePrefix.size()));
+        REQUIRE(parsed.has_value());
+        const auto* bp = parsed->Find("bridge_port");
+        REQUIRE(bp != nullptr);
+        CHECK(static_cast<std::uint16_t>(bp->number) == bridge_port);
+    }
+
+    // Mock host reverse-bridge peer over loopback sending 1 MiB when stream opens on target_port 47970.
+    constexpr std::size_t kTransferBytes = 1024u * 1024u;
+    std::atomic<bool> stop_mock{false};
+    std::thread mock_host([&] {
+        auto conn_res = den::pal::net::ConnectTcp(den::pal::net::Address::Loopback(bridge_port));
+        if (!conn_res) {
+            return;
+        }
+        auto conn = std::move(conn_res.value());
+        const double wait0 = den::pal::NowSeconds();
+        while (!conn->Ready() && den::pal::NowSeconds() - wait0 < 2.0) {
+            den::pal::SleepMs(2);
+        }
+        const std::string hello_json =
+            "{\"host_name\":\"PC-DOUBLE-NAT\",\"unique_id\":\"uid-dn-1\",\"address\":\"192.168.68.56\","
+            "\"http_port\":47989,\"https_port\":47984,\"rtsp_port\":48010,\"rom_port\":47970,"
+            "\"is_emuden_host\":true,\"is_apollo\":true,\"auto_pair_lan\":true}";
+        const auto hello_frame = EncodeBridgeFrame(
+            BridgeFrameType::Hello, 0,
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(hello_json.data()),
+                                          hello_json.size()));
+        std::size_t off = 0;
+        while (off < hello_frame.size()) {
+            const long w = conn->Send(std::span<const std::uint8_t>(hello_frame.data() + off, hello_frame.size() - off));
+            if (w < 0) return;
+            if (w == 0) { den::pal::SleepMs(1); continue; }
+            off += static_cast<std::size_t>(w);
+        }
+
+        std::vector<std::uint8_t> rx_buf;
+        std::array<std::uint8_t, 8192> tmp{};
+        std::uint32_t open_sid = 0;
+        std::uint32_t send_credit = kBridgeInitialWindowBytes;
+        std::size_t total_sent = 0;
+
+        auto send_frame = [&](const std::vector<std::uint8_t>& f) {
+            std::size_t fo = 0;
+            while (fo < f.size() && !stop_mock.load()) {
+                const long w = conn->Send(std::span<const std::uint8_t>(f.data() + fo, f.size() - fo));
+                if (w < 0) return false;
+                if (w == 0) { den::pal::SleepMs(1); continue; }
+                fo += static_cast<std::size_t>(w);
+            }
+            return !stop_mock.load();
+        };
+
+        while (!stop_mock.load()) {
+            const long n = conn->Receive(tmp);
+            if (n < 0) break;
+            if (n > 0) {
+                rx_buf.insert(rx_buf.end(), tmp.begin(), tmp.begin() + n);
+                BridgeFrame f;
+                while (TryDecodeBridgeFrame(rx_buf, f)) {
+                    if (f.type == BridgeFrameType::Ping) {
+                        send_frame(EncodeBridgeFrame(BridgeFrameType::Pong, 0, f.payload));
+                    } else if (f.type == BridgeFrameType::Open && f.stream_id != 0) {
+                        open_sid = f.stream_id;
+                        send_frame(EncodeBridgeFrame(BridgeFrameType::OpenOk, open_sid));
+                    } else if (f.type == BridgeFrameType::Window && f.stream_id == open_sid && f.payload.size() == 4) {
+                        send_credit += (static_cast<std::uint32_t>(f.payload[0]) << 24) |
+                                       (static_cast<std::uint32_t>(f.payload[1]) << 16) |
+                                       (static_cast<std::uint32_t>(f.payload[2]) << 8) |
+                                       static_cast<std::uint32_t>(f.payload[3]);
+                    }
+                }
+            }
+            if (open_sid != 0 && total_sent < kTransferBytes && send_credit > 0) {
+                const std::size_t chunk_sz = std::min<std::size_t>(
+                    {kBridgeChunkBytes, kTransferBytes - total_sent, static_cast<std::size_t>(send_credit)});
+                std::vector<std::uint8_t> chunk(chunk_sz);
+                for (std::size_t i = 0; i < chunk_sz; ++i) {
+                    chunk[i] = static_cast<std::uint8_t>((total_sent + i) & 0xFFu);
+                }
+                send_credit -= static_cast<std::uint32_t>(chunk_sz);
+                total_sent += chunk_sz;
+                if (!send_frame(EncodeBridgeFrame(BridgeFrameType::Data, open_sid, chunk))) {
+                    break;
+                }
+                if (total_sent == kTransferBytes) {
+                    send_frame(EncodeBridgeFrame(BridgeFrameType::Close, open_sid));
+                }
+            } else {
+                den::pal::SleepMs(1);
+            }
+        }
+    });
+
+    HostProfile saved;
+    saved.name = "PC-DOUBLE-NAT";
+    saved.unique_id = "uid-dn-1";
+    saved.address = "192.168.68.56";
+    BridgedHostEndpoint ep;
+    const double t0 = den::pal::NowSeconds();
+    while (den::pal::NowSeconds() - t0 < 3.0) {
+        ep = bridge.ResolveHost(saved);
+        if (ep.active) {
+            break;
+        }
+        den::pal::SleepMs(10);
+    }
+    REQUIRE(ep.active);
+    CHECK(ep.address == "127.0.0.1");
+    CHECK(ep.rom_port != 0);
+
+    const auto list = bridge.ListDiscoveredHosts();
+    REQUIRE(list.size() == 1);
+    CHECK(list[0].address == "192.168.68.56");
+    CHECK(list[0].unique_id == "uid-dn-1");
+
+    auto cli_res = den::pal::net::ConnectTcp("127.0.0.1", ep.rom_port, 3000);
+    REQUIRE(cli_res.ok());
+    auto cli = cli_res.take();
+    cli->SetTimeoutMs(3000);
+
+    std::vector<std::uint8_t> received;
+    received.reserve(kTransferBytes);
+    std::array<std::uint8_t, 16384> rbuf{};
+    while (received.size() < kTransferBytes) {
+        const long n = cli->Receive(rbuf);
+        REQUIRE(n >= 0);
+        if (n == 0) break;
+        received.insert(received.end(), rbuf.begin(), rbuf.begin() + n);
+    }
+    REQUIRE(received.size() == kTransferBytes);
+    bool exact_match = true;
+    for (std::size_t i = 0; i < kTransferBytes; ++i) {
+        if (received[i] != static_cast<std::uint8_t>(i & 0xFFu)) {
+            exact_match = false;
+            break;
+        }
+    }
+    CHECK(exact_match);
+
+    stop_mock.store(true);
+    mock_host.join();
+    bridge.Stop();
 }

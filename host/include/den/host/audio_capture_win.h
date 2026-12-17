@@ -32,6 +32,7 @@ public:
     Status ReservePort(std::uint16_t bind_port = 0, std::string_view client_ip = {});
     Status Start(const AudioStreamParams& params);
     void Stop();
+    void SetClientEndpoint(std::string_view ip, std::uint16_t port);
 
     std::uint16_t BoundPort() const {
         return bound_port_.load();

@@ -18,6 +18,7 @@
 #include "den/base/json.h"
 #include "den/platform/net.h"
 #include "den/streaming/moonlight_protocol.h"
+#include "den/streaming/reverse_bridge.h"
 
 namespace den::streaming {
 
@@ -135,6 +136,11 @@ std::vector<LanRomHostEndpoint> DiscoverLanRomHosts(const std::vector<HostProfil
     };
 
     for (const HostProfile& host : saved_hosts) {
+        const BridgedHostEndpoint ep = ResolveHostForBridge(host);
+        if (ep.active && ep.rom_port != 0) {
+            add_unique(host.name, ep.address, ep.rom_port);
+            continue;
+        }
         if (host.rom_port != 0) {
             add_unique(host.name, host.address, host.rom_port);
         } else if (host.paired && !host.address.empty()) {
@@ -144,10 +150,24 @@ std::vector<LanRomHostEndpoint> DiscoverLanRomHosts(const std::vector<HostProfil
 
     if (mdns_timeout_ms > 0) {
         for (const DiscoveredHost& host : DiscoverLanHosts(mdns_timeout_ms)) {
+            const BridgedHostEndpoint ep = ReverseHostBridge::Global().ResolveByKey(
+                host.unique_id, {}, host.address);
+            if (ep.active && ep.rom_port != 0) {
+                add_unique(host.name, ep.address, ep.rom_port);
+                continue;
+            }
             if (host.rom_port != 0) {
                 add_unique(host.name, host.address, host.rom_port);
             } else if (host.is_emuden_host) {
                 add_unique(host.name, host.address, DEFAULT_LAN_ROM_PORT);
+            }
+        }
+    } else {
+        for (const DiscoveredHost& host : ReverseHostBridge::Global().ListDiscoveredHosts()) {
+            const BridgedHostEndpoint ep = ReverseHostBridge::Global().ResolveByKey(
+                host.unique_id, {}, host.address);
+            if (ep.active && ep.rom_port != 0) {
+                add_unique(host.name, ep.address, ep.rom_port);
             }
         }
     }
