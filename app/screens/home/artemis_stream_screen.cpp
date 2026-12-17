@@ -49,7 +49,6 @@ std::optional<streaming::HostProfile> FindPairedHost(const std::string& host_id)
 
 namespace {
 
-constexpr double SELECT_HOLD = 0.8;
 constexpr float MENU_CORNER = 64.0f;
 constexpr gl::Enum GL_RG8_FMT = 0x822Bu;
 constexpr gl::Enum GL_RG_FMT = 0x8227u;
@@ -478,7 +477,6 @@ private:
             Svc().input->SetNavFromPads(false);
         }
         wait_release_ = true;
-        select_since_ = -1.0;
 
         streaming::StreamSessionConfig cfg;
         cfg.host = *host;
@@ -519,14 +517,12 @@ private:
         }
         if (open) {
             ReleaseHostGamepad();
-            select_since_ = -1.0;
             focus_after_build_ = "artemis_stream.resume";
             active_fingers_.clear();
             touch_router_.Reset();
         } else {
             focus_after_build_.clear();
             wait_release_ = true;
-            select_since_ = -1.0;
         }
         Rebuild();
     }
@@ -592,27 +588,17 @@ private:
             merged.rt = std::max(merged.rt, p0.rt);
         }
 
-        constexpr std::uint32_t kSelectBit = 1u << static_cast<std::uint32_t>(input::PadButton::Select);
         constexpr std::uint32_t kGuideBit = 1u << static_cast<std::uint32_t>(input::PadButton::Guide);
 
         const bool chord = merged.Down(input::PadButton::Start) && merged.Down(input::PadButton::Select);
         const bool guide = merged.Down(input::PadButton::Guide);
-        const bool select_alone = (merged.buttons & ~kGuideBit) == kSelectBit;
 
-        const double now = pal::NowSeconds();
         const bool chord_pressed = chord && !prev_chord_;
         const bool guide_pressed = guide && !prev_guide_;
         prev_chord_ = chord;
         prev_guide_ = guide;
 
-        if (!select_alone) {
-            select_since_ = -1.0;
-        } else if (select_since_ < 0.0) {
-            select_since_ = now;
-        }
-        const bool select_held = select_since_ >= 0.0 && (now - select_since_) >= SELECT_HOLD;
-
-        if (!wait_release_ && (chord_pressed || guide_pressed || select_held)) {
+        if (!wait_release_ && (chord_pressed || guide_pressed)) {
             SetMenuOpen(true);
             return;
         }
@@ -921,7 +907,6 @@ private:
     bool prev_chord_ = false;
     bool prev_guide_ = false;
     bool wait_release_ = false;
-    double select_since_ = -1.0;
     bool has_last_gp_ = false;
     streaming::GamepadInputState last_gp_{};
 

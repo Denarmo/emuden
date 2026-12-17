@@ -181,7 +181,7 @@ void PlayerScreen::BuildButtons(ui::Node* list) {
         rows.push_back(ValueRow(std::format("buttons.info.{}", rows.size()), what, [how] { return how; }));
     };
     if (family != PadFamily::Keyboard) {
-        add("Menu, always", std::format("{} + {}, or hold {}", PadButtonText(family, PadButton::Start), select, select));
+        add("Menu, always", std::format("{} + {}", PadButtonText(family, PadButton::Start), select));
     }
     AddRows(list, std::move(rows), ROW_HEIGHT);
 }
