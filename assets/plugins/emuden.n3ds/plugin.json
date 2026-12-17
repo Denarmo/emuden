@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "emuden.n3ds",
   "name": "Nintendo 3DS",
-  "version": "1.2.7",
+  "version": "1.2.8",
   "kind": "console",
   "engine": "libretro",
   "publisher": "EmuDEN",
@@ -95,21 +95,21 @@
       "name": "DenPocket",
       "license": "GPL-3.0-or-later",
       "gpu": "opengl",
-      "version": "1.0.7",
+      "version": "1.0.8",
       "options_name": "DenPocket",
       "homepage": "https://github.com/Denarmo/DenPocket",
       "downloads": {
         "windows-x86_64": {
-          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.7/denpocket-windows-x86_64-1.0.7.zip",
-          "sha256": "a06677a54c4b9c0b994b9a6377fd9d2493605d02faf461ee84d33cbff4876881",
-          "size": 19642946,
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.8/denpocket-windows-x86_64-1.0.8.zip",
+          "sha256": "342c07d6283a0de397b3cb27b660f9568632286109590d8e022c546c6c96054a",
+          "size": 19697520,
           "archive": "zip",
           "entry": "denpocket_libretro.dll"
         },
         "android-arm64": {
-          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.7/denpocket-android-arm64-1.0.7.zip",
-          "sha256": "aea508ca300e45246b42d873bdf090f91d3d5b94560269d4817f531afe2e435d",
-          "size": 18827928,
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.8/denpocket-android-arm64-1.0.8.zip",
+          "sha256": "fbddd76ef7e92b468d963e8392dc36c1d94063a5469e2346f1519d7e47e984df",
+          "size": 18869792,
           "archive": "zip",
           "entry": "denpocket_libretro_android.so"
         }
@@ -117,7 +117,9 @@
       "option_hints": {
         "denpocket_3ds_layout_option": "auto",
         "denpocket_3ds_swap_screen": "Top",
-        "denpocket_3ds_render_3d": "off"
+        "denpocket_3ds_render_3d": "off",
+        "denpocket_3ds_widescreen": "enabled",
+        "denpocket_3ds_battle_zoom": "off"
       },
       "tuning": {
         "denpocket_3ds_resolution_factor": [
