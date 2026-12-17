@@ -239,6 +239,7 @@ struct StreamSessionConfig {
     ClientCapabilities client_caps;
     StreamSettings settings;
     bool local_audio_play_mode = false;
+    double keepalive_timeout_seconds = 6.0;
     const PairingTransport* custom_transport = nullptr;
 };
 
@@ -325,6 +326,9 @@ private:
     std::atomic<bool> launch_attempted_{false};
     std::atomic<bool> session_launched_{false};
     std::atomic<bool> cancelled_{false};
+    std::atomic<bool> connection_lost_{false};
+    std::atomic<double> keepalive_timeout_s_{6.0};
+    std::atomic<double> last_peer_rx_s_{0.0};
 
     HostProfile active_host_;
     ClientIdentity active_identity_;

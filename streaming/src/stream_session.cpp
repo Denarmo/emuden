@@ -997,6 +997,9 @@ void StreamSession::Start(const StreamSessionConfig& config) {
         launch_attempted_.store(false, std::memory_order_release);
         session_launched_.store(false, std::memory_order_release);
         cancelled_.store(false, std::memory_order_release);
+        connection_lost_.store(false, std::memory_order_release);
+        keepalive_timeout_s_.store(config.keepalive_timeout_seconds, std::memory_order_release);
+        last_peer_rx_s_.store(0.0, std::memory_order_release);
         {
             std::lock_guard state_lock(state_mu_);
             active_host_ = config.host;
@@ -1046,29 +1049,33 @@ void StreamSession::Stop() {
     const bool was_launched = session_launched_.load(std::memory_order_acquire);
     const bool was_launch_attempted = launch_attempted_.load(std::memory_order_acquire);
     if ((was_launched || was_launch_attempted) && !cancelled_.exchange(true)) {
-        SetStatus(StreamState::Stopping, "Restoring PC displays...");
-        HostProfile cancel_host;
-        ClientIdentity cancel_identity;
-        {
-            std::lock_guard state_lock(state_mu_);
-            cancel_host = active_host_;
-            cancel_identity = active_identity_;
-        }
-        Status cancel_status = CancelStreamSession(cancel_host, cancel_identity, custom_transport_);
-        if (!cancel_status) {
-            log::Warn("artemis", "CancelStreamSession attempt 1 failed ({}); retrying in 250 ms...",
-                      cancel_status.error);
-            pal::SleepMs(250);
-            cancel_status = CancelStreamSession(cancel_host, cancel_identity, custom_transport_);
-        }
-        if (cancel_status) {
-            log::Info("artemis", "CancelStreamSession succeeded for {} ({})",
-                      cancel_host.name.empty() ? cancel_host.address : cancel_host.name,
-                      cancel_host.address);
+        if (connection_lost_.load(std::memory_order_acquire)) {
+            log::Info("artemis", "Skipping blocking /cancel because stream connection was already lost/ended.");
         } else {
-            log::Warn("artemis", "CancelStreamSession failed after retry for {} ({}): {}",
-                      cancel_host.name.empty() ? cancel_host.address : cancel_host.name,
-                      cancel_host.address, cancel_status.error);
+            SetStatus(StreamState::Stopping, "Restoring PC displays...");
+            HostProfile cancel_host;
+            ClientIdentity cancel_identity;
+            {
+                std::lock_guard state_lock(state_mu_);
+                cancel_host = active_host_;
+                cancel_identity = active_identity_;
+            }
+            Status cancel_status = CancelStreamSession(cancel_host, cancel_identity, custom_transport_);
+            if (!cancel_status) {
+                log::Warn("artemis", "CancelStreamSession attempt 1 failed ({}); retrying in 250 ms...",
+                          cancel_status.error);
+                pal::SleepMs(250);
+                cancel_status = CancelStreamSession(cancel_host, cancel_identity, custom_transport_);
+            }
+            if (cancel_status) {
+                log::Info("artemis", "CancelStreamSession succeeded for {} ({})",
+                          cancel_host.name.empty() ? cancel_host.address : cancel_host.name,
+                          cancel_host.address);
+            } else {
+                log::Warn("artemis", "CancelStreamSession failed after retry for {} ({}): {}",
+                          cancel_host.name.empty() ? cancel_host.address : cancel_host.name,
+                          cancel_host.address, cancel_status.error);
+            }
         }
         session_launched_.store(false, std::memory_order_release);
         launch_attempted_.store(false, std::memory_order_release);
@@ -1569,6 +1576,7 @@ void StreamSession::ControlLoop(std::string host_address,
                     server_peer_id = vc.server_peer_id;
                     outgoing_session_id = vc.outgoing_session_id;
                     connected = true;
+                    last_peer_rx_s_.store(now, std::memory_order_release);
                     log::Info("artemis", "[ENet control] VERIFY_CONNECT received in {:.1f} ms (peer={}, session={})",
                               (pal::NowSeconds() - connect_start) * 1000.0, server_peer_id, outgoing_session_id);
                     // Acknowledge VERIFY_CONNECT so Apollo fires ENET_EVENT_TYPE_CONNECT.
@@ -1587,6 +1595,7 @@ void StreamSession::ControlLoop(std::string host_address,
             if (dg->data.size() < 2) {
                 continue;
             }
+            last_peer_rx_s_.store(now, std::memory_order_release);
             const std::uint16_t hdr = ReadBe16(dg->data, 0);
             const bool has_time = (hdr & 0x8000u) != 0;
             const std::uint16_t recv_sent_time = (has_time && dg->data.size() >= 4) ? ReadBe16(dg->data, 2) : 0;
@@ -1614,8 +1623,10 @@ void StreamSession::ControlLoop(std::string host_address,
                         sock->SendTo(peer, BuildEnetAckPacket(server_peer_id, outgoing_session_id, ch,
                                                               rseq, recv_sent_time, MonotonicMs16()));
                     }
+                    connection_lost_.store(true, std::memory_order_release);
                     SetStatus(StreamState::Disconnected, "Host ended stream");
                     stop_requested_.store(true, std::memory_order_release);
+                    video_queue_cv_.notify_all();
                     break;
                 } else if (cmd_num == 5) { // PING
                     cmd_len = 4;
@@ -1656,7 +1667,18 @@ void StreamSession::ControlLoop(std::string host_address,
             }
         }
 
-        if (connected) {
+        if (connected && !stop_requested_.load(std::memory_order_acquire)) {
+            const double timeout_s = keepalive_timeout_s_.load(std::memory_order_acquire);
+            const double last_rx = last_peer_rx_s_.load(std::memory_order_acquire);
+            if (timeout_s > 0.0 && last_rx > 0.0 && (now - last_rx) >= timeout_s) {
+                const std::string err = "Connection to host PC lost.";
+                log::Warn("artemis", "[ENet control] {} (no packets from host for {:.1f} s)", err, now - last_rx);
+                connection_lost_.store(true, std::memory_order_release);
+                SetStatus(StreamState::Failed, "Connection lost", err);
+                stop_requested_.store(true, std::memory_order_release);
+                video_queue_cv_.notify_all();
+                break;
+            }
             // Retransmit unacked reliable commands after 100ms; never drop queued reliable seqs.
             std::size_t ch0_pending = 0;
             for (PendingReliable& p : pending) {
@@ -1798,6 +1820,7 @@ void StreamSession::VideoLoop(std::string host_address,
                 continue;
             }
             saw_video_packet = true;
+            last_peer_rx_s_.store(now, std::memory_order_release);
             const bool was_waiting = depacketizer.WaitingForIdr();
             bool needs_idr = false;
             auto frames = depacketizer.PushDatagram(dg->data, needs_idr);
@@ -2054,6 +2077,7 @@ void StreamSession::AudioLoop(std::string host_address,
             if (pt != 97u) { // Skip audio FEC (127)
                 continue;
             }
+            last_peer_rx_s_.store(now, std::memory_order_release);
             if (decoder && audio_stream) {
                 const std::span<const std::uint8_t> opus(dg->data.data() + 12, dg->data.size() - 12);
                 if (decoder->Decode(opus, pcm) && !pcm.empty()) {

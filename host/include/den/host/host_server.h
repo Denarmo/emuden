@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -15,6 +16,21 @@
 #include "den/host/host_optimizer.h"
 
 namespace den::host {
+
+struct LanAdapterCandidate {
+    std::uint32_t ip_host_order = 0;
+    std::string mac;
+    std::string name;
+    std::string description;
+    std::uint32_t if_type = 0;
+    bool oper_up = false;
+    bool has_gateway = false;
+    bool dad_preferred = false;
+};
+
+/// Selects the best physical LAN adapter index for streaming discovery/RTSP, avoiding virtual
+/// Hyper-V/WSL/VPN/link-local interfaces even if Windows enumerates them before Ethernet/Wi-Fi.
+int SelectPrimaryLanAdapterIndex(std::span<const LanAdapterCandidate> candidates);
 
 /// Main Windows EmuDEN host orchestrator:
 /// - Auto-optimizes GPU/encoder/NIC settings

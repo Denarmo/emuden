@@ -214,6 +214,7 @@ struct VideoCapturePipeline::Impl {
     DXGI_FORMAT src_format = DXGI_FORMAT_B8G8R8A8_UNORM;
     bool has_dxgi_pointer = false;
     bool dxgi_has_shape = false;
+    bool dxgi_shape_has_opaque = false;
     bool dxgi_pointer_visible = false;
     int dxgi_pointer_x = 0;
     int dxgi_pointer_y = 0;
@@ -228,10 +229,16 @@ struct VideoCapturePipeline::Impl {
     int uploaded_cursor_h = 0;
     int last_cursor_metric_px = 0;
     HCURSOR last_win32_cursor = nullptr;
+    bool last_cursor_from_dxgi = false;
+    bool has_fallback_cursor_pos = false;
+    int fallback_cursor_screen_x = 0;
+    int fallback_cursor_screen_y = 0;
     std::vector<std::uint8_t> dxgi_shape_raw;
     std::vector<std::uint8_t> cursor_bgra;
     bool cursor_shape_dirty = false;
     std::atomic<std::uint64_t> last_mouse_input_ms{0};
+    std::mutex observed_cursor_mu;
+    ObservedCursorSnapshot observed_cursor{};
 
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT dxgi_reset_token = 0;
@@ -694,6 +701,8 @@ struct VideoCapturePipeline::Impl {
             }
             AddDarkOutlineOnTransparentXor(cursor_bgra, xor_pixels, w, h);
         }
+        dxgi_shape_has_opaque = CursorBgraHasVisiblePixels(cursor_bgra);
+        last_cursor_from_dxgi = true;
         UploadCursorBgra(cursor_bgra.data(), w, h);
     }
 
@@ -879,26 +888,44 @@ struct VideoCapturePipeline::Impl {
                wr.right >= output_rect.right && wr.bottom >= output_rect.bottom;
     }
 
+    static bool IsCaptureInputDesktopNonDefault() {
+        HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!desk) {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        wchar_t name[64]{};
+        DWORD len = 0;
+        const BOOL ok = GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &len);
+        CloseDesktop(desk);
+        if (!ok) {
+            return false;
+        }
+        return _wcsicmp(name, L"Default") != 0;
+    }
+
     void PollWin32CursorFallback(bool dxgi_updated_this_frame) {
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
         const bool ci_ok = (GetCursorInfo(&ci) != FALSE);
         POINT pt{};
         const bool pt_ok = (GetPhysicalCursorPos(&pt) != FALSE) || (GetCursorPos(&pt) != FALSE);
-        if (!ci_ok && !pt_ok) {
-            return;
-        }
 
-        // Explicit SetCursor(NULL) always hides the cursor (e.g. games hiding or custom-drawing it).
-        if (ci_ok && ci.hCursor == nullptr) {
-            cursor_visible = false;
-            return;
+        ObservedCursorSnapshot obs{};
+        {
+            std::lock_guard lock(observed_cursor_mu);
+            obs = observed_cursor;
         }
+        const std::uint64_t now_ms = NowSteadyMs();
+        const bool obs_recent = (obs.updated_ms != 0) && (now_ms >= obs.updated_ms) &&
+                                ((now_ms - obs.updated_ms) <= 30000ULL);
+        const bool desktop_non_default =
+            IsCaptureInputDesktopNonDefault() || (obs_recent && obs.non_default_desktop);
 
         constexpr DWORD kCursorSuppressed = 0x00000002u;
         const bool win32_showing = ci_ok && ((ci.flags & CURSOR_SHOWING) != 0);
         const bool win32_suppressed = ci_ok && ((ci.flags & kCursorSuppressed) != 0);
-        const POINT pos = pt_ok ? pt : ci.ptScreenPos;
+        const bool has_hcursor = ci_ok && (ci.hCursor != nullptr);
+
         const int cur_metric = GetSystemMetrics(SM_CXCURSOR);
         if (cur_metric != last_cursor_metric_px) {
             last_cursor_metric_px = cur_metric;
@@ -910,76 +937,122 @@ struct VideoCapturePipeline::Impl {
             rect = RECT{0, 0, static_cast<LONG>(std::max<UINT>(1, src_width)),
                         static_cast<LONG>(std::max<UINT>(1, src_height))};
         }
+
+        POINT pos{};
+        if (obs_recent && obs.pos_valid && (desktop_non_default || !pt_ok)) {
+            pos.x = obs.x;
+            pos.y = obs.y;
+            fallback_cursor_screen_x = pos.x;
+            fallback_cursor_screen_y = pos.y;
+            has_fallback_cursor_pos = true;
+        } else if (pt_ok) {
+            pos = pt;
+            fallback_cursor_screen_x = pos.x;
+            fallback_cursor_screen_y = pos.y;
+            has_fallback_cursor_pos = true;
+        } else if (ci_ok) {
+            pos = ci.ptScreenPos;
+            fallback_cursor_screen_x = pos.x;
+            fallback_cursor_screen_y = pos.y;
+            has_fallback_cursor_pos = true;
+        } else if (has_fallback_cursor_pos) {
+            pos.x = fallback_cursor_screen_x;
+            pos.y = fallback_cursor_screen_y;
+        } else {
+            pos.x = rect.left + (rect.right - rect.left) / 2;
+            pos.y = rect.top + (rect.bottom - rect.top) / 2;
+        }
+
         const bool on_output =
             pos.x >= rect.left && pos.x < rect.right &&
             pos.y >= rect.top && pos.y < rect.bottom;
 
-        // Rule A: DXGI Desktop Duplication pointer is authoritative when active.
-        // Never overwrite its custom shape from Win32 unless no DXGI shape has arrived yet.
-        if (has_dxgi_pointer) {
-            if (!dxgi_pointer_visible || (ci_ok && !win32_showing && !win32_suppressed)) {
-                cursor_visible = false;
-                return;
-            }
-            if (!dxgi_has_shape && cursor_w <= 0 && ci_ok && ci.hCursor != nullptr) {
-                std::vector<std::uint8_t> tmp;
-                int w = 0, h = 0, hx = 0, hy = 0;
-                if (CaptureHCursorToBgra(ci.hCursor, tmp, w, h, hx, hy)) {
-                    cursor_bgra = std::move(tmp);
-                    cursor_w = w;
-                    cursor_h = h;
-                    cursor_hot_x = hx;
-                    cursor_hot_y = hy;
-                    UploadCursorBgra(cursor_bgra.data(), w, h);
-                    last_win32_cursor = ci.hCursor;
-                    cursor_shape_dirty = true;
-                }
-            }
-            if (dxgi_updated_this_frame) {
-                cursor_x = dxgi_pointer_x;
-                cursor_y = dxgi_pointer_y;
-            } else if (pt_ok) {
-                cursor_x = static_cast<int>(pos.x - rect.left) - cursor_hot_x;
-                cursor_y = static_cast<int>(pos.y - rect.top) - cursor_hot_y;
-            }
-            cursor_visible = on_output && (cursor_w > 0);
+        const std::uint64_t last_mouse_ms = last_mouse_input_ms.load(std::memory_order_relaxed);
+        const bool recent_mouse = (last_mouse_ms != 0) && (now_ms >= last_mouse_ms) &&
+                                  ((now_ms - last_mouse_ms) <= 15000ULL);
+        const bool secure_or_nondefault = desktop_non_default || !ci_ok;
+        const bool fullscreen_clipped = !secure_or_nondefault && IsForegroundFullscreenOrClipped(rect);
+
+        CursorVisibilityInput ev{};
+        ev.has_dxgi_pointer = has_dxgi_pointer;
+        ev.dxgi_pointer_visible = dxgi_pointer_visible;
+        ev.dxgi_has_shape = dxgi_has_shape;
+        ev.dxgi_shape_has_opaque = dxgi_shape_has_opaque;
+        ev.ci_ok = ci_ok;
+        ev.win32_showing = win32_showing || (obs_recent && obs.non_default_desktop && obs.win32_showing);
+        ev.win32_suppressed = win32_suppressed;
+        ev.has_hcursor = has_hcursor || (obs_recent && obs.non_default_desktop && obs.has_hcursor);
+        ev.secure_or_nondefault_desktop = secure_or_nondefault;
+        ev.foreground_fullscreen_or_clipped = fullscreen_clipped;
+        ev.no_hw_mouse = (GetSystemMetrics(SM_MOUSEPRESENT) == 0);
+        ev.always_show_if_no_mouse = params.always_show_cursor_if_no_mouse;
+        ev.has_recent_mouse_activity = recent_mouse;
+        ev.on_output = on_output;
+
+        const CursorVisibilityResult dec = EvaluateHostCursorVisibility(ev);
+        if (!dec.visible) {
+            cursor_visible = false;
             return;
         }
 
-        // Rule B: Win32 cursor fallback before the first DXGI pointer event arrives.
-        const bool no_hw_mouse = (GetSystemMetrics(SM_MOUSEPRESENT) == 0);
-        const bool headless_desktop_show =
-            (no_hw_mouse || win32_suppressed) && params.always_show_cursor_if_no_mouse &&
-            !IsForegroundFullscreenOrClipped(rect);
-        const bool visible = (win32_showing || headless_desktop_show) && on_output;
-        if (visible) {
-            HCURSOR eff_cursor =
-                (ci_ok && ci.hCursor != nullptr) ? ci.hCursor : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-            if (eff_cursor != nullptr && (eff_cursor != last_win32_cursor || cursor_w <= 0)) {
-                std::vector<std::uint8_t> tmp;
-                int w = 0, h = 0, hx = 0, hy = 0;
-                if (CaptureHCursorToBgra(eff_cursor, tmp, w, h, hx, hy)) {
-                    cursor_bgra = std::move(tmp);
-                    cursor_w = w;
-                    cursor_h = h;
-                    cursor_hot_x = hx;
-                    cursor_hot_y = hy;
-                    UploadCursorBgra(cursor_bgra.data(), w, h);
-                    last_win32_cursor = eff_cursor;
-                    cursor_shape_dirty = true;
-                } else if (cursor_w <= 0 && params.always_show_cursor_if_no_mouse) {
-                    BuildFallbackArrowBgra(cursor_bgra, cursor_w, cursor_h, cursor_hot_x, cursor_hot_y);
-                    UploadCursorBgra(cursor_bgra.data(), cursor_w, cursor_h);
-                    last_win32_cursor = eff_cursor;
-                    cursor_shape_dirty = true;
+        if (dec.use_dxgi_shape) {
+            if (dxgi_updated_this_frame) {
+                cursor_x = dxgi_pointer_x;
+                cursor_y = dxgi_pointer_y;
+            } else {
+                cursor_x = static_cast<int>(pos.x - rect.left) - cursor_hot_x;
+                cursor_y = static_cast<int>(pos.y - rect.top) - cursor_hot_y;
+            }
+            last_cursor_from_dxgi = true;
+            cursor_visible = (cursor_w > 0);
+            return;
+        }
+
+        HCURSOR eff_cursor = nullptr;
+        if (ci_ok && ci.hCursor != nullptr) {
+            eff_cursor = ci.hCursor;
+        } else if (dec.allow_fallback_arrow) {
+            eff_cursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+        }
+
+        const bool need_reload =
+            (cursor_w <= 0) || last_cursor_from_dxgi ||
+            (eff_cursor != nullptr && eff_cursor != last_win32_cursor);
+        if (need_reload) {
+            std::vector<std::uint8_t> tmp;
+            int w = 0, h = 0, hx = 0, hy = 0;
+            bool loaded = false;
+            if (eff_cursor != nullptr && CaptureHCursorToBgra(eff_cursor, tmp, w, h, hx, hy) &&
+                (!dec.allow_fallback_arrow || CursorBgraHasVisiblePixels(tmp))) {
+                loaded = true;
+            } else if (dec.allow_fallback_arrow) {
+                HCURSOR arrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+                if (arrow != nullptr && arrow != eff_cursor &&
+                    CaptureHCursorToBgra(arrow, tmp, w, h, hx, hy) &&
+                    CursorBgraHasVisiblePixels(tmp)) {
+                    loaded = true;
                 }
-            } else if (cursor_w <= 0 && params.always_show_cursor_if_no_mouse) {
+            }
+            if (loaded) {
+                cursor_bgra = std::move(tmp);
+                cursor_w = w;
+                cursor_h = h;
+                cursor_hot_x = hx;
+                cursor_hot_y = hy;
+                UploadCursorBgra(cursor_bgra.data(), w, h);
+                last_win32_cursor = eff_cursor;
+                last_cursor_from_dxgi = false;
+                cursor_shape_dirty = true;
+            } else if (dec.allow_fallback_arrow) {
                 BuildFallbackArrowBgra(cursor_bgra, cursor_w, cursor_h, cursor_hot_x, cursor_hot_y);
                 UploadCursorBgra(cursor_bgra.data(), cursor_w, cursor_h);
+                last_win32_cursor = eff_cursor;
+                last_cursor_from_dxgi = false;
                 cursor_shape_dirty = true;
             }
         }
-        cursor_visible = visible;
+
+        cursor_visible = (cursor_w > 0);
         cursor_x = static_cast<int>(pos.x - rect.left) - cursor_hot_x;
         cursor_y = static_cast<int>(pos.y - rect.top) - cursor_hot_y;
     }
@@ -1717,6 +1790,13 @@ struct VideoCapturePipeline::Impl {
 
         while (!stop.load()) {
             const auto t0 = std::chrono::steady_clock::now();
+            if (!duplication) {
+                if (FAILED(target_output->DuplicateOutput(d3d_dev.Get(), &duplication))) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                idr_requested.store(true);
+            }
             ComPtr<IDXGIResource> res;
             DXGI_OUTDUPL_FRAME_INFO fi{};
             UINT acq_ms = 50u;
@@ -1730,8 +1810,12 @@ struct VideoCapturePipeline::Impl {
                 has_converted_frame = false;
                 has_dxgi_pointer = false;
                 dxgi_has_shape = false;
+                dxgi_shape_has_opaque = false;
                 dxgi_pointer_visible = false;
                 last_win32_cursor = nullptr;
+                last_cursor_from_dxgi = false;
+                cursor_w = 0;
+                cursor_h = 0;
                 duplication.Reset();
                 if (FAILED(target_output->DuplicateOutput(d3d_dev.Get(), &duplication))) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1977,6 +2061,61 @@ void VideoCapturePipeline::NotifyMouseActivity() {
     if (impl_) {
         impl_->last_mouse_input_ms.store(NowSteadyMs(), std::memory_order_relaxed);
     }
+}
+
+void VideoCapturePipeline::UpdateObservedInputCursor(const ObservedCursorSnapshot& obs) {
+    if (impl_) {
+        impl_->last_mouse_input_ms.store(NowSteadyMs(), std::memory_order_relaxed);
+        std::lock_guard lock(impl_->observed_cursor_mu);
+        impl_->observed_cursor = obs;
+    }
+}
+
+bool CursorBgraHasVisiblePixels(std::span<const std::uint8_t> bgra) {
+    for (std::size_t i = 3; i < bgra.size(); i += 4) {
+        if (bgra[i] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+CursorVisibilityResult EvaluateHostCursorVisibility(const CursorVisibilityInput& in) {
+    if (!in.on_output) {
+        return {};
+    }
+
+    if (in.foreground_fullscreen_or_clipped && !in.secure_or_nondefault_desktop) {
+        // Inside an active fullscreen/clipped game, honor explicit hiding unless Win32/DXGI shows a cursor.
+        if (in.ci_ok && !in.has_hcursor) {
+            return {};
+        }
+        if (in.has_dxgi_pointer && !in.dxgi_pointer_visible && !in.win32_showing) {
+            return {};
+        }
+        if ((in.has_dxgi_pointer && in.dxgi_pointer_visible) || in.win32_showing) {
+            const bool use_dxgi =
+                in.has_dxgi_pointer && in.dxgi_pointer_visible && in.dxgi_has_shape && in.dxgi_shape_has_opaque;
+            return {true, use_dxgi, !in.has_hcursor};
+        }
+        return {};
+    }
+
+    // Desktop, windowed app, or UAC secure desktop: never let a prior game's hidden/suppressed cursor
+    // hide the mouse permanently when Win32 shows it, UAC is up, or the guest moved the cursor.
+    const bool desktop_fallback_show =
+        in.win32_showing || in.secure_or_nondefault_desktop || in.has_recent_mouse_activity ||
+        ((in.no_hw_mouse || in.win32_suppressed) && in.always_show_if_no_mouse);
+    const bool dxgi_showing =
+        in.has_dxgi_pointer && in.dxgi_pointer_visible && in.dxgi_shape_has_opaque &&
+        (!in.ci_ok || in.has_hcursor || in.win32_suppressed);
+    if (!desktop_fallback_show && !dxgi_showing) {
+        return {};
+    }
+
+    const bool use_dxgi =
+        in.has_dxgi_pointer && in.dxgi_pointer_visible && in.dxgi_has_shape && in.dxgi_shape_has_opaque;
+    return {true, use_dxgi, !use_dxgi};
 }
 
 void VideoCapturePipeline::SetTargetBitrateKbps(int kbps) {

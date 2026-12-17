@@ -2216,3 +2216,198 @@ TEST_CASE("reverse bridge: sibling-NAT UDP punch + reliable tunnel + loopback pr
     mock_host.join();
     bridge.Stop();
 }
+
+TEST_CASE("artemis streaming: StreamSession fails on lost connection and Stop skips blocking /cancel") {
+    den::pal::net::SetLoopbackOnly(true);
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "emuden_stream_keepalive_test";
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::create_directories(tmp_dir);
+
+    auto rtsp_srv_res = den::pal::net::ListenTcp(0);
+    REQUIRE(rtsp_srv_res.ok());
+    auto rtsp_srv = rtsp_srv_res.take();
+    const std::uint16_t rtsp_port = rtsp_srv->Port();
+
+    auto ctrl_udp_res = den::pal::net::OpenUdp(0, true);
+    REQUIRE(ctrl_udp_res.ok());
+    auto ctrl_udp = ctrl_udp_res.take();
+    const std::uint16_t ctrl_port = ctrl_udp->Port();
+
+    auto video_udp_res = den::pal::net::OpenUdp(0, true);
+    REQUIRE(video_udp_res.ok());
+    auto video_udp = video_udp_res.take();
+    const std::uint16_t video_port = video_udp->Port();
+
+    auto audio_udp_res = den::pal::net::OpenUdp(0, true);
+    REQUIRE(audio_udp_res.ok());
+    auto audio_udp = audio_udp_res.take();
+    const std::uint16_t audio_port = audio_udp->Port();
+
+    std::atomic<bool> stop_mock{false};
+    std::thread rtsp_thread([&] {
+        while (!stop_mock.load(std::memory_order_acquire)) {
+            auto c = rtsp_srv->Accept();
+            if (!c) {
+                den::pal::SleepMs(5);
+                continue;
+            }
+            const double t_wait = den::pal::NowSeconds();
+            std::string req;
+            std::array<std::uint8_t, 2048> buf{};
+            while (req.find("\r\n\r\n") == std::string::npos && (den::pal::NowSeconds() - t_wait) < 2.0) {
+                const long n = c->Receive(buf);
+                if (n < 0) break;
+                if (n == 0) {
+                    den::pal::SleepMs(2);
+                    continue;
+                }
+                req.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(n));
+            }
+            const auto sp = req.find(' ');
+            const std::string method = sp != std::string::npos ? req.substr(0, sp) : "";
+            int cseq = 1;
+            if (const auto cp = req.find("CSeq: "); cp != std::string::npos) {
+                cseq = std::atoi(req.c_str() + cp + 6);
+            }
+            std::string resp = "RTSP/1.0 200 OK\r\nCSeq: " + std::to_string(cseq) + "\r\n";
+            std::string body;
+            if (method == "DESCRIBE") {
+                body = "a=rtpmap:97 opus/48000/2\r\n";
+                resp += "Content-Type: application/sdp\r\n";
+            } else if (method == "SETUP") {
+                if (req.find("audio") != std::string::npos) {
+                    resp += "Session: S1\r\nTransport: unicast;server_port=" + std::to_string(audio_port) +
+                            "\r\nX-SS-Ping-Payload: 454D5544454E4155\r\n";
+                } else if (req.find("video") != std::string::npos) {
+                    resp += "Session: S1\r\nTransport: unicast;server_port=" + std::to_string(video_port) +
+                            "\r\nX-SS-Ping-Payload: 454D5544454E5649\r\n";
+                } else {
+                    resp += "Session: S1\r\nTransport: unicast;server_port=" + std::to_string(ctrl_port) +
+                            "\r\nX-SS-Connect-Data: 1234\r\n";
+                }
+            }
+            resp += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+            std::size_t sent = 0;
+            while (sent < resp.size()) {
+                const long w = c->Send(std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(resp.data() + sent), resp.size() - sent));
+                if (w < 0) break;
+                if (w == 0) {
+                    den::pal::SleepMs(2);
+                    continue;
+                }
+                sent += static_cast<std::size_t>(w);
+            }
+        }
+    });
+
+    // Mock ENet server: sends VERIFY_CONNECT on CONNECT, then goes completely silent to simulate lost host.
+    std::thread ctrl_thread([&] {
+        bool sent_verify = false;
+        while (!stop_mock.load(std::memory_order_acquire) && !sent_verify) {
+            if (auto dg = ctrl_udp->Receive()) {
+                if (dg->data.size() >= 52 && (dg->data[4] & 0x0Fu) == 2u) {
+                    const std::uint16_t cli_peer =
+                        static_cast<std::uint16_t>((static_cast<std::uint16_t>(dg->data[8]) << 8) | dg->data[9]);
+                    const std::uint32_t conn_id =
+                        (static_cast<std::uint32_t>(dg->data[44]) << 24) |
+                        (static_cast<std::uint32_t>(dg->data[45]) << 16) |
+                        (static_cast<std::uint32_t>(dg->data[46]) << 8) |
+                        static_cast<std::uint32_t>(dg->data[47]);
+                    std::vector<std::uint8_t> vc(48, 0);
+                    const std::uint16_t hdr = static_cast<std::uint16_t>(0x8000u | (cli_peer & 0x0FFFu));
+                    vc[0] = static_cast<std::uint8_t>(hdr >> 8);
+                    vc[1] = static_cast<std::uint8_t>(hdr & 0xFF);
+                    vc[4] = 0x83; // VERIFY_CONNECT | ACK
+                    vc[5] = 0xFF;
+                    vc[7] = 1; // reliable seq = 1
+                    vc[8] = 0;
+                    vc[9] = 1; // server_peer_id = 1
+                    vc[10] = 0x05;
+                    vc[11] = 0x78; // mtu = 1400
+                    vc[16] = 1; // channel_count = 1
+                    vc[42] = 0x80; // packet_throttle_accel
+                    vc[43] = 1; // outgoing_session_id = 1
+                    vc[44] = static_cast<std::uint8_t>((conn_id >> 24) & 0xFF);
+                    vc[45] = static_cast<std::uint8_t>((conn_id >> 16) & 0xFF);
+                    vc[46] = static_cast<std::uint8_t>((conn_id >> 8) & 0xFF);
+                    vc[47] = static_cast<std::uint8_t>(conn_id & 0xFF);
+                    ctrl_udp->SendTo(dg->from, vc);
+                    sent_verify = true;
+                }
+            } else {
+                den::pal::SleepMs(5);
+            }
+        }
+    });
+
+    HostProfile host;
+    host.id = "pc-lost-conn";
+    host.name = "LostPC";
+    host.address = "127.0.0.1";
+    host.http_port = 47989;
+    host.https_port = 47984;
+    host.paired = true;
+
+    std::atomic<int> cancel_calls{0};
+    PairingTransport mock_t;
+    mock_t.http_get = [&](const std::string& url, int) {
+        den::pal::HttpResponse r;
+        if (url.find("/serverinfo") != std::string::npos) {
+            r.status = 200;
+            r.body = "<root status_code=\"200\"><hostname>LostPC</hostname>"
+                     "<uniqueid>uid-lost</uniqueid><HttpsPort>47984</HttpsPort>"
+                     "<PairStatus>1</PairStatus></root>";
+        }
+        return r;
+    };
+    mock_t.mtls_get = [&](const den::pal::artemis::MutualTlsRequest& req) {
+        den::pal::artemis::MutualTlsResponse r;
+        r.status = 200;
+        if (req.url.find("/launch?") != std::string::npos) {
+            r.body = "<root status_code=\"200\"><gamesession>1</gamesession>"
+                     "<sessionUrl0>rtsp://127.0.0.1:" +
+                     std::to_string(rtsp_port) + "</sessionUrl0></root>";
+        } else if (req.url.find("/cancel?") != std::string::npos) {
+            cancel_calls.fetch_add(1, std::memory_order_acq_rel);
+            r.body = "<root status_code=\"200\"><cancel>1</cancel></root>";
+        } else {
+            r.status = 404;
+        }
+        return r;
+    };
+
+    StreamSessionConfig cfg;
+    cfg.host = host;
+    cfg.app_id = 1001;
+    cfg.app_title = "Desktop";
+    cfg.streaming_dir = tmp_dir;
+    cfg.client_caps = Handheld120HzHdrCaps();
+    cfg.keepalive_timeout_seconds = 0.4;
+    cfg.custom_transport = &mock_t;
+
+    StreamSession session;
+    session.Start(cfg);
+    const double deadline = den::pal::NowSeconds() + 6.0;
+    StreamStats final_stats;
+    while (den::pal::NowSeconds() < deadline) {
+        final_stats = session.Stats();
+        if (final_stats.state == StreamState::Failed) {
+            break;
+        }
+        den::pal::SleepMs(15);
+    }
+    REQUIRE(final_stats.state == StreamState::Failed);
+    CHECK(final_stats.error.find("lost") != std::string::npos);
+
+    const double t_stop = den::pal::NowSeconds();
+    session.Stop();
+    CHECK((den::pal::NowSeconds() - t_stop) < 1.0);
+    CHECK(cancel_calls.load(std::memory_order_acquire) == 0);
+
+    stop_mock.store(true, std::memory_order_release);
+    if (rtsp_thread.joinable()) rtsp_thread.join();
+    if (ctrl_thread.joinable()) ctrl_thread.join();
+    std::filesystem::remove_all(tmp_dir);
+}

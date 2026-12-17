@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -131,10 +132,36 @@ void SyncThreadToInputDesktop() {
     if (!desk) {
         desk = OpenInputDesktop(0, FALSE, DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP);
     }
+    if (!desk) {
+        desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    }
     if (desk) {
         SetThreadDesktop(desk);
         CloseDesktop(desk);
     }
+}
+
+bool IsActiveInputDesktopNonDefault() {
+    HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desk) {
+        // UAC / Winlogon often denies DESKTOP_READOBJECTS to non-System desktop queries.
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    wchar_t name[64]{};
+    DWORD len = 0;
+    const BOOL ok = GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &len);
+    CloseDesktop(desk);
+    if (!ok) {
+        return false;
+    }
+    return _wcsicmp(name, L"Default") != 0;
+}
+
+std::uint64_t NowInputSteadyMs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
 }
 
 void SendInputReliable(INPUT& in) {
@@ -153,6 +180,11 @@ struct WinInputInjector::Impl {
     bool direct_pad_plugged = false;
     std::array<std::chrono::steady_clock::time_point, 4> btn_down_time{};
     std::array<bool, 4> btn_is_down{};
+    mutable std::mutex cursor_mu;
+    ObservedCursorSnapshot observed_cursor{};
+    bool has_tracked_fallback_pos = false;
+    int tracked_x = 0;
+    int tracked_y = 0;
 
     HMODULE vigem_dll = nullptr;
     PVigemClient vigem_client = nullptr;
@@ -305,6 +337,56 @@ struct WinInputInjector::Impl {
             vigem_dll = nullptr;
         }
     }
+
+    ObservedCursorSnapshot ObserveAfterMouseInput(bool has_abs_pos,
+                                                    int abs_x,
+                                                    int abs_y,
+                                                    int rel_dx,
+                                                    int rel_dy) {
+        const bool non_default = IsActiveInputDesktopNonDefault();
+        if (non_default) {
+            SyncThreadToInputDesktop();
+        }
+        POINT pt{};
+        const bool pt_ok = (GetPhysicalCursorPos(&pt) != FALSE) || (GetCursorPos(&pt) != FALSE);
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        const bool ci_ok = (GetCursorInfo(&ci) != FALSE);
+
+        const int prim_w = std::max(1, GetSystemMetrics(SM_CXSCREEN));
+        const int prim_h = std::max(1, GetSystemMetrics(SM_CYSCREEN));
+
+        std::lock_guard lock(cursor_mu);
+        if (pt_ok) {
+            tracked_x = static_cast<int>(pt.x);
+            tracked_y = static_cast<int>(pt.y);
+            has_tracked_fallback_pos = true;
+        } else if (has_abs_pos) {
+            tracked_x = std::clamp(abs_x, 0, prim_w - 1);
+            tracked_y = std::clamp(abs_y, 0, prim_h - 1);
+            has_tracked_fallback_pos = true;
+        } else if (rel_dx != 0 || rel_dy != 0) {
+            if (!has_tracked_fallback_pos) {
+                tracked_x = prim_w / 2;
+                tracked_y = prim_h / 2;
+                has_tracked_fallback_pos = true;
+            }
+            tracked_x = std::clamp(tracked_x + rel_dx, 0, prim_w - 1);
+            tracked_y = std::clamp(tracked_y + rel_dy, 0, prim_h - 1);
+        }
+
+        ObservedCursorSnapshot snap;
+        snap.updated_ms = NowInputSteadyMs();
+        snap.pos_valid = pt_ok || has_tracked_fallback_pos;
+        snap.x = pt_ok ? static_cast<int>(pt.x) : tracked_x;
+        snap.y = pt_ok ? static_cast<int>(pt.y) : tracked_y;
+        snap.non_default_desktop = non_default;
+        snap.ci_ok = ci_ok;
+        snap.win32_showing = ci_ok && ((ci.flags & CURSOR_SHOWING) != 0);
+        snap.has_hcursor = ci_ok && (ci.hCursor != nullptr);
+        observed_cursor = snap;
+        return snap;
+    }
 };
 
 WinInputInjector::WinInputInjector(RumbleCallback on_rumble) : impl_(std::make_unique<Impl>()) {
@@ -332,6 +414,14 @@ void WinInputInjector::Shutdown() {
     }
 }
 
+ObservedCursorSnapshot WinInputInjector::LatestObservedCursor() const {
+    if (!impl_) {
+        return {};
+    }
+    std::lock_guard lock(impl_->cursor_mu);
+    return impl_->observed_cursor;
+}
+
 bool WinInputInjector::HasViGEm() const {
     return impl_ &&
            ((impl_->bus_handle != INVALID_HANDLE_VALUE && impl_->direct_pad_plugged) ||
@@ -348,12 +438,15 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
 
     // 0x00000007: relative mouse move (int16 dx, int16 dy BE)
     if (inner_type == 0x00000007u && rem >= 4) {
+        const std::int16_t dx = ReadBe16S(p);
+        const std::int16_t dy = ReadBe16S(p + 2);
         INPUT in{};
         in.type = INPUT_MOUSE;
-        in.mi.dx = ReadBe16S(p);
-        in.mi.dy = ReadBe16S(p + 2);
+        in.mi.dx = dx;
+        in.mi.dy = dy;
         in.mi.dwFlags = MOUSEEVENTF_MOVE;
         SendInputReliable(in);
+        (void)impl_->ObserveAfterMouseInput(false, 0, 0, dx, dy);
         return;
     }
 
@@ -376,6 +469,9 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
         const int virt_h = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
         const bool multi_mon = (virt_w != prim_w || virt_h != prim_h || virt_x != 0 || virt_y != 0);
 
+        const int px_int = static_cast<int>(nx * static_cast<double>(prim_w));
+        const int py_int = static_cast<int>(ny * static_cast<double>(prim_h));
+
         INPUT in{};
         in.type = INPUT_MOUSE;
         if (multi_mon) {
@@ -390,6 +486,7 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
             in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
         }
         SendInputReliable(in);
+        (void)impl_->ObserveAfterMouseInput(true, px_int, py_int, 0, 0);
         return;
     }
 
@@ -419,6 +516,7 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
         else if (btn == 3) in.mi.dwFlags = down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
         if (in.mi.dwFlags != 0) {
             SendInputReliable(in);
+            (void)impl_->ObserveAfterMouseInput(false, 0, 0, 0, 0);
         }
         return;
     }
@@ -430,6 +528,7 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
         in.mi.mouseData = static_cast<DWORD>(static_cast<std::int32_t>(ReadBe16S(p)));
         in.mi.dwFlags = MOUSEEVENTF_WHEEL;
         SendInputReliable(in);
+        (void)impl_->ObserveAfterMouseInput(false, 0, 0, 0, 0);
         return;
     }
 

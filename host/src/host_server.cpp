@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <atomic>
 #include <cstring>
@@ -130,37 +131,164 @@ bool Aes128GcmDecrypt(std::span<const std::uint8_t> key16,
     return true;
 }
 
+std::string WideToUtf8(const wchar_t* s) {
+    if (!s || !*s) {
+        return {};
+    }
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+bool ContainsAsciiInsensitive(std::string_view hay, std::string_view needle) {
+    if (needle.empty() || hay.size() < needle.size()) {
+        return false;
+    }
+    const auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(), [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+    });
+    return it != hay.end();
+}
+
+bool IsVirtualOrTunnelAdapter(const LanAdapterCandidate& c) {
+    if (ContainsAsciiInsensitive(c.mac, "00:15:5D")) { // Microsoft Hyper-V OUI
+        return true;
+    }
+    static constexpr std::string_view kVirtualTokens[] = {
+        "vethernet", "hyper-v", "wsl", "docker", "vmware", "virtualbox",
+        "vbox", "tap", "tun", "tailscale", "zerotier", "wireguard", "wintun",
+        "loopback", "bluetooth", "km-test", "teredo", "ip-https",
+    };
+    for (std::string_view tok : kVirtualTokens) {
+        if (ContainsAsciiInsensitive(c.name, tok) || ContainsAsciiInsensitive(c.description, tok)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsUsableUnicastLanIp(std::uint32_t ip) {
+    if (ip == 0) {
+        return false;
+    }
+    if ((ip & 0xFF000000u) == 0x7F000000u) { // 127.0.0.0/8 loopback
+        return false;
+    }
+    if ((ip & 0xFFFF0000u) == 0xA9FE0000u) { // 169.254.0.0/16 APIPA link-local
+        return false;
+    }
+    if ((ip & 0xF0000000u) >= 0xE0000000u) { // multicast / reserved
+        return false;
+    }
+    return true;
+}
+
+int ScoreLanAdapterCandidate(const LanAdapterCandidate& c) {
+    if (!c.oper_up || !IsUsableUnicastLanIp(c.ip_host_order)) {
+        return -100000;
+    }
+    int score = 0;
+    if (IsVirtualOrTunnelAdapter(c)) {
+        score -= 2000;
+    }
+    if (c.has_gateway) {
+        score += 1000;
+    }
+    if (c.dad_preferred) {
+        score += 400;
+    }
+    // Prefer standard home/LAN RFC1918 ranges (192.168.x.x / 10.x.x.x) over 172.16-31.x.x
+    // often used by Hyper-V/WSL/Docker virtual switches.
+    if ((c.ip_host_order & 0xFFFF0000u) == 0xC0A80000u || (c.ip_host_order & 0xFF000000u) == 0x0A000000u) {
+        score += 200;
+    } else if ((c.ip_host_order & 0xFFF00000u) == 0xAC100000u) {
+        score += 50;
+    }
+    if (c.if_type == IF_TYPE_ETHERNET_CSMACD) {
+        score += 150;
+    } else if (c.if_type == IF_TYPE_IEEE80211) {
+        score += 120;
+    }
+    return score;
+}
+
 std::string DetectPrimaryLanIpAndMac(std::string& out_mac, std::uint32_t& out_ip_host_order) {
     out_mac = "02:00:00:00:00:01";
     out_ip_host_order = 0x7F000001u;
-    const std::vector<pal::net::Interface> ifaces = pal::net::LocalInterfaces();
-    if (!ifaces.empty()) {
-        out_ip_host_order = ifaces.front().ip;
-    }
-    ULONG size = 16384;
+
+    std::vector<LanAdapterCandidate> candidates;
+    ULONG size = 32768;
     std::vector<std::uint8_t> buf(size);
     auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST, nullptr, addrs, &size) == ERROR_BUFFER_OVERFLOW) {
+    const ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST |
+                        GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG ret = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size);
+    if (ret == ERROR_BUFFER_OVERFLOW) {
         buf.resize(size);
         addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
-        GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST, nullptr, addrs, &size);
+        ret = GetAdaptersAddresses(AF_INET, flags, nullptr, addrs, &size);
     }
-    for (const IP_ADAPTER_ADDRESSES* cur = addrs; cur != nullptr; cur = cur->Next) {
-        if (cur->OperStatus != IfOperStatusUp || cur->PhysicalAddressLength != 6) {
-            continue;
-        }
-        for (const auto* u = cur->FirstUnicastAddress; u != nullptr; u = u->Next) {
-            if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET) {
-                const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
-                const std::uint32_t ip = ntohl(sin->sin_addr.s_addr);
-                if (ip == out_ip_host_order || out_ip_host_order == 0x7F000001u) {
-                    out_ip_host_order = ip;
-                    out_mac = std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                                          cur->PhysicalAddress[0], cur->PhysicalAddress[1],
-                                          cur->PhysicalAddress[2], cur->PhysicalAddress[3],
-                                          cur->PhysicalAddress[4], cur->PhysicalAddress[5]);
-                    break;
+    if (ret == NO_ERROR) {
+        for (const IP_ADAPTER_ADDRESSES* cur = addrs; cur != nullptr; cur = cur->Next) {
+            if (cur->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+                continue;
+            }
+            const bool oper_up = (cur->OperStatus == IfOperStatusUp);
+            bool has_ipv4_gateway = false;
+            for (const auto* gw = cur->FirstGatewayAddress; gw != nullptr; gw = gw->Next) {
+                if (gw->Address.lpSockaddr && gw->Address.lpSockaddr->sa_family == AF_INET) {
+                    const auto* gsin = reinterpret_cast<const sockaddr_in*>(gw->Address.lpSockaddr);
+                    if (gsin->sin_addr.s_addr != 0) {
+                        has_ipv4_gateway = true;
+                        break;
+                    }
                 }
+            }
+            std::string mac_str = "02:00:00:00:00:01";
+            if (cur->PhysicalAddressLength == 6) {
+                mac_str = std::format("{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                                      cur->PhysicalAddress[0], cur->PhysicalAddress[1],
+                                      cur->PhysicalAddress[2], cur->PhysicalAddress[3],
+                                      cur->PhysicalAddress[4], cur->PhysicalAddress[5]);
+            }
+            const std::string friendly = WideToUtf8(cur->FriendlyName);
+            const std::string descr = WideToUtf8(cur->Description);
+
+            for (const auto* u = cur->FirstUnicastAddress; u != nullptr; u = u->Next) {
+                if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) {
+                    continue;
+                }
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+                LanAdapterCandidate cand;
+                cand.ip_host_order = ntohl(sin->sin_addr.s_addr);
+                cand.mac = mac_str;
+                cand.name = friendly;
+                cand.description = descr;
+                cand.if_type = cur->IfType;
+                cand.oper_up = oper_up;
+                cand.has_gateway = has_ipv4_gateway;
+                cand.dad_preferred = (u->DadState == IpDadStatePreferred);
+                candidates.push_back(std::move(cand));
+            }
+        }
+    }
+
+    const int best_idx = SelectPrimaryLanAdapterIndex(candidates);
+    if (best_idx >= 0) {
+        out_ip_host_order = candidates[static_cast<std::size_t>(best_idx)].ip_host_order;
+        if (!candidates[static_cast<std::size_t>(best_idx)].mac.empty()) {
+            out_mac = candidates[static_cast<std::size_t>(best_idx)].mac;
+        }
+    } else {
+        const std::vector<pal::net::Interface> ifaces = pal::net::LocalInterfaces();
+        for (const auto& iface : ifaces) {
+            if (IsUsableUnicastLanIp(iface.ip)) {
+                out_ip_host_order = iface.ip;
+                break;
             }
         }
     }
@@ -292,9 +420,63 @@ struct HostServer::Impl {
     std::mutex session_mutex;
     std::unique_ptr<ActiveSession> session;
 
+    mutable std::mutex network_mutex;
     std::string local_ip = "127.0.0.1";
     std::string local_mac = "02:00:00:00:00:01";
     std::uint32_t local_ip_host = 0x7F000001u;
+    std::atomic<bool> mdns_refresh_requested{false};
+
+    struct NetworkEndpoint {
+        std::string ip;
+        std::string mac;
+        std::uint32_t ip_host = 0x7F000001u;
+    };
+
+    NetworkEndpoint NetworkSnapshot() const {
+        std::lock_guard lock(network_mutex);
+        return {local_ip, local_mac, local_ip_host};
+    }
+
+    ParentBridgeHostAdvertisement BuildBridgeAdvertisement() const {
+        const NetworkEndpoint net = NetworkSnapshot();
+        ParentBridgeHostAdvertisement adv;
+        adv.host_name = config.host_name;
+        adv.unique_id = config.unique_id;
+        adv.local_ip = net.ip;
+        adv.http_port = active_http_port;
+        adv.https_port = active_https_port;
+        adv.rtsp_port = active_rtsp_port;
+        adv.rom_port = active_rom_port;
+        adv.virtual_display_ready = vdisplay && vdisplay->IsVirtualDisplayAvailable();
+        adv.auto_pair_lan = config.auto_approve_lan_pin;
+        return adv;
+    }
+
+    void RefreshNetworkEndpointIfChanged() {
+        std::string new_mac;
+        std::uint32_t new_ip_host = 0x7F000001u;
+        const std::string new_ip = DetectPrimaryLanIpAndMac(new_mac, new_ip_host);
+        bool changed = false;
+        std::string prev_ip;
+        {
+            std::lock_guard lock(network_mutex);
+            if (new_ip_host != local_ip_host || new_ip != local_ip) {
+                prev_ip = local_ip;
+                local_ip = new_ip;
+                local_mac = new_mac;
+                local_ip_host = new_ip_host;
+                changed = true;
+            }
+        }
+        if (changed) {
+            log::Info("host", "Primary LAN IP updated ({} -> {}, mac={})", prev_ip, new_ip, new_mac);
+            mdns_refresh_requested.store(true, std::memory_order_release);
+            if (parent_bridge) {
+                parent_bridge->UpdateAdvertisement(BuildBridgeAdvertisement());
+            }
+            WriteStatusFile();
+        }
+    }
 
     std::uint16_t active_http_port = 0;
     std::uint16_t active_https_port = 0;
@@ -660,11 +842,13 @@ struct HostServer::Impl {
                 sess->video->RequestIdr();
             }
         } else if (ptype == 0x0206u) { // INPUT_DATA
+            bool is_mouse_pkt = false;
             if (body.size() >= 8) {
                 const std::uint32_t inner_type = ReadLe32(body.data() + 4);
                 if (inner_type == 0x00000005u || inner_type == 0x00000007u ||
                     inner_type == 0x00000008u || inner_type == 0x00000009u ||
                     inner_type == 0x0000000Au) {
+                    is_mouse_pkt = true;
                     sess->mouse_packets.fetch_add(1, std::memory_order_relaxed);
                     if (sess->video) {
                         sess->video->NotifyMouseActivity();
@@ -675,6 +859,9 @@ struct HostServer::Impl {
             }
             if (sess->input) {
                 sess->input->InjectInputPacket(body);
+                if (is_mouse_pkt && sess->video) {
+                    sess->video->UpdateObservedInputCursor(sess->input->LatestObservedCursor());
+                }
             }
         }
     }
@@ -691,7 +878,8 @@ struct HostServer::Impl {
         std::string effective_client_ip = client_ip;
         std::uint16_t punch_client_port = 0;
         bool has_emuden_client_ip = false;
-        if (client_ip == "127.0.0.1" || client_ip == local_ip) {
+        const NetworkEndpoint rtsp_net = NetworkSnapshot();
+        if (client_ip == "127.0.0.1" || client_ip == rtsp_net.ip) {
             if (const auto ip_it = req.headers.find("x-emuden-client-ip"); ip_it != req.headers.end()) {
                 const std::string cand_ip = Trim(ip_it->second);
                 in_addr parsed_ip{};
@@ -709,7 +897,7 @@ struct HostServer::Impl {
             }
         }
         if (has_emuden_client_ip || session->client_ip.empty() ||
-            (client_ip != "127.0.0.1" && client_ip != local_ip)) {
+            (client_ip != "127.0.0.1" && client_ip != rtsp_net.ip)) {
             session->client_ip = effective_client_ip;
         } else {
             effective_client_ip = session->client_ip;
@@ -858,6 +1046,27 @@ struct HostServer::Impl {
     }
 
     void RunMdnsResponderLoop() {
+        auto join_mdns_on_ip = [](SOCKET sock_fd, std::uint32_t iface_ip_host) {
+            if (sock_fd == INVALID_SOCKET) {
+                return;
+            }
+            ip_mreq mreq{};
+            mreq.imr_multiaddr.s_addr = htonl(0xE00000FBu); // 224.0.0.251
+            mreq.imr_interface.s_addr =
+                (iface_ip_host != 0 && iface_ip_host != 0x7F000001u) ? htonl(iface_ip_host) : htonl(INADDR_ANY);
+            if (setsockopt(sock_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq),
+                           sizeof(mreq)) != 0 &&
+                mreq.imr_interface.s_addr != htonl(INADDR_ANY)) {
+                mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+                setsockopt(sock_fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
+            }
+            if (iface_ip_host != 0 && iface_ip_host != 0x7F000001u) {
+                in_addr iface{};
+                iface.s_addr = htonl(iface_ip_host);
+                setsockopt(sock_fd, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&iface), sizeof(iface));
+            }
+        };
+
         SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (s != INVALID_SOCKET) {
             int reuse = 1;
@@ -867,20 +1076,7 @@ struct HostServer::Impl {
             bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
             bind_addr.sin_port = htons(5353);
             if (bind(s, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0) {
-                ip_mreq mreq{};
-                mreq.imr_multiaddr.s_addr = htonl(0xE00000FBu); // 224.0.0.251
-                mreq.imr_interface.s_addr =
-                    (local_ip_host != 0 && local_ip_host != 0x7F000001u) ? htonl(local_ip_host) : htonl(INADDR_ANY);
-                if (setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq)) != 0 &&
-                    mreq.imr_interface.s_addr != htonl(INADDR_ANY)) {
-                    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-                    setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char*>(&mreq), sizeof(mreq));
-                }
-            }
-            if (local_ip_host != 0 && local_ip_host != 0x7F000001u) {
-                in_addr iface{};
-                iface.s_addr = htonl(local_ip_host);
-                setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char*>(&iface), sizeof(iface));
+                join_mdns_on_ip(s, NetworkSnapshot().ip_host);
             }
         }
 
@@ -913,9 +1109,10 @@ struct HostServer::Impl {
             if (s == INVALID_SOCKET) {
                 return;
             }
+            const NetworkEndpoint net = NetworkSnapshot();
             const auto pkt = BuildHostMdnsAnnouncement(
                 config.host_name,
-                local_ip_host,
+                net.ip_host,
                 active_http_port,
                 active_https_port,
                 active_rom_port,
@@ -934,15 +1131,16 @@ struct HostServer::Impl {
             if (disc_sock == INVALID_SOCKET) {
                 return;
             }
+            const NetworkEndpoint net = NetworkSnapshot();
             char ip_buf[64]{};
             inet_ntop(AF_INET, &from.sin_addr, ip_buf, sizeof(ip_buf));
             const bool allow_auto =
-                config.auto_approve_lan_pin && IsSameLanOrPrivateIp(ip_buf, local_ip_host);
+                config.auto_approve_lan_pin && IsSameLanOrPrivateIp(ip_buf, net.ip_host);
             const bool vd_ready = vdisplay && vdisplay->IsVirtualDisplayAvailable();
             const JsonValue payload = JsonObject({
                 {"host_name", JsonString(config.host_name)},
                 {"unique_id", JsonString(config.unique_id)},
-                {"address", JsonString(local_ip)},
+                {"address", JsonString(net.ip)},
                 {"http_port", JsonNumber(active_http_port)},
                 {"https_port", JsonNumber(active_https_port)},
                 {"rom_port", JsonNumber(active_rom_port)},
@@ -995,6 +1193,11 @@ struct HostServer::Impl {
                         }
                     }
                 }
+            }
+            if (mdns_refresh_requested.exchange(false, std::memory_order_acq_rel)) {
+                join_mdns_on_ip(s, NetworkSnapshot().ip_host);
+                broadcast_announcement(0);
+                last_announce = std::chrono::steady_clock::now();
             }
             const auto now = std::chrono::steady_clock::now();
             if (now - last_announce >= std::chrono::seconds(15)) {
@@ -1050,12 +1253,13 @@ struct HostServer::Impl {
                 }
             }
         }
+        const NetworkEndpoint net = NetworkSnapshot();
         const JsonValue root = JsonObject({
             {"running", JsonBool(!stop_requested.load())},
             {"worker_elevated", JsonBool(IsCurrentProcessElevated())},
             {"host_name", JsonString(config.host_name)},
             {"unique_id", JsonString(config.unique_id)},
-            {"local_ip", JsonString(local_ip)},
+            {"local_ip", JsonString(net.ip)},
             {"http_port", JsonNumber(active_http_port)},
             {"https_port", JsonNumber(active_https_port)},
             {"rtsp_port", JsonNumber(active_rtsp_port)},
@@ -1184,7 +1388,15 @@ Status HostServer::Start() {
         (void)SaveHostConfig(impl_->user_data_dir, impl_->config);
     }
 
-    impl_->local_ip = DetectPrimaryLanIpAndMac(impl_->local_mac, impl_->local_ip_host);
+    {
+        std::string init_mac;
+        std::uint32_t init_ip_host = 0x7F000001u;
+        const std::string init_ip = DetectPrimaryLanIpAndMac(init_mac, init_ip_host);
+        std::lock_guard lock(impl_->network_mutex);
+        impl_->local_ip = init_ip;
+        impl_->local_mac = init_mac;
+        impl_->local_ip_host = init_ip_host;
+    }
 
     impl_->vdisplay = std::make_unique<VirtualDisplayManager>(
         impl_->user_data_dir.empty() ? std::filesystem::path{} : (HostDir(impl_->user_data_dir) / "display_backup.json"));
@@ -1242,8 +1454,9 @@ Status HostServer::Start() {
         const std::string uid = get("uniqueid");
 
         if (req.path == "/pair") {
+            const auto pair_net = impl_->NetworkSnapshot();
             const bool allow_auto =
-                impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, impl_->local_ip_host);
+                impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, pair_net.ip_host);
             const std::string xml = impl_->pairing->HandlePairRequest(params, req.client_address, true, allow_auto);
             impl_->WriteStatusFile();
             return HttpServerResponse::Text(200, "application/xml", xml);
@@ -1351,7 +1564,8 @@ Status HostServer::Start() {
             }
             raw_sess->enet_thread = std::thread([this, raw_sess] { impl_->RunEnetControlLoop(raw_sess); });
 
-            const std::string rtsp_url = std::format("rtsp://{}:{}/", impl_->local_ip, impl_->active_rtsp_port);
+            const std::string rtsp_url =
+                std::format("rtsp://{}:{}/", impl_->NetworkSnapshot().ip, impl_->active_rtsp_port);
             const std::string tag = (req.path == "/resume") ? "resume" : "gamesession";
             const std::string xml = std::format(
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
@@ -1404,13 +1618,14 @@ Status HostServer::Start() {
         };
 
         if (req.path == "/serverinfo") {
+            const auto snet = impl_->NetworkSnapshot();
             ServerInfoParams p;
             p.hostname = impl_->config.host_name;
             p.unique_id = impl_->config.unique_id;
-            p.mac = impl_->local_mac;
+            p.mac = snet.mac;
             p.https_port = impl_->active_https_port;
             p.rom_port = impl_->active_rom_port;
-            p.local_ip = req.client_address == "127.0.0.1" ? "127.0.0.1" : impl_->local_ip;
+            p.local_ip = req.client_address == "127.0.0.1" ? "127.0.0.1" : snet.ip;
             p.paired = impl_->pairing->IsClientPaired(get("uniqueid"));
             p.hw_av1 = impl_->hw_probe.hw_av1;
             p.hw_hevc = impl_->hw_probe.hw_hevc;
@@ -1420,7 +1635,7 @@ Status HostServer::Start() {
             p.optimal_summary = impl_->optimal.summary;
             p.max_fps = impl_->config.target_fps_cap;
             p.auto_pair_lan =
-                impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, impl_->local_ip_host);
+                impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, snet.ip_host);
             {
                 std::lock_guard lock(impl_->session_mutex);
                 if (impl_->session && impl_->session->active.load()) {
@@ -1432,8 +1647,9 @@ Status HostServer::Start() {
 
         if (req.path == "/pair") {
             impl_->WriteStatusFile();
+            const auto pnet = impl_->NetworkSnapshot();
             const bool allow_auto =
-                impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, impl_->local_ip_host);
+                impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, pnet.ip_host);
             const std::string xml = impl_->pairing->HandlePairRequest(params, req.client_address, false, allow_auto);
             impl_->WriteStatusFile();
             return HttpServerResponse::Text(200, "application/xml", xml);
@@ -1507,20 +1723,11 @@ Status HostServer::Start() {
     impl_->mdns_thread = std::thread(&Impl::RunMdnsResponderLoop, impl_.get());
     if (impl_->config.enable_parent_lan_bridge) {
         impl_->parent_bridge = std::make_unique<ParentLanBridge>();
-        ParentBridgeHostAdvertisement adv;
-        adv.host_name = impl_->config.host_name;
-        adv.unique_id = impl_->config.unique_id;
-        adv.local_ip = impl_->local_ip;
-        adv.http_port = impl_->active_http_port;
-        adv.https_port = impl_->active_https_port;
-        adv.rtsp_port = impl_->active_rtsp_port;
-        adv.rom_port = impl_->active_rom_port;
-        adv.virtual_display_ready = impl_->vdisplay && impl_->vdisplay->IsVirtualDisplayAvailable();
-        adv.auto_pair_lan = impl_->config.auto_approve_lan_pin;
-        impl_->parent_bridge->Start(std::move(adv), impl_->config.extra_parent_subnets, true);
+        impl_->parent_bridge->Start(impl_->BuildBridgeAdvertisement(), impl_->config.extra_parent_subnets, true);
     }
     impl_->watchdog_thread = std::thread([this] {
         while (!impl_->stop_requested.load()) {
+            impl_->RefreshNetworkEndpointIfChanged();
             impl_->WriteStatusFile();
             for (int i = 0; i < 20 && !impl_->stop_requested.load(); ++i) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1530,10 +1737,23 @@ Status HostServer::Start() {
 
     running_.store(true);
     impl_->WriteStatusFile();
-    log::Info("host", "EmuDEN Host running (http={}, https={}, rtsp={}, rom={}, gpu='{}')",
-              impl_->active_http_port, impl_->active_https_port, impl_->active_rtsp_port,
-              impl_->active_rom_port, impl_->hw_probe.gpu_name);
+    log::Info("host", "EmuDEN Host running (ip={}, http={}, https={}, rtsp={}, rom={}, gpu='{}')",
+              impl_->NetworkSnapshot().ip, impl_->active_http_port, impl_->active_https_port,
+              impl_->active_rtsp_port, impl_->active_rom_port, impl_->hw_probe.gpu_name);
     return {};
+}
+
+int SelectPrimaryLanAdapterIndex(std::span<const LanAdapterCandidate> candidates) {
+    int best_idx = -1;
+    int best_score = -100000;
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const int score = ScoreLanAdapterCandidate(candidates[i]);
+        if (score > best_score) {
+            best_score = score;
+            best_idx = static_cast<int>(i);
+        }
+    }
+    return best_score <= -50000 ? -1 : best_idx;
 }
 
 void HostServer::Stop() {

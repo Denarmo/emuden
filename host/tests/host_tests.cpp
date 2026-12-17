@@ -27,6 +27,7 @@
 #include "den/streaming/stream_session.h"
 
 #ifdef _WIN32
+#include "den/host/host_server.h"
 #include "den/host/input_inject_win.h"
 #include "den/host/parent_lan_bridge_win.h"
 #include "den/host/tls_server_win.h"
@@ -949,5 +950,109 @@ TEST_CASE("ParentLanBridge sibling-NAT UDP punch bridges WinHttpServer to Revers
     host_bridge.Stop();
     client_bridge.Stop();
     http_srv.Stop();
+}
+
+TEST_CASE("SelectPrimaryLanAdapterIndex prefers physical gateway LAN over Hyper-V/WSL and APIPA") {
+    std::vector<LanAdapterCandidate> list(3);
+    // 0: Hyper-V / WSL virtual switch enumerated first on Windows reboot
+    list[0].ip_host_order = (172u << 24) | (26u << 16) | (192u << 8) | 1u;
+    list[0].mac = "00:15:5D:A0:25:9A";
+    list[0].name = "vEthernet (WSL (Hyper-V firewall))";
+    list[0].description = "Hyper-V Virtual Ethernet Adapter";
+    list[0].if_type = 6;
+    list[0].oper_up = true;
+    list[0].has_gateway = false;
+    list[0].dad_preferred = true;
+
+    // 1: APIPA link-local on disconnected Wi-Fi
+    list[1].ip_host_order = (169u << 24) | (254u << 16) | (110u << 8) | 30u;
+    list[1].mac = "F4:28:9D:F9:E1:2D";
+    list[1].name = "WiFi";
+    list[1].description = "RZ616 Wi-Fi 6E";
+    list[1].if_type = 71;
+    list[1].oper_up = true;
+    list[1].has_gateway = false;
+    list[1].dad_preferred = false;
+
+    // 2: Real Ethernet NIC with default gateway
+    list[2].ip_host_order = (192u << 24) | (168u << 16) | (68u << 8) | 56u;
+    list[2].mac = "FC:9D:05:32:0D:2A";
+    list[2].name = "Ethernet";
+    list[2].description = "Realtek PCIe 2.5GbE Family Controller";
+    list[2].if_type = 6;
+    list[2].oper_up = true;
+    list[2].has_gateway = true;
+    list[2].dad_preferred = true;
+
+    CHECK(SelectPrimaryLanAdapterIndex(list) == 2);
+
+    // If only Hyper-V is up while Ethernet is down (e.g. Ethernet still negotiating), fallback still picks nothing down.
+    list[2].oper_up = false;
+    CHECK(SelectPrimaryLanAdapterIndex(list) == 0);
+}
+
+TEST_CASE("EvaluateHostCursorVisibility restores cursor on UAC overlay, desktop return, and trackpad activity") {
+    // 1. Inside a fullscreen/clipped game hiding its cursor: stays hidden.
+    CursorVisibilityInput in_game;
+    in_game.has_dxgi_pointer = true;
+    in_game.dxgi_pointer_visible = false;
+    in_game.foreground_fullscreen_or_clipped = true;
+    in_game.no_hw_mouse = true;
+    in_game.always_show_if_no_mouse = true;
+    in_game.has_recent_mouse_activity = true;
+    in_game.on_output = true;
+    CHECK_FALSE(EvaluateHostCursorVisibility(in_game).visible);
+
+    // 2. Game used SetCursor(NULL) while fullscreen: hidden inside game.
+    CursorVisibilityInput set_cursor_null = in_game;
+    set_cursor_null.ci_ok = true;
+    set_cursor_null.has_hcursor = false;
+    CHECK_FALSE(EvaluateHostCursorVisibility(set_cursor_null).visible);
+
+    // 3. UAC prompt overlays on top of the game (secure desktop / !ci_ok): cursor MUST appear with fallback arrow!
+    CursorVisibilityInput uac = in_game;
+    uac.secure_or_nondefault_desktop = true;
+    uac.ci_ok = false;
+    const auto uac_res = EvaluateHostCursorVisibility(uac);
+    CHECK(uac_res.visible);
+    CHECK_FALSE(uac_res.use_dxgi_shape);
+    CHECK(uac_res.allow_fallback_arrow);
+
+    // 4. Game exits to Desktop while stale DXGI pointer is still hidden & Windows suppressed cursor:
+    // returning to desktop MUST restore visible fallback cursor even if has_dxgi_pointer latched earlier!
+    CursorVisibilityInput desktop_return;
+    desktop_return.has_dxgi_pointer = true;
+    desktop_return.dxgi_pointer_visible = false;
+    desktop_return.dxgi_has_shape = true;
+    desktop_return.dxgi_shape_has_opaque = false;
+    desktop_return.ci_ok = true;
+    desktop_return.win32_showing = false;
+    desktop_return.win32_suppressed = true;
+    desktop_return.has_hcursor = false;
+    desktop_return.foreground_fullscreen_or_clipped = false;
+    desktop_return.no_hw_mouse = true;
+    desktop_return.always_show_if_no_mouse = true;
+    desktop_return.on_output = true;
+    const auto desktop_res = EvaluateHostCursorVisibility(desktop_return);
+    CHECK(desktop_res.visible);
+    CHECK_FALSE(desktop_res.use_dxgi_shape);
+    CHECK(desktop_res.allow_fallback_arrow);
+
+    // 5. Switching to Trackpad mode in a Steam session (always_show_if_no_mouse = false) after game closed:
+    // moving trackpad (has_recent_mouse_activity = true) MUST bring back cursor.
+    CursorVisibilityInput trackpad_switch = desktop_return;
+    trackpad_switch.always_show_if_no_mouse = false;
+    trackpad_switch.has_recent_mouse_activity = true;
+    const auto tp_res = EvaluateHostCursorVisibility(trackpad_switch);
+    CHECK(tp_res.visible);
+    CHECK_FALSE(tp_res.use_dxgi_shape);
+    CHECK(tp_res.allow_fallback_arrow);
+
+    // 6. All-transparent DXGI shape check helper.
+    const std::vector<std::uint8_t> blank(16, 0);
+    CHECK_FALSE(CursorBgraHasVisiblePixels(blank));
+    std::vector<std::uint8_t> arrow = blank;
+    arrow[7] = 255;
+    CHECK(CursorBgraHasVisiblePixels(arrow));
 }
 #endif

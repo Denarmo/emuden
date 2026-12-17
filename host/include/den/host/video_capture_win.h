@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -27,6 +29,48 @@ struct VideoStreamParams {
     std::string target_gdi_device; // e.g., "\\.\DISPLAY4"
     std::string client_ip;
     std::uint16_t video_bind_port = 0; // 0 = auto bind near 47998/47968
+};
+
+struct CursorVisibilityInput {
+    bool has_dxgi_pointer = false;
+    bool dxgi_pointer_visible = false;
+    bool dxgi_has_shape = false;
+    bool dxgi_shape_has_opaque = false;
+    bool ci_ok = false;
+    bool win32_showing = false;
+    bool win32_suppressed = false;
+    bool has_hcursor = false;
+    bool secure_or_nondefault_desktop = false;
+    bool foreground_fullscreen_or_clipped = false;
+    bool no_hw_mouse = false;
+    bool always_show_if_no_mouse = false;
+    bool has_recent_mouse_activity = false;
+    bool on_output = true;
+};
+
+struct CursorVisibilityResult {
+    bool visible = false;
+    bool use_dxgi_shape = false;
+    bool allow_fallback_arrow = false;
+};
+
+/// Evaluates whether the streamed host cursor should be composited and whether DXGI's cached
+/// pointer shape vs. Win32/fallback arrow should be used, ensuring games can still hide their
+/// in-game cursor while UAC overlays, returning to desktop, or switching to trackpad restores it.
+CursorVisibilityResult EvaluateHostCursorVisibility(const CursorVisibilityInput& in);
+
+/// Returns true if a BGRA8888 cursor buffer contains at least one non-zero alpha pixel.
+bool CursorBgraHasVisiblePixels(std::span<const std::uint8_t> bgra);
+
+struct ObservedCursorSnapshot {
+    std::uint64_t updated_ms = 0;
+    int x = 0;
+    int y = 0;
+    bool pos_valid = false;
+    bool non_default_desktop = false;
+    bool ci_ok = false;
+    bool win32_showing = false;
+    bool has_hcursor = false;
 };
 
 struct VideoPipelineStats {
@@ -61,6 +105,7 @@ public:
 
     void RequestIdr();
     void NotifyMouseActivity();
+    void UpdateObservedInputCursor(const ObservedCursorSnapshot& obs);
     void SetTargetBitrateKbps(int kbps);
     void SetClientEndpoint(std::string_view ip, std::uint16_t port);
 

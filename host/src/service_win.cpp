@@ -278,6 +278,7 @@ Status RestartScmService(SC_HANDLE svc) {
 SERVICE_STATUS_HANDLE g_svc_status_handle = nullptr;
 SERVICE_STATUS g_svc_status{};
 HANDLE g_svc_stop_event = nullptr;
+HANDLE g_svc_session_event = nullptr;
 
 void SetScmState(DWORD state, DWORD win32_exit = NO_ERROR, DWORD wait_hint = 0) {
     if (!g_svc_status_handle) {
@@ -302,6 +303,11 @@ DWORD WINAPI ServiceHandlerEx(DWORD control, DWORD, LPVOID, LPVOID) {
             SetEvent(g_svc_stop_event);
         }
         return NO_ERROR;
+    case SERVICE_CONTROL_SESSIONCHANGE:
+        if (g_svc_session_event) {
+            SetEvent(g_svc_session_event);
+        }
+        return NO_ERROR;
     case SERVICE_CONTROL_INTERROGATE:
         return NO_ERROR;
     default:
@@ -316,7 +322,12 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     }
     SetScmState(SERVICE_START_PENDING, NO_ERROR, 3000);
     g_svc_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_svc_session_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!g_svc_stop_event) {
+        if (g_svc_session_event) {
+            CloseHandle(g_svc_session_event);
+            g_svc_session_event = nullptr;
+        }
         SetScmState(SERVICE_STOPPED, GetLastError());
         return;
     }
@@ -438,7 +449,13 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
         CloseHandle(user_tok);
     };
 
-    while (WaitForSingleObject(g_svc_stop_event, 1500) == WAIT_TIMEOUT) {
+    for (;;) {
+        HANDLE wait_handles[2] = {g_svc_stop_event, g_svc_session_event};
+        const DWORD wait_count = g_svc_session_event ? 2u : 1u;
+        const DWORD w = WaitForMultipleObjects(wait_count, wait_handles, FALSE, 1500);
+        if (w == WAIT_OBJECT_0) {
+            break;
+        }
         const DWORD active_sid = WTSGetActiveConsoleSessionId();
         if (worker_proc) {
             const DWORD st = WaitForSingleObject(worker_proc, 0);
@@ -452,6 +469,10 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     }
 
     stop_worker();
+    if (g_svc_session_event) {
+        CloseHandle(g_svc_session_event);
+        g_svc_session_event = nullptr;
+    }
     CloseHandle(g_svc_stop_event);
     g_svc_stop_event = nullptr;
     SetScmState(SERVICE_STOPPED);
@@ -560,15 +581,16 @@ Status InstallAndStartHostService(const std::filesystem::path& exe_path,
         SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
         if (scm) {
             const std::wstring bin_path = std::format(L"\"{}\" --service", exe_path.wstring());
+            static constexpr const wchar_t kServiceDeps[] = L"Tcpip\0Dnscache\0";
             SC_HANDLE svc = OpenServiceW(scm, kHostServiceName, SERVICE_ALL_ACCESS | WRITE_DAC | READ_CONTROL);
             if (!svc) {
                 svc = CreateServiceW(scm, kHostServiceName, kHostServiceDisplayName,
                                      SERVICE_ALL_ACCESS | WRITE_DAC | READ_CONTROL,
                                      SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                                     bin_path.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+                                     bin_path.c_str(), nullptr, nullptr, kServiceDeps, nullptr, nullptr);
             } else {
                 ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-                                     bin_path.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                                     bin_path.c_str(), nullptr, nullptr, kServiceDeps, nullptr, nullptr,
                                      kHostServiceDisplayName);
             }
             if (svc) {
