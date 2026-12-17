@@ -179,8 +179,8 @@ public:
     void SetAudioMuted(bool muted);
 
     std::size_t StateSize() const;
-    bool SaveState(std::span<std::uint8_t> out) const;
-    bool LoadState(std::span<const std::uint8_t> state);
+    bool SaveState(std::span<std::uint8_t> out, bool fast = false) const;
+    bool LoadState(std::span<const std::uint8_t> state, bool fast = false);
 
     /// Loads several games through the core's subsystem `type` (TGB Dual's two linked Game
     /// Boys: RETRO_GAME_TYPE_GAMEBOY_LINK_2P).

@@ -203,7 +203,7 @@ TEST_CASE("the official manifests say what the app's tables said") {
                 CHECK(console.screens[0].frame_width == 256);
                 CHECK(console.screens[0].frame_height == 384);
                 CHECK(console.screens[0].screens.at(1).touch);
-                CHECK(system.default_core == "melonds");
+                CHECK(system.default_core == "denpocket");
             } else if (console.id == "snes") {
                 CHECK(system.default_core == "snes9x");
             }

@@ -512,3 +512,30 @@ TEST_CASE("SetHostDisplayInfo updates core host display and theme variables") {
     CHECK(session->GetSnapshot().state == State::Running);
     session->Close();
 }
+
+TEST_CASE("Advance keeps full speed across lock transitions with jittery 60 Hz ticks") {
+    QuietAudio();
+    const fs::path data = FreshDir("pacing_jitter");
+    Config config;
+    config.data_dir = data;
+    auto session = CreateSession(config);
+
+    OpenRequest request;
+    request.core = TestCore();
+    request.content = WriteRom(data, "Good.tst", "B");
+    REQUIRE(session->Open(request));
+
+    // TestCore runs at 60 Hz; simulate 600 ticks (~10 s) alternating between steady 16.71 ms
+    // frames and occasional 33.4 ms hitches that nudge step_ across LOCK_TOLERANCE.
+    double sim_seconds = 0.0;
+    for (int i = 0; i < 600; ++i) {
+        const double dt = (i % 45 == 20) ? 0.0334 : (i % 7 == 0) ? 0.0170 : 0.01665;
+        sim_seconds += dt;
+        session->Advance(dt);
+    }
+    const double expected_frames = sim_seconds * 60.0;
+    const auto actual_frames = static_cast<double>(session->GetSnapshot().frames);
+    CHECK(actual_frames >= expected_frames - 2.0);
+    CHECK(actual_frames <= expected_frames + 2.0);
+    session->Close();
+}

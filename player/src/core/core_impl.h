@@ -75,6 +75,7 @@ struct LibretroCore::Impl {
     std::array<std::uint16_t, MAX_PORTS> rumble_weak{};
     AudioSink audio_sink;
     bool audio_muted = false;
+    bool fast_savestate = false;
     // Values set by the player, and what the core declared (map nodes keep the strings
     // handed to the core in place).
     std::map<std::string, std::string> options;

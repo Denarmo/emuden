@@ -367,20 +367,28 @@ std::size_t LibretroCore::StateSize() const {
     return impl_->retro_serialize_size();
 }
 
-bool LibretroCore::SaveState(std::span<std::uint8_t> out) const {
+bool LibretroCore::SaveState(std::span<std::uint8_t> out, bool fast) const {
     if (!impl_->game_loaded) {
         return false;
     }
+    const bool prev_fast = impl_->fast_savestate;
+    impl_->fast_savestate = fast;
     HwScope scope(*impl_);
-    return impl_->retro_serialize(out.data(), out.size());
+    const bool ok = impl_->retro_serialize(out.data(), out.size());
+    impl_->fast_savestate = prev_fast;
+    return ok;
 }
 
-bool LibretroCore::LoadState(std::span<const std::uint8_t> state) {
+bool LibretroCore::LoadState(std::span<const std::uint8_t> state, bool fast) {
     if (!impl_->game_loaded) {
         return false;
     }
+    const bool prev_fast = impl_->fast_savestate;
+    impl_->fast_savestate = fast;
     HwScope scope(*impl_);
-    return impl_->retro_unserialize(state.data(), state.size());
+    const bool ok = impl_->retro_unserialize(state.data(), state.size());
+    impl_->fast_savestate = prev_fast;
+    return ok;
 }
 
 std::span<std::uint8_t> LibretroCore::SaveRam() const {

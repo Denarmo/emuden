@@ -23,7 +23,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr double SAVE_EVERY_SECONDS = 10.0;
-constexpr double LOCK_TOLERANCE = 0.012;
+constexpr double LOCK_TOLERANCE = 0.025;
 constexpr int MAX_CATCH_UP_FRAMES = 3;
 constexpr double FAST_FORWARD_BUDGET_SECONDS = 0.012;
 constexpr std::size_t REWIND_BUDGET_BYTES = 64u << 20;
@@ -89,8 +89,10 @@ Status PlayerSession::Start(const OpenRequest& request) {
         params.options[key] = value;
     }
     params.options["fulldex_host_displays"] = host_dual_available_ ? "2" : "1";
+    params.options["denpocket_host_displays"] = host_dual_available_ ? "2" : "1";
     if (!host_theme_key_.empty()) {
         params.options["fulldex_host_theme"] = host_theme_key_;
+        params.options["denpocket_host_theme"] = host_theme_key_;
     }
     if (config_.device) {
         hw_ = std::make_unique<HwHost>(config_.device->Gles());
@@ -250,8 +252,10 @@ void PlayerSession::SetHostDisplayInfo(bool dual_available, std::string theme_ke
     if (core_) {
         core_->SetVideoViewsAvailable(host_dual_available_);
         core_->SetOption("fulldex_host_displays", host_dual_available_ ? "2" : "1");
+        core_->SetOption("denpocket_host_displays", host_dual_available_ ? "2" : "1");
         if (!host_theme_key_.empty()) {
             core_->SetOption("fulldex_host_theme", host_theme_key_);
+            core_->SetOption("denpocket_host_theme", host_theme_key_);
         }
     }
 }
@@ -275,6 +279,7 @@ void PlayerSession::Resume() {
         snapshot_.state = State::Running;
         audio_.SetPaused(false);
         due_ = 0.0;
+        pacing_locked_ = false;
     }
 }
 
@@ -389,6 +394,7 @@ void PlayerSession::SetFastForward(bool on) {
     }
     snapshot_.fast_forward = on;
     due_ = 0.0;
+    pacing_locked_ = false;
     if (!on) {
         audio_.Clear();
     }
@@ -401,6 +407,7 @@ void PlayerSession::SetRewind(bool on) {
     }
     snapshot_.rewinding = on;
     due_ = 0.0;
+    pacing_locked_ = false;
     audio_.Clear();
 }
 
@@ -411,6 +418,8 @@ void PlayerSession::Reset() {
     core_->Reset();
     ApplyCheats();
     pending_resume_ = false;
+    due_ = 0.0;
+    pacing_locked_ = false;
     Notify(FrameEvent::Reset);
     if (rewind_) {
         rewind_->Clear();
@@ -440,14 +449,14 @@ void PlayerSession::CaptureRewind() {
     }
     frames_since_capture_ = 0;
     state_scratch_.resize(core_->StateSize());
-    if (core_->SaveState(state_scratch_)) {
+    if (core_->SaveState(state_scratch_, true)) {
         rewind_->Push(state_scratch_);
     }
 }
 
 bool PlayerSession::StepRewind() {
     state_scratch_.resize(core_->StateSize());
-    if (!rewind_->StepBack(state_scratch_) || !core_->LoadState(state_scratch_)) {
+    if (!rewind_->StepBack(state_scratch_) || !core_->LoadState(state_scratch_, true)) {
         return false;
     }
     // A state holds no picture: run the frame after it, silently, to draw one.
@@ -507,11 +516,13 @@ void PlayerSession::Advance(double seconds) {
         LeftLockstep();
     }
     if (InLockstep()) {
+        pacing_locked_ = false;
         TickLockstep();
         if (core_ && InLockstep()) {
             AdvanceLockstep(frames);
         }
     } else if (snapshot_.rewinding) {
+        pacing_locked_ = false;
         // One kept state back per the frames between two states: the game's own speed.
         due_ += frames / static_cast<double>(rewind_interval_);
         while (due_ >= 1.0) {
@@ -522,15 +533,23 @@ void PlayerSession::Advance(double seconds) {
             }
         }
     } else if (snapshot_.fast_forward) {
+        pacing_locked_ = false;
         RunForward(fast_forward_speed_, false);
     } else if (AdvanceBfi(seconds)) {
+        pacing_locked_ = false;
         // One game frame per cycle of refreshes, the others black.
     } else if (std::fabs(step_ - 1.0) < LOCK_TOLERANCE) {
         // The display runs at the core's rate: one frame per display frame, no judder. The
-        // sound's rate control takes up the small difference.
+        // sound's rate control takes up the small difference, without discarding owed frames.
+        const int extra = (!pacing_locked_ && due_ >= 0.75) ? 1 : 0;
         due_ = 0.0;
-        RunForward(1, true);
+        pacing_locked_ = true;
+        RunForward(1 + extra, true);
     } else {
+        if (pacing_locked_) {
+            due_ = 0.5;
+            pacing_locked_ = false;
+        }
         due_ += frames;
         int count = static_cast<int>(due_);
         due_ -= count;

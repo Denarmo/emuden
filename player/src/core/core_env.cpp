@@ -372,8 +372,16 @@ bool VideoCommand(unsigned command, void* data, bool* handled) {
         }
         return false;
     case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
-        // Bit 0: the picture is used, bit 1: the sound is used.
-        *static_cast<int*>(data) = 1 | (g_core->audio_muted ? 0 : 2);
+        // Bit 0: the picture is used, bit 1: the sound is used, bit 2: fast savestates (rewind).
+        *static_cast<int*>(data) = 1 | (g_core->audio_muted ? 0 : 2) |
+                                   (g_core->fast_savestate ? RETRO_AV_ENABLE_FAST_SAVESTATES : 0);
+        return true;
+    case RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT:
+        if (data) {
+            *static_cast<enum retro_savestate_context*>(data) =
+                g_core->fast_savestate ? RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE
+                                       : RETRO_SAVESTATE_CONTEXT_NORMAL;
+        }
         return true;
     case RETRO_ENVIRONMENT_SET_HW_RENDER:
         return SetHwRender(static_cast<retro_hw_render_callback*>(data));

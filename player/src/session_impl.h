@@ -190,6 +190,7 @@ private:
     // Pacing.
     double due_ = 0.0;       // core frames owed
     double step_ = 1.0;      // smoothed core frames per display frame
+    bool pacing_locked_ = false;
     double fps_window_ = 0.0;
     int fps_frames_ = 0;
     double save_timer_ = 0.0;

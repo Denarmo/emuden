@@ -177,8 +177,22 @@ TEST_CASE("every bundled manifest is read") {
             CHECK(fulldex->OffersPlatform("android-arm64"));
             CHECK(fulldex->DownloadFor("windows-x86_64")->entry == "fulldex_libretro.dll");
             CHECK(fulldex->DownloadFor("android-arm64")->entry == "fulldex_libretro_android.so");
-            CHECK(manifest->systems.front().cores.front() == "mgba");
+            const Component* denpocket = manifest->FindComponent("denpocket");
+            REQUIRE(denpocket != nullptr);
+            CHECK(denpocket->type == "libretro-core");
+            CHECK(denpocket->options_name == "DenPocket");
+            CHECK(denpocket->OffersPlatform("windows-x86_64"));
+            CHECK(denpocket->OffersPlatform("android-arm64"));
+            CHECK(denpocket->DownloadFor("windows-x86_64")->entry == "denpocket_libretro.dll");
+            CHECK(denpocket->DownloadFor("android-arm64")->entry == "denpocket_libretro_android.so");
+            CHECK(manifest->systems.front().cores.front() == "denpocket");
+            CHECK(manifest->systems.front().default_core == "denpocket");
         } else if (manifest->id == "emuden.nds") {
+            const Component* denpocket = manifest->FindComponent("denpocket");
+            REQUIRE(denpocket != nullptr);
+            CHECK(denpocket->DownloadFor("windows-x86_64")->entry == "denpocket_libretro.dll");
+            CHECK(denpocket->DownloadFor("android-arm64")->entry == "denpocket_libretro_android.so");
+            CHECK(manifest->systems.front().cores.front() == "denpocket");
             const Component* fulldex = manifest->FindComponent("fulldex");
             REQUIRE(fulldex != nullptr);
             CHECK(fulldex->type == "libretro-core");
@@ -191,6 +205,9 @@ TEST_CASE("every bundled manifest is read") {
             CHECK(fulldex->DownloadFor("android-arm64")->entry == "fulldex_libretro_android.so");
         } else if (manifest->id == "emuden.n3ds") {
             CHECK(manifest->FindComponent("fulldex") == nullptr);
+            const Component* denpocket = manifest->FindComponent("denpocket");
+            REQUIRE(denpocket != nullptr);
+            CHECK(manifest->systems.front().default_core == "denpocket");
         } else if (manifest->id == "emuden.msx") {
             // blueMSX runs on the free C-BIOS, which comes as system files.
             CHECK(console.bios.empty());

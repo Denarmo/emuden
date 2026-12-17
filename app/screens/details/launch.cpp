@@ -120,6 +120,9 @@ void StartRom(const library::Entry& game, bool restart, const ui::Params& extra)
     if (!explicit_choice) {
         std::vector<plugins::CoreInfo> pending;
         for (plugins::CoreInfo& candidate : SuggestedCoresForGame(game)) {
+            if (core->id == "denpocket" && (candidate.id == "fulldex" || candidate.id == "gbads")) {
+                continue;
+            }
             if (!CorePromptDeclined(game, candidate.id)) {
                 pending.push_back(std::move(candidate));
             }

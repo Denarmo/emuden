@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "emuden.nds",
   "name": "Nintendo DS",
-  "version": "1.2.0",
+  "version": "1.3.2",
   "kind": "console",
   "engine": "libretro",
   "publisher": "EmuDEN",
@@ -92,15 +92,45 @@
         "rcheevos_console": 18
       },
       "cores": [
+        "denpocket",
         "melonds",
         "fulldex",
         "melondsds",
         "desmume"
       ],
-      "default_core": "melonds"
+      "default_core": "denpocket"
     }
   ],
   "components": [
+    {
+      "id": "denpocket",
+      "type": "libretro-core",
+      "name": "DenPocket",
+      "license": "GPL-3.0-or-later",
+      "gpu": "none",
+      "version": "1.0.2",
+      "options_name": "DenPocket",
+      "homepage": "https://github.com/Denarmo/DenPocket",
+      "downloads": {
+        "windows-x86_64": {
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.2/denpocket-windows-x86_64-1.0.2.zip",
+          "sha256": "810e57639a10a94ca2c9cdf566c9d912c7125b24155634ec8163135bfc5a2476",
+          "size": 19605943,
+          "archive": "zip",
+          "entry": "denpocket_libretro.dll"
+        },
+        "android-arm64": {
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.2/denpocket-android-arm64-1.0.2.zip",
+          "sha256": "03f38f91d3055fa14fe93f0a915b3886f889e53f92ce4d5ee9a83a2d8f2f2c7b",
+          "size": 18791881,
+          "archive": "zip",
+          "entry": "denpocket_libretro_android.so"
+        }
+      },
+      "option_hints": {
+        "denpocket_nds_screen_mode": "auto"
+      }
+    },
     {
       "id": "melonds",
       "type": "libretro-core",
