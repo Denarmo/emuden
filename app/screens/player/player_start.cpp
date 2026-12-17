@@ -53,6 +53,12 @@ void PlayerScreen::MatchResumeCore() {
         log::Info("player", "the resume state of {} is {}'s: {} converts it", game_.name, input.wrote, core_.name);
         return;
     }
+    if (game_.system == "3ds" && EqualsNoCase(core_.name, "DenPocket") &&
+        EqualsNoCase(input.wrote, "Azahar")) {
+        log::Info("player", "the resume state of {} is {}'s: DenPocket loads it directly", game_.name,
+                  input.wrote);
+        return;
+    }
     std::optional<plugins::CoreInfo> other;
     if (!input.wrote.empty() && !EqualsNoCase(input.wrote, core_.name)) {
         input.own_for_game = GameHasOwnCore(game_);

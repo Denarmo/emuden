@@ -138,6 +138,7 @@ private:
     void SetRenderer(const std::string& value, OptionScope scope);
     void ClearGameRenderer();
     void ReadAvInfo();
+    void SyncCoreLoading();
     void RunForward(int frames, bool sound_on_all);
     bool StepRewind();
     void CaptureRewind();

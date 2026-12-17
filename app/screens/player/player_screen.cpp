@@ -244,7 +244,7 @@ void PlayerScreen::Begin(const std::filesystem::path& content, bool resume) {
     phase_ = Phase::Running;
     engine_cancelling_ = false;
     loading_nav_pads_ = false;
-    if (core_.runner == plugins::Runner::Engine) {
+    if (core_.runner == plugins::Runner::Engine || svc.player->GetSnapshot().core_loading) {
         EngineLoadingInfo info;
         info.title = game_.name;
         info.console_name = console_.name;
@@ -527,7 +527,7 @@ void PlayerScreen::Update(ui::Context& ctx) {
     if (snapshot.state == player::State::Failed) {
         return Fail(snapshot.error.empty() ? TrF("{} stopped.", game_.name) : snapshot.error);
     }
-    const bool engine_loading = snapshot.external && snapshot.engine_loading;
+    const bool engine_loading = (snapshot.external && snapshot.engine_loading) || snapshot.core_loading;
     if (engine_loading) {
         if (!loading_nav_pads_ && view_ == View::Closed) {
             loading_nav_pads_ = true;
@@ -649,7 +649,7 @@ bool PlayerScreen::OnEvent(const input::Event& event) {
     }
     if (view_ == View::Closed) {
         const player::Snapshot snap = Svc().player->GetSnapshot();
-        if (snap.external && snap.engine_loading) {
+        if ((snap.external && snap.engine_loading) || snap.core_loading) {
             if (!BootShowing() &&
                 engine_loading_.HandleEvent(event, Svc().canvas->Scale()) == LoadingAction::CancelRequested) {
                 engine_cancelling_ = true;

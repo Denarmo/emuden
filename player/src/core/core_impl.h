@@ -6,7 +6,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <set>
 
@@ -92,6 +94,9 @@ struct LibretroCore::Impl {
     bool video_views_available = false;
     bool video_views_set = false;
     std::vector<VideoView> video_views;
+    std::atomic<bool> cancel_loading{false};
+    mutable std::mutex loading_mutex;
+    CoreLoadingState loading_state;
     // Hardware rendering: what the core asked for, and whether its context is set up.
     HwRenderHost* hw_host = nullptr;
     retro_hw_render_callback hw{};

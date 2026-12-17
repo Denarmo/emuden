@@ -139,6 +139,7 @@ std::unique_ptr<LibretroCore> LibretroCore::Load(const LoadParams& params, std::
 
 LibretroCore::~LibretroCore() {
     Impl& c = *impl_;
+    c.cancel_loading.store(true, std::memory_order_release);
     {
         HwScope scope(c);
         if (c.hw_ready && c.hw.context_destroy) {
@@ -179,6 +180,11 @@ bool LibretroCore::LoadGame(const fs::path& rom_path, std::string* error,
     };
     if (c.game_loaded) {
         return fail("A game is already loaded.");
+    }
+    c.cancel_loading.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(c.loading_mutex);
+        c.loading_state = CoreLoadingState{};
     }
     retro_game_info game{};
     if (!rom_path.empty()) {
@@ -228,6 +234,11 @@ bool LibretroCore::GameLoaded() const {
 
 void LibretroCore::Reset() {
     if (impl_->game_loaded) {
+        impl_->cancel_loading.store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(impl_->loading_mutex);
+            impl_->loading_state = CoreLoadingState{};
+        }
         HwScope scope(*impl_);
         impl_->retro_reset();
     }
@@ -451,6 +462,20 @@ bool LibretroCore::HasVideoViews() const {
 
 const std::vector<VideoView>& LibretroCore::VideoViews() const {
     return impl_->video_views;
+}
+
+bool LibretroCore::Loading() const {
+    std::lock_guard lock(impl_->loading_mutex);
+    return impl_->loading_state.active;
+}
+
+CoreLoadingState LibretroCore::LoadingState() const {
+    std::lock_guard lock(impl_->loading_mutex);
+    return impl_->loading_state;
+}
+
+void LibretroCore::RequestCancelLoading() {
+    impl_->cancel_loading.store(true, std::memory_order_release);
 }
 
 } // namespace den::player

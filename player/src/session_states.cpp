@@ -100,24 +100,30 @@ Status PlayerSession::ReadStateFile(const fs::path& file) {
     if (unwrapped) {
         payload = unwrapped.value();
     } else {
-        // Another GBA core's state is rewritten for this one, from a state of this one.
         const std::string wrote = StateCoreName(*data);
-        if (!states::CanConvertGbaState(wrote, own)) {
-            return unwrapped.status();
+        if (EqualsNoCase(own, "DenPocket") && EqualsNoCase(wrote, "Azahar") &&
+            EqualsNoCase(system_, "3ds")) {
+            payload = StatePayload(*data);
+            log::Info("player", "loaded Azahar save state directly in DenPocket");
+        } else {
+            // Another GBA core's state is rewritten for this one, from a state of this one.
+            if (!states::CanConvertGbaState(wrote, own)) {
+                return unwrapped.status();
+            }
+            std::vector<std::uint8_t> current(core_->StateSize());
+            if (current.empty() || !core_->SaveState(current)) {
+                return Status::Fail("This game cannot save a state right now.");
+            }
+            auto result = states::ConvertGbaState(wrote, StatePayload(*data), own, current);
+            if (!result) {
+                log::Warn("player", "the {} state could not be converted for {}: {}", wrote, own, result.error());
+                return Status::Fail("The save state was made with " + wrote + " and could not be converted for " + own +
+                                    ".");
+            }
+            log::Info("player", "converted a {} state for {}", wrote, own);
+            converted = result.take();
+            payload = converted;
         }
-        std::vector<std::uint8_t> current(core_->StateSize());
-        if (current.empty() || !core_->SaveState(current)) {
-            return Status::Fail("This game cannot save a state right now.");
-        }
-        auto result = states::ConvertGbaState(wrote, StatePayload(*data), own, current);
-        if (!result) {
-            log::Warn("player", "the {} state could not be converted for {}: {}", wrote, own, result.error());
-            return Status::Fail("The save state was made with " + wrote + " and could not be converted for " + own +
-                                ".");
-        }
-        log::Info("player", "converted a {} state for {}", wrote, own);
-        converted = result.take();
-        payload = converted;
     }
     // Cores read as many bytes as their state has now: a state from another version of the
     // core may be shorter.

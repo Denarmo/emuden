@@ -287,7 +287,7 @@ void PlayerScreen::DrawGameLayer(ui::Context& ctx, const gfx::Rect& area, bool m
     gfx::Canvas& canvas = *ctx.canvas;
     const player::Snapshot snapshot = svc.player->GetSnapshot();
     const Services::SafePadding safe = SafeMargins();
-    if (snapshot.external && snapshot.engine_loading && !menu_here) {
+    if (((snapshot.external && snapshot.engine_loading) || snapshot.core_loading) && !menu_here) {
         const gfx::Rect safe_room{
             area.x + safe.left,
             area.y + safe.top,

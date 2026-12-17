@@ -539,3 +539,69 @@ TEST_CASE("Advance keeps full speed across lock transitions with jittery 60 Hz t
     CHECK(actual_frames <= expected_frames + 2.0);
     session->Close();
 }
+
+TEST_CASE("libretro core reports asynchronous loading progress and honours cancel") {
+    LibretroCore::LoadParams params;
+    params.core = TestCore();
+    std::string error;
+    auto core = LibretroCore::Load(params, &error);
+    REQUIRE(core);
+
+    const fs::path data = FreshDir("core_loading");
+    const fs::path rom = WriteRom(data, "Precompile.tst", "L");
+    REQUIRE(core->LoadGame(rom, &error));
+    REQUIRE(core->Loading());
+    CHECK(core->LoadingState().stage == "loading_content");
+    CHECK(core->LoadingState().indeterminate);
+
+    core->RunFrame();
+    REQUIRE(core->Loading());
+    CHECK(core->LoadingState().stage == "building_pipelines");
+    CHECK(core->LoadingState().done == 1);
+    CHECK(core->LoadingState().total == 2);
+    CHECK_FALSE(core->LoadingState().indeterminate);
+
+    core->RequestCancelLoading();
+    core->RunFrame();
+    CHECK_FALSE(core->Loading());
+}
+
+TEST_CASE("PlayerSession surfaces core_loading until core precompilation finishes") {
+    QuietAudio();
+    const fs::path data = FreshDir("session_loading");
+    Config config;
+    config.data_dir = data;
+    auto session = CreateSession(config);
+
+    OpenRequest request;
+    request.core = TestCore();
+    request.content = WriteRom(data, "Precompile.tst", "L");
+    request.system = "3ds";
+    request.resume = false;
+    REQUIRE(session->Open(request));
+
+    Snapshot s0 = session->GetSnapshot();
+    REQUIRE(s0.core_loading);
+    REQUIRE(s0.loading.active);
+    CHECK(s0.loading.stage == "loading_content");
+    CHECK(s0.frames == 0);
+
+    session->Advance(0.016);
+    Snapshot s1 = session->GetSnapshot();
+    REQUIRE(s1.core_loading);
+    CHECK(s1.loading.stage == "building_pipelines");
+    CHECK(s1.loading.done == 1);
+    CHECK(s1.loading.total == 2);
+    CHECK(s1.loading.progress == Catch::Approx(0.5));
+    CHECK(s1.frames == 0);
+
+    session->Advance(0.016);
+    Snapshot s2 = session->GetSnapshot();
+    CHECK_FALSE(s2.core_loading);
+    CHECK_FALSE(s2.loading.active);
+    CHECK(s2.frames == 0);
+
+    session->Advance(0.016);
+    CHECK(session->GetSnapshot().frames >= 1);
+    session->Close();
+}

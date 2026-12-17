@@ -17,6 +17,17 @@ namespace {
 
 constexpr unsigned WIDTH = 64, HEIGHT = 48;
 constexpr unsigned SAMPLE_RATE = 44100, SAMPLES_PER_FRAME = SAMPLE_RATE / 60;
+constexpr unsigned RETRO_ENVIRONMENT_SET_LOADING_PROGRESS_ID = 97 | RETRO_ENVIRONMENT_EXPERIMENTAL;
+
+struct LoadingProgressMsg {
+    bool active;
+    const char* stage;
+    const char* text;
+    std::uint32_t done;
+    std::uint32_t total;
+    bool indeterminate;
+    bool* cancel_requested;
+};
 
 struct State {
     std::uint32_t frame = 0;
@@ -34,6 +45,7 @@ std::uint16_t g_square = 0xF800;
 
 std::string g_cheats; // "<index>:<on|off>:<code>;" per retro_cheat_set since the last reset
 int g_cheat_resets = 0;
+int g_loading_ticks = 0;
 
 retro_environment_t g_environment;
 retro_video_refresh_t g_video;
@@ -128,6 +140,11 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
         }
     }
     ReadOptions();
+    g_loading_ticks = (g_state.seed == 'L') ? 2 : 0;
+    if (g_loading_ticks > 0) {
+        const LoadingProgressMsg msg{true, "loading_content", "Preparing shader cache", 0, 0, true, nullptr};
+        g_environment(RETRO_ENVIRONMENT_SET_LOADING_PROGRESS_ID, const_cast<LoadingProgressMsg*>(&msg));
+    }
     return true;
 }
 
@@ -140,6 +157,27 @@ RETRO_API unsigned retro_get_region(void) {
 }
 
 RETRO_API void retro_run(void) {
+    if (g_loading_ticks > 0) {
+        g_input_poll();
+        bool cancel = false;
+        if (g_loading_ticks == 2) {
+            const LoadingProgressMsg msg{
+                true, "building_pipelines", "Building graphics pipelines", 1, 2, false, &cancel};
+            g_environment(RETRO_ENVIRONMENT_SET_LOADING_PROGRESS_ID, const_cast<LoadingProgressMsg*>(&msg));
+            --g_loading_ticks;
+        } else {
+            const LoadingProgressMsg msg{false, "starting", "Starting game", 2, 2, false, &cancel};
+            g_environment(RETRO_ENVIRONMENT_SET_LOADING_PROGRESS_ID, const_cast<LoadingProgressMsg*>(&msg));
+            g_loading_ticks = 0;
+        }
+        if (cancel) {
+            g_loading_ticks = 0;
+            const LoadingProgressMsg done{false, "starting", "", 0, 0, false, nullptr};
+            g_environment(RETRO_ENVIRONMENT_SET_LOADING_PROGRESS_ID, const_cast<LoadingProgressMsg*>(&done));
+        }
+        g_video(nullptr, 0, 0, 0);
+        return;
+    }
     bool updated = false;
     if (g_environment(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated) {
         ReadOptions();

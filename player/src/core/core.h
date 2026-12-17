@@ -71,6 +71,15 @@ struct VideoView {
     float aspect_ratio = 0.0f;
 };
 
+struct CoreLoadingState {
+    bool active = false;
+    std::string stage;
+    std::string text;
+    std::uint32_t done = 0;
+    std::uint32_t total = 0;
+    bool indeterminate = true;
+};
+
 struct AvInfo {
     double fps = 60.0;
     double sample_rate = 44100.0;
@@ -224,6 +233,11 @@ public:
     bool HasVideoViews() const;
     /// Active video views last declared via RETRO_ENVIRONMENT_SET_VIDEO_VIEWS.
     const std::vector<VideoView>& VideoViews() const;
+
+    /// True while the core is performing asynchronous startup / shader precompilation.
+    bool Loading() const;
+    CoreLoadingState LoadingState() const;
+    void RequestCancelLoading();
 
     struct Impl;
 

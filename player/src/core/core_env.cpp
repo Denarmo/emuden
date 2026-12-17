@@ -11,6 +11,19 @@
 #include "core/core_impl.h"
 #include "den/base/log.h"
 
+#ifndef RETRO_ENVIRONMENT_SET_LOADING_PROGRESS
+#define RETRO_ENVIRONMENT_SET_LOADING_PROGRESS (97 | RETRO_ENVIRONMENT_EXPERIMENTAL)
+struct retro_loading_progress {
+    bool active;
+    const char* stage;
+    const char* text;
+    std::uint32_t done;
+    std::uint32_t total;
+    bool indeterminate;
+    bool* cancel_requested;
+};
+#endif
+
 namespace den::player {
 
 LibretroCore::Impl* g_core = nullptr;
@@ -552,6 +565,25 @@ bool RETRO_CALLCONV EnvironmentCallback(unsigned command, void* data) {
         return SetMemoryMaps(static_cast<const retro_memory_map*>(data));
     case RETRO_ENVIRONMENT_SET_NETPACKET_INTERFACE:
         return SetNetpacketInterface(data);
+    case RETRO_ENVIRONMENT_SET_LOADING_PROGRESS: {
+        const auto* progress = static_cast<const retro_loading_progress*>(data);
+        if (!progress) {
+            return true;
+        }
+        {
+            std::lock_guard lock(g_core->loading_mutex);
+            g_core->loading_state.active = progress->active;
+            g_core->loading_state.stage = progress->stage ? progress->stage : "";
+            g_core->loading_state.text = progress->text ? progress->text : "";
+            g_core->loading_state.done = progress->done;
+            g_core->loading_state.total = progress->total;
+            g_core->loading_state.indeterminate = progress->indeterminate;
+        }
+        if (progress->cancel_requested) {
+            *progress->cancel_requested = g_core->cancel_loading.load(std::memory_order_acquire);
+        }
+        return true;
+    }
     case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
     case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
     case RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS:

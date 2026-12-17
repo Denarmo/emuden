@@ -163,6 +163,7 @@ Status PlayerSession::Start(const OpenRequest& request) {
     snapshot_.can_fast_forward = allowed_.fast_forward;
     snapshot_.hardware_rendered = core_->HardwareRendered();
     snapshot_.hardcore = hardcore_;
+    SyncCoreLoading();
     log::Info("player", "{} {} runs {} ({}x{}, {:.2f} fps, {} Hz{})", snapshot_.core_name,
               core_->Info().version, PathToUtf8(content.filename()), av_.base_width,
               av_.base_height, av_.fps, static_cast<int>(av_.sample_rate),
@@ -172,6 +173,7 @@ Status PlayerSession::Start(const OpenRequest& request) {
 
 void PlayerSession::Close() {
     if (core_) {
+        core_->RequestCancelLoading();
         FlushSaves();
         SaveResumeState();
         StopTogether();
@@ -209,6 +211,27 @@ void PlayerSession::ReadAvInfo() {
     if (av_.aspect_ratio > 0) {
         snapshot_.aspect = av_.aspect_ratio;
     }
+}
+
+void PlayerSession::SyncCoreLoading() {
+    if (!core_) {
+        snapshot_.core_loading = false;
+        snapshot_.loading = engine::LoadingState{};
+        return;
+    }
+    const CoreLoadingState state = core_->LoadingState();
+    snapshot_.core_loading = state.active;
+    snapshot_.loading.active = state.active;
+    snapshot_.loading.stage = state.stage;
+    snapshot_.loading.text = state.text;
+    snapshot_.loading.done = static_cast<int>(state.done);
+    snapshot_.loading.total = static_cast<int>(state.total);
+    snapshot_.loading.indeterminate = state.indeterminate || state.total == 0;
+    snapshot_.loading.progress =
+        (!snapshot_.loading.indeterminate && state.total > 0)
+            ? std::clamp(static_cast<double>(state.done) / static_cast<double>(state.total), 0.0, 1.0)
+            : -1.0;
+    snapshot_.loading.finished = !state.active;
 }
 
 void PlayerSession::ReloadButtons() {
@@ -425,6 +448,7 @@ void PlayerSession::Reset() {
         rewind_->Clear();
     }
     audio_.Clear();
+    SyncCoreLoading();
 }
 
 void PlayerSession::SetupRewind() {
@@ -506,6 +530,18 @@ void PlayerSession::RunForward(int frames, bool sound_on_all) {
 void PlayerSession::Advance(double seconds) {
     PlanBfiFrame();
     if (!core_ || snapshot_.state != State::Running) {
+        return;
+    }
+    if (core_->Loading()) {
+        core_->SetAudioMuted(true);
+        core_->RunFrame();
+        core_->SetAudioMuted(false);
+        SyncCoreLoading();
+        if (!snapshot_.core_loading) {
+            due_ = 0.0;
+            step_ = 1.0;
+            pacing_locked_ = false;
+        }
         return;
     }
     seconds = std::clamp(seconds, 0.0, 0.1);

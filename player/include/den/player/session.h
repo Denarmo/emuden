@@ -173,7 +173,9 @@ struct Snapshot {
     bool external = false;
     /// True while an external engine is starting or precompiling before its first frame.
     bool engine_loading = false;
-    /// Latest precompilation / loading state reported by the external engine.
+    /// True while a libretro core is asynchronously preparing/precompiling before gameplay.
+    bool core_loading = false;
+    /// Latest precompilation / loading state reported by the external engine or libretro core.
     engine::LoadingState loading;
     bool can_pause = true;
     bool can_fast_forward = true;

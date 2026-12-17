@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "emuden.gba",
   "name": "Game Boy Advance",
-  "version": "1.5.6",
+  "version": "1.5.7",
   "kind": "console",
   "engine": "libretro",
   "publisher": "EmuDEN",
@@ -110,21 +110,21 @@
       "name": "DenPocket",
       "license": "GPL-3.0-or-later",
       "gpu": "none",
-      "version": "1.0.5",
+      "version": "1.0.6",
       "options_name": "DenPocket",
       "homepage": "https://github.com/Denarmo/DenPocket",
       "downloads": {
         "windows-x86_64": {
-          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.5/denpocket-windows-x86_64-1.0.5.zip",
-          "sha256": "8c4f42b2fc68a2ad431cf01a3bc8f42aaf9a5aa5167ae0d099a7128765eac320",
-          "size": 19615552,
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.6/denpocket-windows-x86_64-1.0.6.zip",
+          "sha256": "e72badac6415774cde5b9910f88e21cf0271085c1dc6b8e5088351efdef50f3b",
+          "size": 19642570,
           "archive": "zip",
           "entry": "denpocket_libretro.dll"
         },
         "android-arm64": {
-          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.5/denpocket-android-arm64-1.0.5.zip",
-          "sha256": "1ee00dfd62be44714ec79623cd3c0cbcd45dc1a60a80b1de1b1c2c4804883c5c",
-          "size": 18796181,
+          "url": "https://github.com/Denarmo/emuden-plugins/releases/download/cores-denpocket-1.0.6/denpocket-android-arm64-1.0.6.zip",
+          "sha256": "4a025bc21f638372427a4269a4d892a530b972dd9e05ebedc2acfda3221cf5f2",
+          "size": 18822513,
           "archive": "zip",
           "entry": "denpocket_libretro_android.so"
         }

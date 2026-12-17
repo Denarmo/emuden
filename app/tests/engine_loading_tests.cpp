@@ -42,6 +42,7 @@ TEST_CASE("loading counter formatting clamps counts and hides text when indeterm
     CHECK(FormatLoadingCounts(0, 0, 0.55f, false) == "55%");
     CHECK(FormatLoadingCounts(10, 20, 0.5f, true).empty());
     CHECK(FormatLoadingCounts(0, 0, -1.0f, false).empty());
+    CHECK(FormatLoadingStage("building_pipelines", "Building graphics pipelines", false) == "Building graphics pipelines");
 }
 
 TEST_CASE("loading progress animation eases smoothly and resets cleanly on stage change", "[app][loading]") {
