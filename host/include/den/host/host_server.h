@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -59,6 +60,9 @@ public:
 
     /// Triggers re-optimization of hardware & network settings.
     void RunAutoOptimize();
+
+    /// Registers an optional callback invoked asynchronously on `/emuden/restart`.
+    void SetRestartCallback(std::function<void()> callback);
 
     /// Exposes internal components for unit testing (no live desktop capture started until `/launch`).
     const HostConfig& Config() const;

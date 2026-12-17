@@ -4,6 +4,7 @@
 #include "den/host/service_win.h"
 
 #include <windows.h>
+#include <aclapi.h>
 #include <shlobj.h>
 #include <userenv.h>
 #include <wtsapi32.h>
@@ -168,6 +169,110 @@ bool IsServiceRunningScm() {
     return running;
 }
 
+void GrantCurrentUserServiceRestart(SC_HANDLE svc) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        return;
+    }
+    DWORD user_len = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &user_len);
+    if (user_len == 0) {
+        CloseHandle(tok);
+        return;
+    }
+    std::vector<std::uint8_t> user_buf(user_len);
+    if (!GetTokenInformation(tok, TokenUser, user_buf.data(), user_len, &user_len)) {
+        CloseHandle(tok);
+        return;
+    }
+    CloseHandle(tok);
+    auto* token_user = reinterpret_cast<TOKEN_USER*>(user_buf.data());
+
+    DWORD sd_len = 0;
+    QueryServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, nullptr, 0, &sd_len);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || sd_len == 0) {
+        return;
+    }
+    std::vector<std::uint8_t> sd_buf(sd_len);
+    auto* old_sd = reinterpret_cast<PSECURITY_DESCRIPTOR>(sd_buf.data());
+    if (!QueryServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, old_sd, sd_len, &sd_len)) {
+        return;
+    }
+    PACL old_dacl = nullptr;
+    BOOL dacl_present = FALSE;
+    BOOL dacl_defaulted = FALSE;
+    if (!GetSecurityDescriptorDacl(old_sd, &dacl_present, &old_dacl, &dacl_defaulted)) {
+        return;
+    }
+
+    EXPLICIT_ACCESS_W ea{};
+    ea.grfAccessPermissions =
+        SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_INTERROGATE | SERVICE_START | SERVICE_STOP | READ_CONTROL;
+    ea.grfAccessMode = GRANT_ACCESS;
+    ea.grfInheritance = NO_INHERITANCE;
+    ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+    ea.Trustee.ptstrName = reinterpret_cast<LPWSTR>(token_user->User.Sid);
+
+    PACL new_dacl = nullptr;
+    if (SetEntriesInAclW(1, &ea, dacl_present ? old_dacl : nullptr, &new_dacl) == ERROR_SUCCESS && new_dacl) {
+        SECURITY_DESCRIPTOR new_sd{};
+        if (InitializeSecurityDescriptor(&new_sd, SECURITY_DESCRIPTOR_REVISION) &&
+            SetSecurityDescriptorDacl(&new_sd, TRUE, new_dacl, FALSE)) {
+            (void)SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, &new_sd);
+        }
+        LocalFree(new_dacl);
+    }
+}
+
+Status RestartScmService(SC_HANDLE svc) {
+    auto query_state = [&](DWORD& out_state) -> bool {
+        SERVICE_STATUS_PROCESS ssp{};
+        DWORD bytes = 0;
+        if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytes)) {
+            return false;
+        }
+        out_state = ssp.dwCurrentState;
+        return true;
+    };
+
+    DWORD state = SERVICE_STOPPED;
+    if (query_state(state) && state != SERVICE_STOPPED) {
+        if (state != SERVICE_STOP_PENDING) {
+            SERVICE_STATUS ss{};
+            if (!ControlService(svc, SERVICE_CONTROL_STOP, &ss)) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_SERVICE_NOT_ACTIVE) {
+                    return Status::Fail(std::format("ControlService(STOP) failed ({}).", err));
+                }
+            }
+        }
+        for (int i = 0; i < 80; ++i) {
+            if (!query_state(state) || state == SERVICE_STOPPED) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (state != SERVICE_STOPPED) {
+            return Status::Fail("Timed out waiting for service to stop.");
+        }
+    }
+
+    if (!StartServiceW(svc, 0, nullptr)) {
+        const DWORD err = GetLastError();
+        if (err != ERROR_SERVICE_ALREADY_RUNNING) {
+            return Status::Fail(std::format("StartServiceW failed ({}).", err));
+        }
+    }
+    for (int i = 0; i < 80; ++i) {
+        if (query_state(state) && state == SERVICE_RUNNING) {
+            return {};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return Status::Fail("Timed out waiting for service to start.");
+}
+
 // --- Session 0 Windows Service Supervisor --------------------------------------------------------
 
 SERVICE_STATUS_HANDLE g_svc_status_handle = nullptr;
@@ -220,6 +325,17 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     wchar_t exe_buf[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
     const std::filesystem::path exe_path(exe_buf);
+
+    {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(
+                 exe_path.parent_path(), std::filesystem::directory_options::skip_permission_denied, ec)) {
+            const std::string name = den::PathToUtf8(entry.path().filename());
+            if (name.starts_with("emuden-host.exe.prev")) {
+                std::filesystem::remove(entry.path(), ec);
+            }
+        }
+    }
 
     HANDLE worker_proc = nullptr;
     DWORD worker_session = 0xFFFFFFFFu;
@@ -396,6 +512,12 @@ int RunHostWorker(const std::filesystem::path& user_data_dir) {
 
     const std::filesystem::path data_dir = user_data_dir.empty() ? DefaultUserDataDir() : user_data_dir;
     HostServer server(data_dir);
+    server.SetRestartCallback([&] {
+        g_console_stop.store(true);
+        if (stop_ev_local) {
+            SetEvent(stop_ev_local);
+        }
+    });
     if (const Status st = server.Start(); !st.ok) {
         log::Error("host", "HostServer failed to start: {}", st.error);
         if (stop_ev_local) CloseHandle(stop_ev_local);
@@ -438,9 +560,10 @@ Status InstallAndStartHostService(const std::filesystem::path& exe_path,
         SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
         if (scm) {
             const std::wstring bin_path = std::format(L"\"{}\" --service", exe_path.wstring());
-            SC_HANDLE svc = OpenServiceW(scm, kHostServiceName, SERVICE_ALL_ACCESS);
+            SC_HANDLE svc = OpenServiceW(scm, kHostServiceName, SERVICE_ALL_ACCESS | WRITE_DAC | READ_CONTROL);
             if (!svc) {
-                svc = CreateServiceW(scm, kHostServiceName, kHostServiceDisplayName, SERVICE_ALL_ACCESS,
+                svc = CreateServiceW(scm, kHostServiceName, kHostServiceDisplayName,
+                                     SERVICE_ALL_ACCESS | WRITE_DAC | READ_CONTROL,
                                      SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
                                      bin_path.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
             } else {
@@ -449,6 +572,7 @@ Status InstallAndStartHostService(const std::filesystem::path& exe_path,
                                      kHostServiceDisplayName);
             }
             if (svc) {
+                GrantCurrentUserServiceRestart(svc);
                 SERVICE_DESCRIPTIONW desc{};
                 desc.lpDescription = const_cast<LPWSTR>(
                     L"Runs EmuDEN low-latency PC streaming, Steam Big Picture virtual display capture, and LAN ROM transfer in the background.");
@@ -472,7 +596,7 @@ Status InstallAndStartHostService(const std::filesystem::path& exe_path,
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 }
 
-                StartServiceW(svc, 0, nullptr);
+                (void)RestartScmService(svc);
                 CloseServiceHandle(svc);
                 CloseServiceHandle(scm);
                 out_mode = "windows_service";
@@ -591,6 +715,31 @@ Status TriggerAutoOptimize(const std::filesystem::path& user_data_dir) {
     const HostOptimalProfile opt = ComputeOptimalHostProfile(hw);
     ApplyOptimalSettingsToConfig(hw, opt, cfg);
     return SaveHostConfig(dir, cfg);
+}
+
+Status RestartHostService(const std::filesystem::path& user_data_dir) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm) {
+        SC_HANDLE svc = OpenServiceW(scm, kHostServiceName, SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+        if (svc) {
+            const Status st = RestartScmService(svc);
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return st;
+        }
+        CloseServiceHandle(scm);
+    }
+
+    const std::filesystem::path dir = user_data_dir.empty() ? DefaultUserDataDir() : user_data_dir;
+    const std::uint16_t port = ReadLocalHttpPortFromStatus(dir);
+    if (port != 0) {
+        const pal::HttpResponse resp = pal::artemis::PlainHttpGet(
+            std::format("http://127.0.0.1:{}/emuden/restart", port), 3);
+        if (resp.ok()) {
+            return {};
+        }
+    }
+    return Status::Fail("Could not restart EmuDENHostService via SCM or localhost /emuden/restart.");
 }
 
 } // namespace den::host

@@ -40,4 +40,7 @@ Status SendPinToRunningHost(const std::filesystem::path& user_data_dir, const st
 /// Triggers auto-optimization on the running local host (or updates host_config.json offline).
 Status TriggerAutoOptimize(const std::filesystem::path& user_data_dir);
 
+/// Restarts `EmuDENHostService` via SCM (when permitted) or restarts the active worker via `/emuden/restart`.
+Status RestartHostService(const std::filesystem::path& user_data_dir);
+
 } // namespace den::host

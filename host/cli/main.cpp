@@ -31,6 +31,7 @@ int main(int argc, char** argv) {
     bool as_worker = false;
     bool install_service = false;
     bool uninstall_service = false;
+    bool restart_host = false;
     bool query_status = false;
     bool optimize = false;
     std::string pin;
@@ -46,6 +47,8 @@ int main(int argc, char** argv) {
             install_service = true;
         } else if (arg == "--uninstall-service") {
             uninstall_service = true;
+        } else if (arg == "--restart") {
+            restart_host = true;
         } else if (arg == "--status") {
             query_status = true;
         } else if (arg == "--optimize") {
@@ -74,6 +77,16 @@ int main(int argc, char** argv) {
     }
     if (uninstall_service) {
         const den::Status st = den::host::UninstallHostService();
+        const std::string out = den::WriteJson(den::JsonObject({
+            {"ok", den::JsonBool(st.ok)},
+            {"error", den::JsonString(st.error)},
+        }));
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        std::fputc('\n', stdout);
+        return st.ok ? 0 : 1;
+    }
+    if (restart_host) {
+        const den::Status st = den::host::RestartHostService(user_data_dir);
         const std::string out = den::WriteJson(den::JsonObject({
             {"ok", den::JsonBool(st.ok)},
             {"error", den::JsonString(st.error)},

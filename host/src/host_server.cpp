@@ -12,9 +12,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <system_error>
@@ -227,6 +229,7 @@ struct HostServer::Impl {
     std::unique_ptr<LanRomServer> rom_server;
     std::unique_ptr<WinHttpServer> http_srv;
     std::unique_ptr<WinHttpServer> https_srv;
+    std::function<void()> restart_callback;
 
     std::optional<std::filesystem::path> steam_root;
     mutable std::mutex catalog_mutex;
@@ -1255,6 +1258,18 @@ Status HostServer::Start() {
                 impl_->WriteStatusFile();
                 return HttpServerResponse::Text(200, "application/json", impl_->BuildStatusJsonString());
             }
+            if (req.path == "/emuden/restart") {
+                auto cb = impl_->restart_callback;
+                if (cb) {
+                    std::thread([cb = std::move(cb)] {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        cb();
+                    }).detach();
+                }
+                return HttpServerResponse::Text(
+                    200, "application/json",
+                    WriteJson(JsonObject({{"ok", JsonBool(static_cast<bool>(impl_->restart_callback))}})));
+            }
         }
 
         return HttpServerResponse::Text(404, "text/plain", "Unknown endpoint");
@@ -1329,6 +1344,12 @@ void HostServer::RunAutoOptimize() {
     ApplyOptimalSettingsToConfig(impl_->hw_probe, impl_->optimal, impl_->config);
     (void)SaveHostConfig(impl_->user_data_dir, impl_->config);
     impl_->WriteStatusFile();
+}
+
+void HostServer::SetRestartCallback(std::function<void()> callback) {
+    if (impl_) {
+        impl_->restart_callback = std::move(callback);
+    }
 }
 
 const HostConfig& HostServer::Config() const {
