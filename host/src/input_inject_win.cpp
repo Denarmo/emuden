@@ -317,6 +317,13 @@ WinInputInjector::~WinInputInjector() {
 
 void WinInputInjector::Initialize() {
     impl_->TryLoadViGEm();
+    POINT pt{};
+    const int prim_w = std::max(1, GetSystemMetrics(SM_CXSCREEN));
+    const int prim_h = std::max(1, GetSystemMetrics(SM_CYSCREEN));
+    if (GetCursorPos(&pt) &&
+        (pt.x <= 1 || pt.x >= prim_w - 2 || pt.y <= 1 || pt.y >= prim_h - 2)) {
+        SetCursorPos(prim_w / 2, prim_h / 2);
+    }
 }
 
 void WinInputInjector::Shutdown() {

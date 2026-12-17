@@ -23,6 +23,7 @@ struct VideoStreamParams {
     int fec_percentage = 15;
     int packet_size = 1392;
     bool hdr = false;
+    bool always_show_cursor_if_no_mouse = false;
     std::string target_gdi_device; // e.g., "\\.\DISPLAY4"
     std::string client_ip;
     std::uint16_t video_bind_port = 0; // 0 = auto bind near 47998/47968
@@ -34,6 +35,9 @@ struct VideoPipelineStats {
     std::uint64_t packets_sent = 0;
     std::string active_codec;
     bool client_ping_received = false;
+    bool cursor_visible = false;
+    int cursor_x = 0;
+    int cursor_y = 0;
     std::string last_error;
 };
 
@@ -52,6 +56,7 @@ public:
     void Stop();
 
     void RequestIdr();
+    void NotifyMouseActivity();
     void SetTargetBitrateKbps(int kbps);
     void SetClientEndpoint(std::string_view ip, std::uint16_t port);
 

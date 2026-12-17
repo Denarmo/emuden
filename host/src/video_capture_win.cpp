@@ -67,6 +67,13 @@ GUID CodecToSubtype(streaming::Codec c) {
     }
 }
 
+std::uint64_t NowSteadyMs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
 void WriteLe16(std::uint8_t* p, std::uint16_t v) {
     p[0] = static_cast<std::uint8_t>(v & 0xFFu);
     p[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
@@ -215,6 +222,7 @@ struct VideoCapturePipeline::Impl {
     std::vector<std::uint8_t> dxgi_shape_raw;
     std::vector<std::uint8_t> cursor_bgra;
     bool cursor_shape_dirty = false;
+    std::atomic<std::uint64_t> last_mouse_input_ms{0};
 
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT dxgi_reset_token = 0;
@@ -745,38 +753,117 @@ struct VideoCapturePipeline::Impl {
         return ok;
     }
 
+    void BuildFallbackArrowBgra(std::vector<std::uint8_t>& out_bgra, int& out_w, int& out_h, int& out_hx, int& out_hy) {
+        static constexpr const char* kArrow[20] = {
+            "X...........",
+            "XX..........",
+            "X.X.........",
+            "X..X........",
+            "X...X.......",
+            "X....X......",
+            "X.....X.....",
+            "X......X....",
+            "X.......X...",
+            "X........X..",
+            "X.....XXXXX.",
+            "X..X..X.....",
+            "X.X.X..X....",
+            "XX..X..X....",
+            "X....X..X...",
+            ".....X..X...",
+            "......XX....",
+            "............",
+            "............",
+            "............",
+        };
+        const int w = 12;
+        const int h = 20;
+        out_bgra.assign(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u, 0);
+        for (int y = 0; y < h; ++y) {
+            bool inside = false;
+            int right_edge = -1;
+            for (int x = w - 1; x >= 0; --x) {
+                if (kArrow[y][x] == 'X') {
+                    right_edge = x;
+                    break;
+                }
+            }
+            for (int x = 0; x < w; ++x) {
+                const char c = kArrow[y][x];
+                std::uint8_t* dst =
+                    &out_bgra[(static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)) * 4u];
+                if (c == 'X') {
+                    dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 255;
+                    inside = (x < right_edge);
+                } else if (inside && x < right_edge) {
+                    dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 255;
+                }
+            }
+        }
+        out_w = w;
+        out_h = h;
+        out_hx = 0;
+        out_hy = 0;
+    }
+
     void PollWin32CursorFallback(bool dxgi_updated_this_frame) {
-        if (dxgi_updated_this_frame) {
+        if (dxgi_updated_this_frame && cursor_visible && cursor_w > 0) {
             return;
         }
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
-        if (!GetCursorInfo(&ci)) {
+        const bool ci_ok = (GetCursorInfo(&ci) != FALSE);
+        POINT pt{};
+        const bool pt_ok = (GetCursorPos(&pt) != FALSE);
+        if (!ci_ok && !pt_ok) {
             return;
         }
-        const bool showing = (ci.flags & CURSOR_SHOWING) != 0;
+
+        const bool win32_showing = ci_ok && ((ci.flags & CURSOR_SHOWING) != 0);
+        const POINT pos = win32_showing ? ci.ptScreenPos : (pt_ok ? pt : ci.ptScreenPos);
+        const bool no_hw_mouse = (GetSystemMetrics(SM_MOUSEPRESENT) == 0);
+        const std::uint64_t last_ms = last_mouse_input_ms.load(std::memory_order_relaxed);
+        const bool recent_mouse = (last_ms != 0) && (NowSteadyMs() - last_ms <= 15000ULL);
+        const bool showing = win32_showing || (no_hw_mouse && (params.always_show_cursor_if_no_mouse || recent_mouse));
+
+        RECT rect = output_desktop_rect;
+        if (rect.right <= rect.left || rect.bottom <= rect.top) {
+            rect = RECT{0, 0, static_cast<LONG>(std::max<UINT>(1, src_width)), static_cast<LONG>(std::max<UINT>(1, src_height))};
+        }
         const bool on_output =
-            ci.ptScreenPos.x >= output_desktop_rect.left && ci.ptScreenPos.x < output_desktop_rect.right &&
-            ci.ptScreenPos.y >= output_desktop_rect.top && ci.ptScreenPos.y < output_desktop_rect.bottom;
+            pos.x >= rect.left && pos.x < rect.right &&
+            pos.y >= rect.top && pos.y < rect.bottom;
         const bool visible = showing && on_output;
-        if (visible && ci.hCursor != nullptr &&
-            (!has_dxgi_pointer || cursor_w == 0 || ci.hCursor != last_win32_cursor)) {
-            std::vector<std::uint8_t> tmp;
-            int w = 0, h = 0, hx = 0, hy = 0;
-            if (CaptureHCursorToBgra(ci.hCursor, tmp, w, h, hx, hy)) {
-                cursor_bgra = std::move(tmp);
-                cursor_w = w;
-                cursor_h = h;
-                cursor_hot_x = hx;
-                cursor_hot_y = hy;
-                UploadCursorBgra(cursor_bgra.data(), w, h);
-                last_win32_cursor = ci.hCursor;
+        if (visible) {
+            HCURSOR eff_cursor =
+                (ci_ok && ci.hCursor != nullptr) ? ci.hCursor : LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
+            if (eff_cursor != nullptr && (!has_dxgi_pointer || cursor_w <= 0 || eff_cursor != last_win32_cursor)) {
+                std::vector<std::uint8_t> tmp;
+                int w = 0, h = 0, hx = 0, hy = 0;
+                if (CaptureHCursorToBgra(eff_cursor, tmp, w, h, hx, hy)) {
+                    cursor_bgra = std::move(tmp);
+                    cursor_w = w;
+                    cursor_h = h;
+                    cursor_hot_x = hx;
+                    cursor_hot_y = hy;
+                    UploadCursorBgra(cursor_bgra.data(), w, h);
+                    last_win32_cursor = eff_cursor;
+                    cursor_shape_dirty = true;
+                } else if (cursor_w <= 0) {
+                    BuildFallbackArrowBgra(cursor_bgra, cursor_w, cursor_h, cursor_hot_x, cursor_hot_y);
+                    UploadCursorBgra(cursor_bgra.data(), cursor_w, cursor_h);
+                    last_win32_cursor = eff_cursor;
+                    cursor_shape_dirty = true;
+                }
+            } else if (cursor_w <= 0) {
+                BuildFallbackArrowBgra(cursor_bgra, cursor_w, cursor_h, cursor_hot_x, cursor_hot_y);
+                UploadCursorBgra(cursor_bgra.data(), cursor_w, cursor_h);
                 cursor_shape_dirty = true;
             }
         }
         cursor_visible = visible;
-        cursor_x = static_cast<int>(ci.ptScreenPos.x - output_desktop_rect.left) - cursor_hot_x;
-        cursor_y = static_cast<int>(ci.ptScreenPos.y - output_desktop_rect.top) - cursor_hot_y;
+        cursor_x = static_cast<int>(pos.x - rect.left) - cursor_hot_x;
+        cursor_y = static_cast<int>(pos.y - rect.top) - cursor_hot_y;
     }
 
     void DrawCursorOverlayGpu() {
@@ -1537,6 +1624,12 @@ struct VideoCapturePipeline::Impl {
                 prev_cursor_x = cursor_x;
                 prev_cursor_y = cursor_y;
                 cursor_shape_dirty = false;
+                {
+                    std::lock_guard lock(stats_mutex);
+                    stats.cursor_visible = cursor_visible;
+                    stats.cursor_x = cursor_x;
+                    stats.cursor_y = cursor_y;
+                }
             }
 
             bool ready_for_client = false;
@@ -1562,6 +1655,9 @@ struct VideoCapturePipeline::Impl {
                 std::lock_guard lock(stats_mutex);
                 const std::uint64_t delta = stats.frames_encoded - prev_encoded_frames;
                 stats.encoded_fps = static_cast<double>(delta) / dt;
+                stats.cursor_visible = cursor_visible;
+                stats.cursor_x = cursor_x;
+                stats.cursor_y = cursor_y;
                 prev_encoded_frames = stats.frames_encoded;
                 fps_window_start = now;
             }
@@ -1634,6 +1730,9 @@ Status VideoCapturePipeline::ReservePort(std::uint16_t bind_port, std::string_vi
 Status VideoCapturePipeline::Start(const VideoStreamParams& params) {
     if (impl_ && impl_->udp_sock != INVALID_SOCKET && !running_.load()) {
         impl_->params = params;
+        if (params.always_show_cursor_if_no_mouse) {
+            impl_->last_mouse_input_ms.store(NowSteadyMs(), std::memory_order_relaxed);
+        }
         impl_->force_idr_burst.store(2);
         impl_->idr_requested.store(true);
         running_.store(true);
@@ -1646,6 +1745,9 @@ Status VideoCapturePipeline::Start(const VideoStreamParams& params) {
         return st;
     }
     impl_->params = params;
+    if (params.always_show_cursor_if_no_mouse) {
+        impl_->last_mouse_input_ms.store(NowSteadyMs(), std::memory_order_relaxed);
+    }
     running_.store(true);
     impl_->capture_thread = std::thread(&Impl::RunCaptureLoop, impl_.get());
     return {};
@@ -1664,6 +1766,12 @@ void VideoCapturePipeline::Stop() {
 void VideoCapturePipeline::RequestIdr() {
     if (impl_) {
         impl_->idr_requested.store(true);
+    }
+}
+
+void VideoCapturePipeline::NotifyMouseActivity() {
+    if (impl_) {
+        impl_->last_mouse_input_ms.store(NowSteadyMs(), std::memory_order_relaxed);
     }
 }
 

@@ -202,6 +202,18 @@ bool SendAllTcp(SOCKET s, const void* data, std::size_t len) {
     return true;
 }
 
+bool IsCurrentProcessElevated() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD len = 0;
+    const BOOL ok = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &len);
+    CloseHandle(tok);
+    return ok != FALSE && elev.TokenIsElevated != 0;
+}
+
 } // namespace
 
 struct HostServer::Impl {
@@ -254,6 +266,8 @@ struct HostServer::Impl {
         std::unique_ptr<VideoCapturePipeline> video;
         std::unique_ptr<AudioCapturePipeline> audio;
         std::unique_ptr<WinInputInjector> input;
+        std::atomic<std::uint64_t> mouse_packets{0};
+        std::atomic<std::uint64_t> gamepad_packets{0};
     };
 
     std::mutex session_mutex;
@@ -366,6 +380,7 @@ struct HostServer::Impl {
             vp.fec_percentage = sess->fec_percentage;
             vp.packet_size = sdp.packet_size;
             vp.hdr = sess->hdr;
+            vp.always_show_cursor_if_no_mouse = (!sess->app.is_steam && !sess->app.is_big_picture);
             vp.target_gdi_device = capture_gdi;
             vp.client_ip = sess->client_ip;
             vp.video_bind_port = 0;
@@ -514,6 +529,19 @@ struct HostServer::Impl {
                 sess->video->RequestIdr();
             }
         } else if (ptype == 0x0206u) { // INPUT_DATA
+            if (body.size() >= 8) {
+                const std::uint32_t inner_type = ReadLe32(body.data() + 4);
+                if (inner_type == 0x00000005u || inner_type == 0x00000007u ||
+                    inner_type == 0x00000008u || inner_type == 0x00000009u ||
+                    inner_type == 0x0000000Au) {
+                    sess->mouse_packets.fetch_add(1, std::memory_order_relaxed);
+                    if (sess->video) {
+                        sess->video->NotifyMouseActivity();
+                    }
+                } else if (inner_type == 0x0000000Cu) {
+                    sess->gamepad_packets.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
             if (sess->input) {
                 sess->input->InjectInputPacket(body);
             }
@@ -822,6 +850,8 @@ struct HostServer::Impl {
         int s_width = 0;
         int s_height = 0;
         int s_fps = 0;
+        std::uint64_t m_pkts = 0;
+        std::uint64_t g_pkts = 0;
         {
             std::lock_guard lock(const_cast<std::mutex&>(session_mutex));
             if (session && session->active) {
@@ -831,6 +861,8 @@ struct HostServer::Impl {
                 s_width = session->width;
                 s_height = session->height;
                 s_fps = session->fps;
+                m_pkts = session->mouse_packets.load(std::memory_order_relaxed);
+                g_pkts = session->gamepad_packets.load(std::memory_order_relaxed);
                 if (session->video) {
                     vstats = session->video->Stats();
                     enc_fps = vstats.encoded_fps;
@@ -839,6 +871,7 @@ struct HostServer::Impl {
         }
         const JsonValue root = JsonObject({
             {"running", JsonBool(!stop_requested.load())},
+            {"worker_elevated", JsonBool(IsCurrentProcessElevated())},
             {"host_name", JsonString(config.host_name)},
             {"unique_id", JsonString(config.unique_id)},
             {"local_ip", JsonString(local_ip)},
@@ -871,6 +904,11 @@ struct HostServer::Impl {
             {"stream_width", JsonNumber(s_width)},
             {"stream_height", JsonNumber(s_height)},
             {"stream_fps", JsonNumber(s_fps)},
+            {"mouse_packets", JsonNumber(static_cast<double>(m_pkts))},
+            {"gamepad_packets", JsonNumber(static_cast<double>(g_pkts))},
+            {"cursor_visible", JsonBool(vstats.cursor_visible)},
+            {"cursor_x", JsonNumber(vstats.cursor_x)},
+            {"cursor_y", JsonNumber(vstats.cursor_y)},
             {"video_error", JsonString(vstats.last_error)},
             {"pending_pair", JsonObject({
                 {"active", JsonBool(pending.active)},

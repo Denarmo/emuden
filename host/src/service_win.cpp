@@ -249,39 +249,77 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
         if (!WTSQueryUserToken(sid, &user_tok)) {
             return;
         }
-        HANDLE primary_tok = nullptr;
-        if (!DuplicateTokenEx(user_tok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary, &primary_tok)) {
-            CloseHandle(user_tok);
-            return;
-        }
-        CloseHandle(user_tok);
 
-        const std::filesystem::path appdata = ResolveRoamingAppData(primary_tok);
+        const std::filesystem::path appdata = ResolveRoamingAppData(user_tok);
         const std::filesystem::path data_dir = appdata.empty() ? std::filesystem::path{} : (appdata / "EmuDEN");
         std::wstring cmd = std::format(L"\"{}\" --worker", exe_path.wstring());
         if (!data_dir.empty()) {
             cmd += std::format(L" --user-data \"{}\"", data_dir.wstring());
         }
 
-        LPVOID env = nullptr;
-        CreateEnvironmentBlock(&env, primary_tok, FALSE);
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        PROCESS_INFORMATION pi{};
-        const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-        if (CreateProcessAsUserW(primary_tok, exe_path.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                                 flags, env, exe_path.parent_path().c_str(), &si, &pi)) {
-            CloseHandle(pi.hThread);
-            worker_proc = pi.hProcess;
-            worker_session = sid;
+        TOKEN_LINKED_TOKEN linked{};
+        DWORD linked_len = 0;
+        const bool has_linked =
+            GetTokenInformation(user_tok, TokenLinkedToken, &linked, sizeof(linked), &linked_len) &&
+            linked.LinkedToken != nullptr;
+
+        auto try_launch = [&](HANDLE base_tok, bool try_uiaccess) -> bool {
+            if (!base_tok) {
+                return false;
+            }
+            HANDLE primary_tok = nullptr;
+            if (!DuplicateTokenEx(base_tok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation, TokenPrimary,
+                                  &primary_tok)) {
+                return false;
+            }
+            if (try_uiaccess) {
+                DWORD ui_access = 1;
+                if (!SetTokenInformation(primary_tok, TokenUIAccess, &ui_access, sizeof(ui_access))) {
+                    CloseHandle(primary_tok);
+                    return false;
+                }
+            }
+            LPVOID env = nullptr;
+            CreateEnvironmentBlock(&env, primary_tok, FALSE);
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            std::wstring cmd_copy = cmd;
+            const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+            const BOOL ok = CreateProcessAsUserW(primary_tok, exe_path.c_str(), cmd_copy.data(), nullptr, nullptr,
+                                                 FALSE, flags, env, exe_path.parent_path().c_str(), &si, &pi);
+            if (ok) {
+                CloseHandle(pi.hThread);
+                worker_proc = pi.hProcess;
+                worker_session = sid;
+            }
+            if (env) {
+                DestroyEnvironmentBlock(env);
+            }
+            CloseHandle(primary_tok);
+            return ok != FALSE;
+        };
+
+        // Prefer the user's elevated linked token (+UIAccess if allowed) so SendInput can drive
+        // Administrator windows across UIPI, falling back to plain linked token then unelevated user_tok.
+        bool launched = false;
+        if (has_linked) {
+            launched = try_launch(linked.LinkedToken, true);
+            if (!launched) {
+                launched = try_launch(linked.LinkedToken, false);
+            }
         }
-        if (env) {
-            DestroyEnvironmentBlock(env);
+        if (!launched) {
+            (void)try_launch(user_tok, false);
         }
-        CloseHandle(primary_tok);
+
+        if (has_linked) {
+            CloseHandle(linked.LinkedToken);
+        }
+        CloseHandle(user_tok);
     };
 
     while (WaitForSingleObject(g_svc_stop_event, 1500) == WAIT_TIMEOUT) {

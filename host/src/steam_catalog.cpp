@@ -283,19 +283,22 @@ std::string BuildBigPictureLaunchUri(const HostAppEntry& app) {
 
 Status LaunchHostApp(const HostAppEntry& app, const std::optional<std::filesystem::path>& steam_root) {
 #ifdef _WIN32
+    (void)steam_root;
     if (!app.is_steam && !app.is_big_picture) {
         return {};
     }
     const bool steam_running = IsSteamProcessRunning();
-    if (steam_root && !steam_root->empty()) {
-        LaunchSteamExecutable(*steam_root, L"-gamepadui -fulldesktopres -silent");
+    if (!steam_running) {
+        // Launch via unelevated Explorer so Steam never starts under the elevated worker token.
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", L"steam://open/bigpicture", nullptr, SW_SHOWNORMAL);
+    } else {
+        LaunchShellUri("steam://open/bigpicture");
     }
-    LaunchShellUri("steam://open/bigpicture");
 
     if (!app.is_big_picture && !app.steam_appid.empty()) {
         // Give Steam Big Picture a moment to switch onto the newly isolated virtual display
         // before triggering the game launch URI so the game opens fullscreen on it.
-        std::this_thread::sleep_for(std::chrono::milliseconds(steam_running ? 450 : 1400));
+        std::this_thread::sleep_for(std::chrono::milliseconds(steam_running ? 450 : 2200));
         LaunchShellUri(BuildBigPictureLaunchUri(app));
     }
     return {};
