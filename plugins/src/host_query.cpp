@@ -244,18 +244,28 @@ const Component* RealHost::ChosenCore(const Loaded& loaded, const SystemDef& sys
     if (cores.empty()) {
         return nullptr;
     }
-    if (config_.settings != nullptr) {
-        const std::string chosen = config_.settings->GetString("plugins.core." + system.console.id);
+    const auto find_core = [&](std::string_view id) -> const Component* {
         for (const Component* core : cores) {
-            if (core->id == chosen) {
+            if (core->id == id) {
                 return core;
             }
         }
-    }
-    for (const Component* core : cores) {
-        if (core->id == system.default_core) {
-            return core;
+        return nullptr;
+    };
+    if (config_.settings != nullptr) {
+        const std::string chosen = config_.settings->GetString("plugins.core." + system.console.id);
+        if (const Component* matched = find_core(chosen)) {
+            return matched;
         }
+        // Retired standalone Pokémon/GBA DS cores were merged into DenPocket.
+        if (chosen == "fulldex" || chosen == "gbads") {
+            if (const Component* merged = find_core("denpocket")) {
+                return merged;
+            }
+        }
+    }
+    if (const Component* fallback = find_core(system.default_core)) {
+        return fallback;
     }
     return cores.front();
 }

@@ -211,10 +211,8 @@ TEST_CASE("the official manifests say what the app's tables said") {
     }
     CHECK(media.size() == total_systems);
 
-    const Component& gbads = CoreOf(all, "emuden.gba", "gbads");
-    REQUIRE(gbads.screens.size() == 1);
-    CHECK(gbads.screens[0].frame_width == 240);
-    CHECK_FALSE(gbads.screens[0].screens.at(1).touch);
+    CHECK(CoreOf(all, "emuden.gba", "denpocket").options_name == "DenPocket");
+    CHECK(CoreOf(all, "emuden.nds", "denpocket").option_hints.front().first == "denpocket_nds_screen_mode");
     CHECK(CoreOf(all, "emuden.nds", "melonds").option_hints.front().first == "melonds_screen_layout");
     CHECK(CoreOf(all, "emuden.nds", "melonds").language_option == "melonds_language");
     CHECK(CoreOf(all, "emuden.nds", "melonds").LanguageValue("es") == "Spanish");

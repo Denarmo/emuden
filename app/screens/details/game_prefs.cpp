@@ -112,6 +112,24 @@ void ApplyGameOptions() {
     }
 }
 
+std::optional<plugins::CoreInfo> FindCoreWithRetiredRedirect(const std::vector<plugins::CoreInfo>& cores,
+                                                             std::string_view wanted) {
+    for (const plugins::CoreInfo& other : cores) {
+        if (other.id == wanted) {
+            return other;
+        }
+    }
+    // Standalone FullDex and GBA DS were consolidated into DenPocket.
+    if (wanted == "fulldex" || wanted == "gbads") {
+        for (const plugins::CoreInfo& other : cores) {
+            if (other.id == "denpocket") {
+                return other;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 // The game is one a core lists by the code its ROM holds (a GBA game's at 0xAC, a DS game's
@@ -186,8 +204,12 @@ std::optional<plugins::CoreInfo> MatchedCoreForGame(const library::Entry& game) 
     Services& svc = Svc();
     const std::string wanted =
         system::HasStore() ? system::Store().Get(GAME_CORE_KEY, ScopeOf(game)) : std::string();
-    for (plugins::CoreInfo& other : svc.plugins->CoresFor(game.system)) {
-        if (wanted.empty() ? CoreListsGame(other.games, game) : other.id == wanted) {
+    const std::vector<plugins::CoreInfo> cores = svc.plugins->CoresFor(game.system);
+    if (!wanted.empty()) {
+        return FindCoreWithRetiredRedirect(cores, wanted);
+    }
+    for (const plugins::CoreInfo& other : cores) {
+        if (CoreListsGame(other.games, game)) {
             return other;
         }
     }
@@ -204,11 +226,8 @@ std::optional<plugins::CoreInfo> CoreForGame(const library::Entry& game, const s
         // Always honor an explicit per-game (or forced) core selection, even if not installed yet,
         // so Details, Game Settings and Launch respect it instead of silently falling back to the
         // console's default core.
-        for (plugins::CoreInfo& other : svc.plugins->CoresFor(game.system)) {
-            if (other.id == wanted) {
-                core = std::move(other);
-                break;
-            }
+        if (auto resolved = FindCoreWithRetiredRedirect(svc.plugins->CoresFor(game.system), wanted)) {
+            core = std::move(resolved);
         }
     }
     if (!system::HasStore()) {

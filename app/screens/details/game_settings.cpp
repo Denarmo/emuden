@@ -132,6 +132,19 @@ private:
             if (current) {
                 row.options.front() = TrF("game_settings.console_value", name(*current));
             }
+            row.get_index = [inner = row.get_index, ids, scope]() -> int {
+                const int idx = inner();
+                if (idx == 0 && system::Store().IsSet(GAME_CORE_KEY.name(), scope)) {
+                    const std::string stored = system::Store().Get(GAME_CORE_KEY, scope);
+                    if (stored == "fulldex" || stored == "gbads") {
+                        const auto it = std::find(ids.begin(), ids.end(), std::string("denpocket"));
+                        if (it != ids.end()) {
+                            return 1 + static_cast<int>(std::distance(ids.begin(), it));
+                        }
+                    }
+                }
+                return idx;
+            };
             row.set_index = [inner = row.set_index](int index) {
                 inner(index);
                 RebuildTop(); // the core options below belong to the chosen core

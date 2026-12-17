@@ -14,6 +14,7 @@
 #include "den/plugins/index.h"
 #include "den/plugins/installer.h"
 #include "den/plugins/signature.h"
+#include "den/store/settings.h"
 
 using namespace den;
 using namespace den::plugins;
@@ -392,6 +393,75 @@ TEST_CASE("the official source installs the Game Boy and PSP cores", "[.network]
         CHECK(host->Installed("gba"));
         CHECK(host->Installed("gbc"));
         CHECK_FALSE(host->Installed("psx"));
+    }
+    fs::remove_all(dir, ec);
+}
+
+TEST_CASE("retired fulldex and gbads console core selections redirect to denpocket") {
+    const fs::path dir = fs::temp_directory_path() / ("den-plugins-retired-" + std::to_string(std::rand()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    {
+        Jobs jobs(1);
+        store::Settings settings(dir / "settings.json");
+        const fs::path retired_dir = dir / "plugins" / "test.retired";
+        fs::create_directories(retired_dir);
+        REQUIRE(WriteFileAtomic(retired_dir / "plugin.json",
+                        R"({"manifest_version":1,"id":"test.retired","name":"Retired Test","version":"1.0.0",
+                            "kind":"console","engine":"libretro","publisher":"Tester","api":1,
+                            "needs":["engine.libretro"],
+                            "systems":[{"id":"testsys","name":"Test System","group":"other","order":100,
+                              "content":{"extensions":["tst"]},"presentation":{"cover_aspect":1.0},
+                              "cores":["desmume","denpocket"],"default_core":"desmume"}],
+                            "components":[
+                              {"id":"desmume","type":"libretro-core","name":"DeSmuME",
+                               "downloads":{"any":{"url":"https://example.org/a.zip","sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","size":4,"archive":"zip","entry":"a.dll"}}},
+                              {"id":"denpocket","type":"libretro-core","name":"DenPocket",
+                               "downloads":{"any":{"url":"https://example.org/b.zip","sha256":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","size":4,"archive":"zip","entry":"b.dll"}}}
+                            ]})"));
+        const fs::path explicit_dir = dir / "plugins" / "test.explicit";
+        fs::create_directories(explicit_dir);
+        REQUIRE(WriteFileAtomic(explicit_dir / "plugin.json",
+                        R"({"manifest_version":1,"id":"test.explicit","name":"Explicit Test","version":"1.0.0",
+                            "kind":"console","engine":"libretro","publisher":"Tester","api":1,
+                            "needs":["engine.libretro"],
+                            "systems":[{"id":"explicit","name":"Explicit","group":"other","order":101,
+                              "content":{"extensions":["exp"]},"presentation":{"cover_aspect":1.0},
+                              "cores":["desmume","fulldex","denpocket"],"default_core":"denpocket"}],
+                            "components":[
+                              {"id":"desmume","type":"libretro-core","name":"DeSmuME",
+                               "downloads":{"any":{"url":"https://example.org/a.zip","sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","size":4,"archive":"zip","entry":"a.dll"}}},
+                              {"id":"fulldex","type":"libretro-core","name":"FullDex",
+                               "downloads":{"any":{"url":"https://example.org/c.zip","sha256":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","size":4,"archive":"zip","entry":"c.dll"}}},
+                              {"id":"denpocket","type":"libretro-core","name":"DenPocket",
+                               "downloads":{"any":{"url":"https://example.org/b.zip","sha256":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","size":4,"archive":"zip","entry":"b.dll"}}}
+                            ]})"));
+
+        Config config;
+        config.data_dir = dir;
+        config.jobs = &jobs;
+        config.settings = &settings;
+        HostDeps deps;
+        deps.platform_key = "test-plat";
+        deps.bundled = false;
+        auto host = CreateHostWith(config, std::move(deps));
+
+        host->SelectCore("testsys", "fulldex");
+        REQUIRE(host->CoreFor("testsys"));
+        CHECK(host->CoreFor("testsys")->id == "denpocket");
+
+        host->SelectCore("testsys", "gbads");
+        REQUIRE(host->CoreFor("testsys"));
+        CHECK(host->CoreFor("testsys")->id == "denpocket");
+
+        host->SelectCore("testsys", "unknown_core");
+        REQUIRE(host->CoreFor("testsys"));
+        CHECK(host->CoreFor("testsys")->id == "desmume");
+
+        host->SelectCore("explicit", "fulldex");
+        REQUIRE(host->CoreFor("explicit"));
+        CHECK(host->CoreFor("explicit")->id == "fulldex");
     }
     fs::remove_all(dir, ec);
 }

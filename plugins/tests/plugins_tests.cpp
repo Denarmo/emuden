@@ -159,24 +159,8 @@ TEST_CASE("every bundled manifest is read") {
             REQUIRE(console.bios.size() == 1);
             CHECK(console.bios[0].cores == std::vector<std::string>{"psx2-ecp"});
         } else if (manifest->id == "emuden.gba") {
-            // GBA DS is suggested by ROM code for the games it has a second screen for; Pokemon
-            // FullDex is a unified DS+GBA libretro core matched for Gen 3 Pokemon games.
-            const Component* gbads = manifest->FindComponent("gbads");
-            REQUIRE(gbads != nullptr);
-            CHECK(gbads->games.offset == 0xAC);
-            CHECK(gbads->games.codes.size() >= 300);
-            CHECK(std::find(gbads->games.codes.begin(), gbads->games.codes.end(), "A2CP") != gbads->games.codes.end());
-            CHECK(std::find(gbads->games.codes.begin(), gbads->games.codes.end(), "BPEE") != gbads->games.codes.end());
-            const Component* fulldex = manifest->FindComponent("fulldex");
-            REQUIRE(fulldex != nullptr);
-            CHECK(fulldex->type == "libretro-core");
-            CHECK(fulldex->options_name == "Pokemon FullDex");
-            CHECK(fulldex->games.offset == 0xAC);
-            CHECK(fulldex->games.codes.size() == 29);
-            CHECK(fulldex->OffersPlatform("windows-x86_64"));
-            CHECK(fulldex->OffersPlatform("android-arm64"));
-            CHECK(fulldex->DownloadFor("windows-x86_64")->entry == "fulldex_libretro.dll");
-            CHECK(fulldex->DownloadFor("android-arm64")->entry == "fulldex_libretro_android.so");
+            CHECK(manifest->FindComponent("gbads") == nullptr);
+            CHECK(manifest->FindComponent("fulldex") == nullptr);
             const Component* denpocket = manifest->FindComponent("denpocket");
             REQUIRE(denpocket != nullptr);
             CHECK(denpocket->type == "libretro-core");
@@ -188,21 +172,14 @@ TEST_CASE("every bundled manifest is read") {
             CHECK(manifest->systems.front().cores.front() == "denpocket");
             CHECK(manifest->systems.front().default_core == "denpocket");
         } else if (manifest->id == "emuden.nds") {
+            CHECK(manifest->FindComponent("fulldex") == nullptr);
             const Component* denpocket = manifest->FindComponent("denpocket");
             REQUIRE(denpocket != nullptr);
+            CHECK(denpocket->options_name == "DenPocket");
             CHECK(denpocket->DownloadFor("windows-x86_64")->entry == "denpocket_libretro.dll");
             CHECK(denpocket->DownloadFor("android-arm64")->entry == "denpocket_libretro_android.so");
             CHECK(manifest->systems.front().cores.front() == "denpocket");
-            const Component* fulldex = manifest->FindComponent("fulldex");
-            REQUIRE(fulldex != nullptr);
-            CHECK(fulldex->type == "libretro-core");
-            CHECK(fulldex->options_name == "Pokemon FullDex");
-            CHECK(fulldex->games.offset == 0x0C);
-            CHECK(fulldex->games.codes.size() == 58);
-            CHECK(fulldex->OffersPlatform("windows-x86_64"));
-            CHECK(fulldex->OffersPlatform("android-arm64"));
-            CHECK(fulldex->DownloadFor("windows-x86_64")->entry == "fulldex_libretro.dll");
-            CHECK(fulldex->DownloadFor("android-arm64")->entry == "fulldex_libretro_android.so");
+            CHECK(manifest->systems.front().default_core == "denpocket");
         } else if (manifest->id == "emuden.n3ds") {
             CHECK(manifest->FindComponent("fulldex") == nullptr);
             const Component* denpocket = manifest->FindComponent("denpocket");
