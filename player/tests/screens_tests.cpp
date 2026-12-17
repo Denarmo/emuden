@@ -20,6 +20,7 @@ TEST_CASE("a Nintendo DS picture is two screens only when they are stacked") {
     CHECK(screens[1].touch);
     CHECK(ScreensOf(BuiltinScreens("nds"), 512, 768).size() == 2);
     CHECK(ScreensOf(BuiltinScreens("nds"), 512, 192).empty()); // the core laid them side by side
+    CHECK(ScreensOf(BuiltinScreens("nds"), 1280, 720).empty()); // FullDex 16:9 one-screen merge
     CHECK(ScreensOf(BuiltinScreens("gba"), 256, 384).empty());
     const auto gba = ScreensOf(BuiltinScreens("gba"), 240, 320); // the GBA DS core: game over second screen
     REQUIRE(gba.size() == 2);
@@ -30,6 +31,8 @@ TEST_CASE("a Nintendo DS picture is two screens only when they are stacked") {
     REQUIRE(wide.size() == 2);
     CHECK(wide[1].width == 320);
     CHECK(wide[1].part.x == Approx(0.1f));
+    CHECK(ScreensOf(BuiltinScreens("3ds"), 800, 960).size() == 2);
+    CHECK(ScreensOf(BuiltinScreens("3ds"), 1200, 720).empty()); // FullDex 5:3 3DS one-screen merge
 }
 
 TEST_CASE("two screens on one display keep their shape and stay inside the room") {

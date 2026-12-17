@@ -12,6 +12,15 @@
 
 namespace den::player {
 
+namespace {
+
+bool IsHostInternalOption(const std::string& key) {
+    return key == "denpocket_host_displays" || key == "fulldex_host_displays" ||
+           key == "denpocket_host_theme" || key == "fulldex_host_theme";
+}
+
+} // namespace
+
 std::string PlayerSession::OptionSettingKey(const std::string& key) const {
     std::string name;
     for (const char c : snapshot_.core_name) {
@@ -35,6 +44,9 @@ void PlayerSession::ApplyStoredOptions() {
         return;
     }
     for (const OptionInfo& option : core_->Options()) {
+        if (IsHostInternalOption(option.key)) {
+            continue;
+        }
         // This game's own value wins over the console's.
         const std::string game = GameOptionKey(option.key);
         const std::string console = OptionSettingKey(option.key);

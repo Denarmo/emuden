@@ -119,6 +119,7 @@ Status PlayerSession::Start(const OpenRequest& request) {
     }
     ReloadButtons();
     ApplyStoredOptions();
+    ApplyHostDisplayOptions();
 
     fs::path content = request.content;
     if (!content.empty() && !core_->Info().block_extract) {
@@ -135,6 +136,7 @@ Status PlayerSession::Start(const OpenRequest& request) {
     content_path_ = content;
     // Options a core only declares once it has the game.
     ApplyStoredOptions();
+    ApplyHostDisplayOptions();
     ReadAvInfo();
     core_->SetAudioSink([this](std::span<const std::int16_t> samples) { audio_.Push(samples); });
     audio_.Open(av_.sample_rate, !core_->HardwareRendered());
@@ -273,20 +275,25 @@ void PlayerSession::SaveResumeState() {
     }
 }
 
+void PlayerSession::ApplyHostDisplayOptions() {
+    if (!core_) {
+        return;
+    }
+    core_->SetVideoViewsAvailable(host_dual_available_);
+    core_->SetOption("fulldex_host_displays", host_dual_available_ ? "2" : "1");
+    core_->SetOption("denpocket_host_displays", host_dual_available_ ? "2" : "1");
+    if (!host_theme_key_.empty()) {
+        core_->SetOption("fulldex_host_theme", host_theme_key_);
+        core_->SetOption("denpocket_host_theme", host_theme_key_);
+    }
+}
+
 void PlayerSession::SetHostDisplayInfo(bool dual_available, std::string theme_key) {
     host_dual_available_ = dual_available;
     if (!theme_key.empty()) {
         host_theme_key_ = std::move(theme_key);
     }
-    if (core_) {
-        core_->SetVideoViewsAvailable(host_dual_available_);
-        core_->SetOption("fulldex_host_displays", host_dual_available_ ? "2" : "1");
-        core_->SetOption("denpocket_host_displays", host_dual_available_ ? "2" : "1");
-        if (!host_theme_key_.empty()) {
-            core_->SetOption("fulldex_host_theme", host_theme_key_);
-            core_->SetOption("denpocket_host_theme", host_theme_key_);
-        }
-    }
+    ApplyHostDisplayOptions();
 }
 
 void PlayerSession::Pause() {

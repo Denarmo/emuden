@@ -130,6 +130,7 @@ private:
     Status Fail(std::string message);
     Status Start(const OpenRequest& request);
     void ApplyStoredOptions();
+    void ApplyHostDisplayOptions();
     std::string OptionSettingKey(const std::string& key) const;
     std::string GameOptionKey(const std::string& key) const;
     // The renderer choice, kept like a core option (session_renderer.cpp).
