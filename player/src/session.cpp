@@ -145,7 +145,15 @@ Status PlayerSession::Start(const OpenRequest& request) {
         core_->SetSaveRamId(together_.save_memory);
     }
     LoadBatterySave();
-    SetupRewind();
+    SyncCoreLoading();
+    if (!snapshot_.core_loading) {
+        SetupRewind();
+        snapshot_.can_save_states = core_->StateSize() > 0 && allowed_.save_states;
+    } else {
+        rewind_.reset();
+        snapshot_.can_rewind = false;
+        snapshot_.can_save_states = false;
+    }
     StartTogether();
     snapshot_.can_cheats = allowed_.cheats && core_->HasCheats();
     LoadCheats(request.content);
@@ -159,11 +167,9 @@ Status PlayerSession::Start(const OpenRequest& request) {
     pending_resume_ = resume_enabled_ && IsRegularFile(paths_.Resume());
     snapshot_.state = State::Running;
     snapshot_.picture = picture_;
-    snapshot_.can_save_states = core_->StateSize() > 0 && allowed_.save_states;
     snapshot_.can_fast_forward = allowed_.fast_forward;
     snapshot_.hardware_rendered = core_->HardwareRendered();
     snapshot_.hardcore = hardcore_;
-    SyncCoreLoading();
     log::Info("player", "{} {} runs {} ({}x{}, {:.2f} fps, {} Hz{})", snapshot_.core_name,
               core_->Info().version, PathToUtf8(content.filename()), av_.base_width,
               av_.base_height, av_.fps, static_cast<int>(av_.sample_rate),
@@ -538,6 +544,8 @@ void PlayerSession::Advance(double seconds) {
         core_->SetAudioMuted(false);
         SyncCoreLoading();
         if (!snapshot_.core_loading) {
+            SetupRewind();
+            snapshot_.can_save_states = core_->StateSize() > 0 && allowed_.save_states;
             due_ = 0.0;
             step_ = 1.0;
             pacing_locked_ = false;

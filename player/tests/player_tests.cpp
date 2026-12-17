@@ -599,6 +599,7 @@ TEST_CASE("PlayerSession surfaces core_loading until core precompilation finishe
     Snapshot s2 = session->GetSnapshot();
     CHECK_FALSE(s2.core_loading);
     CHECK_FALSE(s2.loading.active);
+    CHECK(s2.can_save_states);
     CHECK(s2.frames == 0);
 
     session->Advance(0.016);
