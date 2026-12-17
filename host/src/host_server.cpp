@@ -551,6 +551,9 @@ struct HostServer::Impl {
             sess->last_activity = std::chrono::steady_clock::now();
             const std::span<const std::uint8_t> dg(buf.data(), static_cast<std::size_t>(n));
             if (streaming::IsUdpPunchPacket(dg)) {
+                sendto(sess->enet_sock, streaming::kEmudenUdpPunchMagic.data(),
+                       static_cast<int>(streaming::kEmudenUdpPunchMagic.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&from), flen);
                 continue;
             }
             const std::uint16_t hdr = ReadBe16(dg.data());

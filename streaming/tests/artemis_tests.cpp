@@ -39,6 +39,7 @@
 #include "den/streaming/network_quality.h"
 #include "den/streaming/reverse_bridge.h"
 #include "den/streaming/stream_session.h"
+#include "den/streaming/udp_reliable.h"
 #include "den/streaming/types.h"
 
 using Catch::Approx;
@@ -2024,6 +2025,194 @@ TEST_CASE("reverse bridge: beacon reply, loopback multiplexing, and 1 MiB flow-c
     CHECK(exact_match);
 
     stop_mock.store(true);
+    mock_host.join();
+    bridge.Stop();
+}
+
+TEST_CASE("udp reliable link: recovers 15% packet loss, reordering, duplicates, and 256 KiB payload") {
+    constexpr std::size_t kPayloadBytes = 256u * 1024u;
+    std::vector<std::uint8_t> expected(kPayloadBytes);
+    for (std::size_t i = 0; i < kPayloadBytes; ++i) {
+        expected[i] = static_cast<std::uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+
+    UdpReliableLink a(0x12345678u);
+    UdpReliableLink b(0x12345678u);
+    a.QueueSend(expected);
+
+    std::vector<std::uint8_t> received;
+    double now_s = 1.0;
+    std::uint64_t pkt_idx = 0;
+
+    for (int tick = 0; tick < 8000 && received.size() < kPayloadBytes; ++tick) {
+        now_s += 0.002;
+        auto a_pkts = a.PollOutgoing(now_s);
+        // Simulate reordering by delivering odd packets before even, dropping ~15%, and duplicating ~5%.
+        std::vector<std::vector<std::uint8_t>> reordered;
+        for (std::size_t i = 1; i < a_pkts.size(); i += 2) {
+            reordered.push_back(a_pkts[i]);
+        }
+        for (std::size_t i = 0; i < a_pkts.size(); i += 2) {
+            reordered.push_back(a_pkts[i]);
+        }
+        for (const auto& p : reordered) {
+            ++pkt_idx;
+            if ((pkt_idx % 7u) == 0u) {
+                continue; // Drop ~14.3%
+            }
+            REQUIRE(b.OnDatagram(p, now_s));
+            if ((pkt_idx % 19u) == 0u) {
+                REQUIRE(b.OnDatagram(p, now_s)); // Duplicate
+            }
+        }
+        const auto chunk = b.TakeReceived();
+        received.insert(received.end(), chunk.begin(), chunk.end());
+
+        auto b_pkts = b.PollOutgoing(now_s);
+        for (const auto& p : b_pkts) {
+            ++pkt_idx;
+            if ((pkt_idx % 7u) == 0u) {
+                continue;
+            }
+            REQUIRE(a.OnDatagram(p, now_s));
+        }
+    }
+    REQUIRE(received.size() == kPayloadBytes);
+    CHECK(received == expected);
+}
+
+TEST_CASE("reverse bridge: sibling-NAT UDP punch + reliable tunnel + loopback proxy transfer") {
+    den::pal::net::SetLoopbackOnly(true);
+    ReverseHostBridge bridge(0, 0, 0);
+    REQUIRE(bridge.Start().ok);
+    const std::uint16_t client_sib_port = bridge.SiblingPort();
+    REQUIRE(client_sib_port != 0);
+
+    auto host_udp_res = den::pal::net::OpenUdp(0, false);
+    REQUIRE(host_udp_res.ok());
+    auto host_udp = host_udp_res.take();
+    const std::uint16_t host_sib_port = host_udp->Port();
+    REQUIRE(host_sib_port != 0);
+
+    constexpr std::size_t kTransferBytes = 256u * 1024u;
+    std::atomic<bool> stop_host{false};
+    std::thread mock_host([&] {
+        UdpReliableLink link(9001);
+        den::pal::net::Address client_addr = den::pal::net::Address::Loopback(client_sib_port);
+        bool acked = false;
+        bool hello_sent = false;
+        std::vector<std::uint8_t> rx_buf;
+        std::uint32_t open_sid = 0;
+        std::size_t total_sent = 0;
+        std::uint32_t credit = kBridgeInitialWindowBytes;
+
+        const std::string punch_msg =
+            std::string(kEmudenHostPunchPrefix) +
+            "{\"host_name\":\"SIBLING-PC\",\"unique_id\":\"uid-sib-1\",\"address\":\"192.168.68.56\","
+            "\"http_port\":47989,\"https_port\":47984,\"rtsp_port\":48010,\"rom_port\":47970,"
+            "\"session_id\":9001,\"client_observed_ip\":\"192.168.1.99\",\"auto_pair_lan\":true}";
+        host_udp->SendTo(client_addr, std::span<const std::uint8_t>(
+                                          reinterpret_cast<const std::uint8_t*>(punch_msg.data()),
+                                          punch_msg.size()));
+
+        while (!stop_host.load()) {
+            const double now = den::pal::NowSeconds();
+            while (auto dg = host_udp->Receive()) {
+                client_addr = dg->from;
+                if (UdpReliableLink::IsReliablePacket(dg->data)) {
+                    link.OnDatagram(dg->data, now);
+                    const auto chunk = link.TakeReceived();
+                    rx_buf.insert(rx_buf.end(), chunk.begin(), chunk.end());
+                } else {
+                    const std::string_view txt(reinterpret_cast<const char*>(dg->data.data()), dg->data.size());
+                    if (txt.starts_with(kEmudenClientPunchPrefix)) {
+                        acked = true;
+                    }
+                }
+            }
+            if (acked && !hello_sent) {
+                hello_sent = true;
+                const std::string hello_json =
+                    "{\"host_name\":\"SIBLING-PC\",\"unique_id\":\"uid-sib-1\",\"address\":\"192.168.68.56\","
+                    "\"http_port\":47989,\"https_port\":47984,\"rtsp_port\":48010,\"rom_port\":47970,"
+                    "\"client_observed_ip\":\"192.168.1.99\",\"auto_pair_lan\":true}";
+                link.QueueSend(EncodeBridgeFrame(
+                    BridgeFrameType::Hello, 0,
+                    std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(hello_json.data()),
+                                                  hello_json.size())));
+            }
+            BridgeFrame f;
+            while (TryDecodeBridgeFrame(rx_buf, f)) {
+                if (f.type == BridgeFrameType::Ping) {
+                    link.QueueSend(EncodeBridgeFrame(BridgeFrameType::Pong, 0, f.payload));
+                } else if (f.type == BridgeFrameType::Open && f.stream_id != 0) {
+                    open_sid = f.stream_id;
+                    link.QueueSend(EncodeBridgeFrame(BridgeFrameType::OpenOk, open_sid));
+                } else if (f.type == BridgeFrameType::Window && f.stream_id == open_sid && f.payload.size() == 4) {
+                    credit += (static_cast<std::uint32_t>(f.payload[0]) << 24) |
+                              (static_cast<std::uint32_t>(f.payload[1]) << 16) |
+                              (static_cast<std::uint32_t>(f.payload[2]) << 8) |
+                              static_cast<std::uint32_t>(f.payload[3]);
+                }
+            }
+            if (open_sid != 0 && total_sent < kTransferBytes && credit > 0 && link.PendingSendBytes() < 128u * 1024u) {
+                const std::size_t take = std::min<std::size_t>(
+                    {kBridgeChunkBytes, kTransferBytes - total_sent, static_cast<std::size_t>(credit)});
+                std::vector<std::uint8_t> chunk(take);
+                for (std::size_t i = 0; i < take; ++i) {
+                    chunk[i] = static_cast<std::uint8_t>((total_sent + i) & 0xFFu);
+                }
+                credit -= static_cast<std::uint32_t>(take);
+                total_sent += take;
+                link.QueueSend(EncodeBridgeFrame(BridgeFrameType::Data, open_sid, chunk));
+                if (total_sent == kTransferBytes) {
+                    link.QueueSend(EncodeBridgeFrame(BridgeFrameType::Close, open_sid));
+                }
+            }
+            for (const auto& pkt : link.PollOutgoing(now)) {
+                host_udp->SendTo(client_addr, pkt);
+            }
+            den::pal::SleepMs(1);
+        }
+    });
+
+    HostProfile saved;
+    saved.unique_id = "uid-sib-1";
+    saved.address = "192.168.68.56";
+    BridgedHostEndpoint ep;
+    const double t0 = den::pal::NowSeconds();
+    while (den::pal::NowSeconds() - t0 < 3.0) {
+        ep = bridge.ResolveHost(saved);
+        if (ep.active) {
+            break;
+        }
+        den::pal::SleepMs(10);
+    }
+    REQUIRE(ep.active);
+    CHECK(ep.sibling_nat);
+    CHECK(ep.client_lan_ip == "192.168.1.99");
+    CHECK(ep.host_punch_ip == "127.0.0.1");
+    CHECK(ep.rom_port != 0);
+
+    auto cli_res = den::pal::net::ConnectTcp("127.0.0.1", ep.rom_port, 3000);
+    REQUIRE(cli_res.ok());
+    auto cli = cli_res.take();
+    cli->SetTimeoutMs(3000);
+    std::vector<std::uint8_t> rx;
+    rx.reserve(kTransferBytes);
+    std::array<std::uint8_t, 16384> rbuf{};
+    while (rx.size() < kTransferBytes) {
+        const long n = cli->Receive(rbuf);
+        REQUIRE(n >= 0);
+        if (n == 0) break;
+        rx.insert(rx.end(), rbuf.begin(), rbuf.begin() + n);
+    }
+    REQUIRE(rx.size() == kTransferBytes);
+    for (std::size_t i = 0; i < kTransferBytes; ++i) {
+        REQUIRE(rx[i] == static_cast<std::uint8_t>(i & 0xFFu));
+    }
+
+    stop_host.store(true);
     mock_host.join();
     bridge.Stop();
 }

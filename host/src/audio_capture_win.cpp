@@ -111,10 +111,20 @@ struct AudioCapturePipeline::Impl {
             const int n = recvfrom(udp_sock, buf.data(), static_cast<int>(buf.size()), 0,
                                    reinterpret_cast<sockaddr*>(&from), &flen);
             if (n > 0) {
-                std::lock_guard lock(endpoint_mutex);
-                client_addr = from;
-                has_client_addr = true;
-                punch_pending = false;
+                const bool is_punch =
+                    (n == static_cast<int>(sizeof(kPunch) - 1) && std::memcmp(buf.data(), kPunch, sizeof(kPunch) - 1) == 0);
+                {
+                    std::lock_guard lock(endpoint_mutex);
+                    client_addr = from;
+                    has_client_addr = true;
+                    if (!is_punch) {
+                        punch_pending = false;
+                    }
+                }
+                if (is_punch) {
+                    sendto(udp_sock, kPunch, static_cast<int>(sizeof(kPunch) - 1), 0,
+                           reinterpret_cast<const sockaddr*>(&from), flen);
+                }
             }
         }
     }

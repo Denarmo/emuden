@@ -877,4 +877,77 @@ TEST_CASE("ParentLanBridge bridges WinHttpServer to ReverseHostBridge and reject
     CHECK(forbidden_srv->Accept() == nullptr);
     whitelist_bridge.Stop();
 }
+
+TEST_CASE("ParentLanBridge sibling-NAT UDP punch bridges WinHttpServer to ReverseHostBridge") {
+    pal::net::SetLoopbackOnly(true);
+
+    WinHttpServer http_srv;
+    REQUIRE(http_srv.Start(
+        0, false, {}, {},
+        [](const HttpServerRequest& req) {
+            if (req.path == "/serverinfo") {
+                ServerInfoParams p;
+                p.hostname = "SIBLING-HOST";
+                p.unique_id = "sib-uid-2";
+                p.https_port = 47984;
+                p.local_ip = "192.168.68.56";
+                p.auto_pair_lan = true;
+                return HttpServerResponse::Text(200, "application/xml", BuildServerInfoXml(p));
+            }
+            return HttpServerResponse::Text(404, "text/plain", "Not found");
+        }).ok);
+
+    streaming::ReverseHostBridge client_bridge(0, 0, 0);
+    REQUIRE(client_bridge.Start().ok);
+    REQUIRE(client_bridge.SiblingPort() != 0);
+
+    ParentLanBridge host_bridge;
+    ParentBridgeHostAdvertisement adv;
+    adv.host_name = "SIBLING-HOST";
+    adv.unique_id = "sib-uid-2";
+    adv.local_ip = "192.168.68.56";
+    adv.target_connect_ip = "127.0.0.1";
+    adv.http_port = http_srv.Port();
+    adv.https_port = 47984;
+    adv.rtsp_port = 48010;
+    adv.rom_port = 0;
+    adv.auto_pair_lan = true;
+    host_bridge.Start(adv, {}, false, 0);
+    const double s0 = pal::NowSeconds();
+    while (host_bridge.SiblingPort() == 0 && pal::NowSeconds() - s0 < 2.0) {
+        pal::SleepMs(5);
+    }
+    REQUIRE(host_bridge.SiblingPort() != 0);
+
+    // Simulate simultaneous punch from both sibling routers.
+    host_bridge.SendSiblingPunchToForTest("127.0.0.1", client_bridge.SiblingPort());
+    client_bridge.TriggerSiblingProbeToForTest(pal::net::Address::Loopback(host_bridge.SiblingPort()));
+
+    streaming::BridgedHostEndpoint ep;
+    const double t0 = pal::NowSeconds();
+    while (pal::NowSeconds() - t0 < 3.0) {
+        ep = client_bridge.ResolveByKey("sib-uid-2", {}, {});
+        if (ep.active) {
+            break;
+        }
+        pal::SleepMs(10);
+    }
+    REQUIRE(ep.active);
+    CHECK(ep.sibling_nat);
+    CHECK(ep.host_punch_ip == "127.0.0.1");
+    CHECK(host_bridge.HasBridgedClientIp("127.0.0.1"));
+
+    const pal::HttpResponse resp = pal::artemis::PlainHttpGet(
+        std::format("http://{}:{}/serverinfo?uniqueid=0123456789abcdef&uuid=2222", ep.address, ep.http_port), 5);
+    REQUIRE(resp.ok());
+    const auto info = streaming::ParseServerInfoXml(resp.body);
+    REQUIRE(info.ok());
+    CHECK(info.value().hostname == "SIBLING-HOST");
+    CHECK(info.value().unique_id == "sib-uid-2");
+    CHECK(info.value().auto_pair_lan);
+
+    host_bridge.Stop();
+    client_bridge.Stop();
+    http_srv.Stop();
+}
 #endif

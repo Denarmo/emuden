@@ -1417,16 +1417,18 @@ void StreamSession::RunSession(StreamSessionConfig config) {
     }
 
     // 5. Spawn Control, Video, and Audio threads.
+    const std::string sibling_punch_ip = bridge_ep.sibling_nat ? bridge_ep.host_punch_ip : std::string();
     SetStatus(StreamState::Connecting, "Connecting A/V & control channels...");
-    log::Info("artemis", "Starting A/V & control channels (ctrl={}, video={}, audio={}, punch={})",
-              control_port, video_port, audio_port, bridged_punch);
+    log::Info("artemis", "Starting A/V & control channels (ctrl={}, video={}, audio={}, punch={}, sibling='{}')",
+              control_port, video_port, audio_port, bridged_punch, sibling_punch_ip);
     control_thread_ = std::thread(&StreamSession::ControlLoop, this, rtsp_ep.host, control_port,
-                                  connect_data, ri_key, std::move(pre_control_sock), bridged_punch);
+                                  connect_data, ri_key, std::move(pre_control_sock), bridged_punch, sibling_punch_ip);
     video_decode_thread_ = std::thread(&StreamSession::VideoDecodeLoop, this, profile);
     video_thread_ = std::thread(&StreamSession::VideoLoop, this, rtsp_ep.host, video_port,
-                                video_ping, profile, std::move(pre_video_sock), bridged_punch);
+                                video_ping, profile, std::move(pre_video_sock), bridged_punch, sibling_punch_ip);
     audio_thread_ = std::thread(&StreamSession::AudioLoop, this, rtsp_ep.host, audio_port,
-                                audio_ping, profile.audio_channels, std::move(pre_audio_sock), bridged_punch);
+                                audio_ping, profile.audio_channels, std::move(pre_audio_sock), bridged_punch,
+                                sibling_punch_ip);
 }
 
 void StreamSession::ControlLoop(std::string host_address,
@@ -1434,7 +1436,8 @@ void StreamSession::ControlLoop(std::string host_address,
                                 std::uint32_t connect_data,
                                 std::array<std::uint8_t, 16> ri_key,
                                 std::unique_ptr<pal::net::UdpSocket> prebound_sock,
-                                bool bridged_udp_punch) {
+                                bool bridged_udp_punch,
+                                std::string punch_target_ip) {
     const auto dst = pal::net::Address::Parse(host_address);
     if (!dst) {
         const std::string err = "[ENet control] Invalid control host IP: " + host_address;
@@ -1444,6 +1447,12 @@ void StreamSession::ControlLoop(std::string host_address,
     }
     pal::net::Address peer{dst->ip, control_port};
     bool peer_ready = !bridged_udp_punch;
+    std::optional<pal::net::Address> sibling_punch_dst;
+    if (bridged_udp_punch && !punch_target_ip.empty()) {
+        if (auto p = pal::net::Address::Parse(punch_target_ip)) {
+            sibling_punch_dst = pal::net::Address{p->ip, control_port};
+        }
+    }
     std::unique_ptr<pal::net::UdpSocket> sock = std::move(prebound_sock);
     if (!sock) {
         auto sock_res = pal::net::OpenUdp(0, false);
@@ -1476,12 +1485,19 @@ void StreamSession::ControlLoop(std::string host_address,
         sock->SendTo(peer, pkt);
     };
 
+    const std::span<const std::uint8_t> punch_bytes(
+        reinterpret_cast<const std::uint8_t*>(kEmudenUdpPunchMagic.data()), kEmudenUdpPunchMagic.size());
     const double connect_start = pal::NowSeconds();
+    double last_punch_sent = connect_start - 1.0;
     if (peer_ready) {
         send_connect();
         log::Info("artemis", "[ENet control] CONNECT sent to {}:{} (connect_data={})",
                   host_address, control_port, connect_data);
     } else {
+        if (sibling_punch_dst) {
+            sock->SendTo(*sibling_punch_dst, punch_bytes);
+            last_punch_sent = connect_start;
+        }
         log::Info("artemis", "[ENet control] Waiting for host UDP NAT punch on port {}...", sock->Port());
     }
     double last_connect_sent = connect_start;
@@ -1520,6 +1536,10 @@ void StreamSession::ControlLoop(std::string host_address,
                 SetStatus(StreamState::Failed, err, err);
                 stop_requested_.store(true, std::memory_order_release);
                 break;
+            }
+            if (!peer_ready && sibling_punch_dst && now - last_punch_sent >= 0.10) {
+                sock->SendTo(*sibling_punch_dst, punch_bytes);
+                last_punch_sent = now;
             }
             if (peer_ready && now - last_connect_sent >= 0.25) {
                 send_connect();
@@ -1697,7 +1717,8 @@ void StreamSession::VideoLoop(std::string host_address,
                               std::string ping_payload,
                               ResolvedStreamProfile profile,
                               std::unique_ptr<pal::net::UdpSocket> prebound_sock,
-                              bool bridged_udp_punch) {
+                              bool bridged_udp_punch,
+                              std::string punch_target_ip) {
     const auto dst = pal::net::Address::Parse(host_address);
     if (!dst) {
         const std::string err = "[Video] Invalid video host IP: " + host_address;
@@ -1708,6 +1729,12 @@ void StreamSession::VideoLoop(std::string host_address,
     }
     pal::net::Address peer{dst->ip, video_port};
     bool peer_ready = !bridged_udp_punch;
+    std::optional<pal::net::Address> sibling_punch_dst;
+    if (bridged_udp_punch && !punch_target_ip.empty()) {
+        if (auto p = pal::net::Address::Parse(punch_target_ip)) {
+            sibling_punch_dst = pal::net::Address{p->ip, video_port};
+        }
+    }
     std::unique_ptr<pal::net::UdpSocket> sock = std::move(prebound_sock);
     if (!sock) {
         auto sock_res = pal::net::OpenUdp(0, false);
@@ -1725,10 +1752,16 @@ void StreamSession::VideoLoop(std::string host_address,
     ApolloVideoDepacketizer depacketizer(profile.codec, 2);
     AdaptiveBitrateController abr(profile, true);
     std::uint32_t ping_seq = 1;
+    const std::span<const std::uint8_t> punch_bytes(
+        reinterpret_cast<const std::uint8_t*>(kEmudenUdpPunchMagic.data()), kEmudenUdpPunchMagic.size());
+    const double video_start = pal::NowSeconds();
+    double last_punch_sent = video_start - 1.0;
     if (peer_ready) {
         sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+    } else if (sibling_punch_dst) {
+        sock->SendTo(*sibling_punch_dst, punch_bytes);
+        last_punch_sent = video_start;
     }
-    const double video_start = pal::NowSeconds();
     double last_ping = video_start;
     double last_abr = video_start;
     double last_idr_req = 0.0;
@@ -1737,6 +1770,10 @@ void StreamSession::VideoLoop(std::string host_address,
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const double now = pal::NowSeconds();
+        if (!peer_ready && sibling_punch_dst && now - last_punch_sent >= 0.10) {
+            sock->SendTo(*sibling_punch_dst, punch_bytes);
+            last_punch_sent = now;
+        }
         if (peer_ready && now - last_ping >= 0.50) {
             sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
             last_ping = now;
@@ -1931,13 +1968,20 @@ void StreamSession::AudioLoop(std::string host_address,
                               std::string ping_payload,
                               int channels,
                               std::unique_ptr<pal::net::UdpSocket> prebound_sock,
-                              bool bridged_udp_punch) {
+                              bool bridged_udp_punch,
+                              std::string punch_target_ip) {
     const auto dst = pal::net::Address::Parse(host_address);
     if (!dst) {
         return;
     }
     pal::net::Address peer{dst->ip, audio_port};
     bool peer_ready = !bridged_udp_punch;
+    std::optional<pal::net::Address> sibling_punch_dst;
+    if (bridged_udp_punch && !punch_target_ip.empty()) {
+        if (auto p = pal::net::Address::Parse(punch_target_ip)) {
+            sibling_punch_dst = pal::net::Address{p->ip, audio_port};
+        }
+    }
     std::unique_ptr<pal::net::UdpSocket> sock = std::move(prebound_sock);
     if (!sock) {
         auto sock_res = pal::net::OpenUdp(0, false);
@@ -1966,14 +2010,24 @@ void StreamSession::AudioLoop(std::string host_address,
     }
 
     std::uint32_t ping_seq = 1;
+    const std::span<const std::uint8_t> punch_bytes(
+        reinterpret_cast<const std::uint8_t*>(kEmudenUdpPunchMagic.data()), kEmudenUdpPunchMagic.size());
+    double last_ping = pal::NowSeconds();
+    double last_punch_sent = last_ping - 1.0;
     if (peer_ready) {
         sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
+    } else if (sibling_punch_dst) {
+        sock->SendTo(*sibling_punch_dst, punch_bytes);
+        last_punch_sent = last_ping;
     }
-    double last_ping = pal::NowSeconds();
 
     std::vector<std::int16_t> pcm;
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const double now = pal::NowSeconds();
+        if (!peer_ready && sibling_punch_dst && now - last_punch_sent >= 0.10) {
+            sock->SendTo(*sibling_punch_dst, punch_bytes);
+            last_punch_sent = now;
+        }
         if (peer_ready && now - last_ping >= 0.50) {
             sock->SendTo(peer, BuildSsPingPacket(ping_payload, ping_seq++));
             last_ping = now;

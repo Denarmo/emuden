@@ -298,20 +298,23 @@ private:
                      std::uint32_t connect_data,
                      std::array<std::uint8_t, 16> ri_key,
                      std::unique_ptr<pal::net::UdpSocket> prebound_sock,
-                     bool bridged_udp_punch);
+                     bool bridged_udp_punch,
+                     std::string punch_target_ip);
     void VideoLoop(std::string host_address,
                    std::uint16_t video_port,
                    std::string ping_payload,
                    ResolvedStreamProfile profile,
                    std::unique_ptr<pal::net::UdpSocket> prebound_sock,
-                   bool bridged_udp_punch);
+                   bool bridged_udp_punch,
+                   std::string punch_target_ip);
     void VideoDecodeLoop(ResolvedStreamProfile profile);
     void AudioLoop(std::string host_address,
                    std::uint16_t audio_port,
                    std::string ping_payload,
                    int channels,
                    std::unique_ptr<pal::net::UdpSocket> prebound_sock,
-                   bool bridged_udp_punch);
+                   bool bridged_udp_punch,
+                   std::string punch_target_ip);
 
     mutable std::mutex state_mu_;
     StreamStats stats_;

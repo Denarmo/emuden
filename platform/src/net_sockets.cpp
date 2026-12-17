@@ -4,7 +4,9 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #include <iphlpapi.h>
+#include <icmpapi.h>
 using SocketHandle = SOCKET;
 #define DEN_CLOSE_SOCKET closesocket
 #define DEN_POLL WSAPoll
@@ -25,8 +27,12 @@ constexpr SocketHandle INVALID_SOCKET = -1;
 #define DEN_POLL ::poll
 #endif
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 #include "den/platform/net.h"
@@ -378,6 +384,194 @@ std::vector<Interface> LocalInterfaces() {
     freeifaddrs(list);
 #endif
     return out;
+}
+
+#ifndef _WIN32
+namespace {
+
+bool IsRfc1918Ipv4(std::uint32_t ip) {
+    return (ip & 0xFF000000u) == 0x0A000000u || (ip & 0xFFF00000u) == 0xAC100000u ||
+           (ip & 0xFFFF0000u) == 0xC0A80000u;
+}
+
+void ExtractIpv4Tokens(const char* line, std::vector<std::uint32_t>& out) {
+    const std::size_t len = std::strlen(line);
+    for (std::size_t i = 0; i < len; ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(line[i]))) {
+            continue;
+        }
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        int consumed = 0;
+        if (std::sscanf(line + i, "%u.%u.%u.%u%n", &a, &b, &c, &d, &consumed) == 4 && consumed > 0 &&
+            a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+            out.push_back((a << 24) | (b << 16) | (c << 8) | d);
+            i += static_cast<std::size_t>(consumed - 1);
+        }
+    }
+}
+
+} // namespace
+#else
+namespace {
+
+bool IsRfc1918Ipv4(std::uint32_t ip) {
+    return (ip & 0xFF000000u) == 0x0A000000u || (ip & 0xFFF00000u) == 0xAC100000u ||
+           (ip & 0xFFFF0000u) == 0xC0A80000u;
+}
+
+} // namespace
+#endif
+
+std::vector<std::uint32_t> DetectParentLanSlash24s() {
+    if (loopback_only.load()) {
+        return {};
+    }
+    StartSockets();
+
+    struct Subnet {
+        std::uint32_t net = 0;
+        std::uint32_t mask = 0;
+    };
+    std::vector<Subnet> local_subs;
+    bool has_rfc1918_local = false;
+
+#ifdef _WIN32
+    ULONG size = 16 * 1024;
+    std::vector<unsigned char> buffer(size);
+    auto* list = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, list, &size) == ERROR_BUFFER_OVERFLOW) {
+        buffer.resize(size);
+        list = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+        if (GetAdaptersAddresses(AF_INET, flags, nullptr, list, &size) != NO_ERROR) {
+            list = nullptr;
+        }
+    }
+    for (auto* adapter = list; adapter; adapter = adapter->Next) {
+        if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+            continue;
+        }
+        for (auto* unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next) {
+            const auto* address = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
+            if (!address || address->sin_family != AF_INET) {
+                continue;
+            }
+            const std::uint32_t ip = ntohl(address->sin_addr.s_addr);
+            const unsigned bits = unicast->OnLinkPrefixLength;
+            const std::uint32_t mask = bits == 0 ? 0 : bits >= 32 ? 0xFFFFFFFFu : ~((1u << (32 - bits)) - 1);
+            local_subs.push_back({ip & mask, mask});
+            if (IsRfc1918Ipv4(ip)) {
+                has_rfc1918_local = true;
+            }
+        }
+    }
+#else
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) == 0) {
+        for (ifaddrs* item = list; item; item = item->ifa_next) {
+            if (!item->ifa_addr || item->ifa_addr->sa_family != AF_INET || (item->ifa_flags & IFF_UP) == 0 ||
+                (item->ifa_flags & IFF_LOOPBACK) != 0) {
+                continue;
+            }
+            const std::uint32_t ip = ntohl(reinterpret_cast<const sockaddr_in*>(item->ifa_addr)->sin_addr.s_addr);
+            std::uint32_t mask = 0xFFFFFF00u;
+            if (item->ifa_netmask) {
+                mask = ntohl(reinterpret_cast<const sockaddr_in*>(item->ifa_netmask)->sin_addr.s_addr);
+            }
+            local_subs.push_back({ip & mask, mask});
+            if (IsRfc1918Ipv4(ip)) {
+                has_rfc1918_local = true;
+            }
+        }
+        freeifaddrs(list);
+    }
+#endif
+
+    auto in_local = [&](std::uint32_t ip) {
+        for (const Subnet& s : local_subs) {
+            if ((ip & s.mask) == s.net) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<std::uint32_t> found;
+    auto add_slash24 = [&](std::uint32_t ip) {
+        if (!IsRfc1918Ipv4(ip) || in_local(ip)) {
+            return;
+        }
+        const std::uint32_t net24 = ip & 0xFFFFFF00u;
+        if (std::find(found.begin(), found.end(), net24) == found.end()) {
+            found.push_back(net24);
+        }
+    };
+
+#ifdef _WIN32
+    HANDLE icmp = IcmpCreateFile();
+    if (icmp != INVALID_HANDLE_VALUE) {
+        static constexpr std::array<std::uint32_t, 2> kProbes{0x01010101u, 0x08080808u};
+        static constexpr std::array<char, 8> kPayload{'E', 'M', 'U', 'D', 'E', 'N', 'P', 'R'};
+        std::array<std::uint8_t, sizeof(ICMP_ECHO_REPLY) + 64> reply_buf{};
+        for (const std::uint32_t dst_host : kProbes) {
+            for (UCHAR ttl = 1; ttl <= 3; ++ttl) {
+                IP_OPTION_INFORMATION opts{};
+                opts.Ttl = ttl;
+                const DWORD n = IcmpSendEcho(
+                    icmp, htonl(dst_host),
+                    const_cast<char*>(kPayload.data()), static_cast<WORD>(kPayload.size()),
+                    &opts, reply_buf.data(), static_cast<DWORD>(reply_buf.size()), 450);
+                if (n == 0) {
+                    continue;
+                }
+                const auto* reply = reinterpret_cast<const ICMP_ECHO_REPLY*>(reply_buf.data());
+                if (reply->Status == IP_SUCCESS || reply->Status == IP_TTL_EXPIRED_TRANSIT) {
+                    add_slash24(ntohl(reply->Address));
+                }
+            }
+            if (!found.empty()) {
+                break;
+            }
+        }
+        IcmpCloseHandle(icmp);
+    }
+#else
+    static constexpr const char* kPingTargets[] = {"1.1.1.1", "8.8.8.8"};
+    for (const char* dst : kPingTargets) {
+        for (int ttl = 2; ttl <= 3; ++ttl) {
+#ifdef __ANDROID__
+            const char* ping_bin = "/system/bin/ping";
+#else
+            const char* ping_bin = "ping";
+#endif
+            char cmd[128];
+            std::snprintf(cmd, sizeof(cmd), "%s -c 1 -t %d -W 1 %s 2>&1", ping_bin, ttl, dst);
+            if (FILE* fp = popen(cmd, "r")) {
+                char line[512];
+                std::vector<std::uint32_t> ips;
+                while (std::fgets(line, sizeof(line), fp)) {
+                    ExtractIpv4Tokens(line, ips);
+                }
+                pclose(fp);
+                for (const std::uint32_t ip : ips) {
+                    add_slash24(ip);
+                }
+            }
+        }
+        if (!found.empty()) {
+            break;
+        }
+    }
+#endif
+
+    if (found.empty() && has_rfc1918_local) {
+        // Fallback when routers filter ICMP Time Exceeded: common upstream ISP subnet 192.168.1.0/24.
+        constexpr std::uint32_t kDefaultParent = 0xC0A80100u; // 192.168.1.0
+        if (!in_local(kDefaultParent | 1u)) {
+            found.push_back(kDefaultParent);
+        }
+    }
+    return found;
 }
 
 } // namespace den::pal::net

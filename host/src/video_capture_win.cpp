@@ -1630,6 +1630,8 @@ struct VideoCapturePipeline::Impl {
             const int n = recvfrom(udp_sock, buf.data(), static_cast<int>(buf.size()), 0,
                                    reinterpret_cast<sockaddr*>(&from), &flen);
             if (n > 0) {
+                const bool is_punch =
+                    (n == static_cast<int>(sizeof(kPunch) - 1) && std::memcmp(buf.data(), kPunch, sizeof(kPunch) - 1) == 0);
                 bool changed = false;
                 {
                     std::lock_guard lock(endpoint_mutex);
@@ -1639,15 +1641,22 @@ struct VideoCapturePipeline::Impl {
                     }
                     client_addr = from;
                     has_client_addr = true;
-                    punch_pending = false;
+                    if (!is_punch) {
+                        punch_pending = false;
+                    }
                 }
-                {
-                    std::lock_guard lock(stats_mutex);
-                    stats.client_ping_received = true;
-                }
-                if (changed) {
-                    force_idr_burst.store(2);
-                    idr_requested.store(true);
+                if (is_punch) {
+                    sendto(udp_sock, kPunch, static_cast<int>(sizeof(kPunch) - 1), 0,
+                           reinterpret_cast<const sockaddr*>(&from), flen);
+                } else {
+                    {
+                        std::lock_guard lock(stats_mutex);
+                        stats.client_ping_received = true;
+                    }
+                    if (changed) {
+                        force_idr_burst.store(2);
+                        idr_requested.store(true);
+                    }
                 }
             }
         }

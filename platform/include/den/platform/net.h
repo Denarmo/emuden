@@ -121,4 +121,8 @@ struct Interface {
 /// The device's IPv4 interfaces that are up, loopback left out.
 std::vector<Interface> LocalInterfaces();
 
+/// Upstream RFC1918 `/24` parent-LAN network bases (host order, e.g. `0xC0A80100` for
+/// `192.168.1.0/24`) detected via TTL-limited probes outside local interface subnets.
+std::vector<std::uint32_t> DetectParentLanSlash24s();
+
 } // namespace den::pal::net

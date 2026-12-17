@@ -27,11 +27,14 @@
 
 namespace den::streaming {
 
+constexpr std::uint16_t kEmudenSiblingPunchPort = 47995;
 constexpr std::uint16_t kEmudenClientBeaconPort = 47996;
 constexpr std::uint16_t kEmudenReverseBridgePort = 47997;
 
 constexpr std::string_view kEmudenHostHelloPrefix = "EMUDEN_HOST_HELLO_V1\n";
 constexpr std::string_view kEmudenClientBridgePrefix = "EMUDEN_CLIENT_BRIDGE_V1\n";
+constexpr std::string_view kEmudenHostPunchPrefix = "EMUDEN_HOST_PUNCH_V1\n";
+constexpr std::string_view kEmudenClientPunchPrefix = "EMUDEN_CLIENT_PUNCH_V1\n";
 constexpr std::string_view kEmudenUdpPunchMagic = "EMUDEN_PUNCH_V1";
 
 constexpr std::size_t kBridgeHeaderBytes = 9;
@@ -84,12 +87,14 @@ bool IsPrivateOrLoopbackIpv4(std::uint32_t ip_host_order);
 /// Loopback proxy endpoints exposed on the client for an actively bridged remote host.
 struct BridgedHostEndpoint {
     bool active = false;
+    bool sibling_nat = false;
     std::string address; // "127.0.0.1" when active
     std::uint16_t http_port = 0;
     std::uint16_t https_port = 0;
     std::uint16_t rtsp_port = 0;
     std::uint16_t rom_port = 0;
-    std::string client_lan_ip; // Client's real parent-LAN IPv4 for host UDP NAT hole-punching
+    std::string client_lan_ip; // Client's observed parent-LAN IPv4 for host UDP NAT punch
+    std::string host_punch_ip; // Host's observed parent-LAN IPv4 for symmetric sibling-NAT punch
     double rtt_ms = -1.0;
 };
 
@@ -100,7 +105,8 @@ public:
     static ReverseHostBridge& Global();
 
     explicit ReverseHostBridge(std::uint16_t udp_beacon_port = kEmudenClientBeaconPort,
-                                 std::uint16_t tcp_bridge_port = kEmudenReverseBridgePort);
+                               std::uint16_t tcp_bridge_port = kEmudenReverseBridgePort,
+                               std::uint16_t sibling_udp_port = kEmudenSiblingPunchPort);
     ~ReverseHostBridge();
 
     ReverseHostBridge(const ReverseHostBridge&) = delete;
@@ -118,6 +124,12 @@ public:
     std::uint16_t BridgePort() const {
         return active_bridge_port_.load(std::memory_order_acquire);
     }
+    std::uint16_t SiblingPort() const {
+        return active_sibling_port_.load(std::memory_order_acquire);
+    }
+
+    /// Sends one sibling-NAT punch probe directly to `target` (used by unit tests).
+    void TriggerSiblingProbeToForTest(const pal::net::Address& target);
 
     /// Host entries discovered via the reverse bridge (pointing at local `127.0.0.1` ports).
     std::vector<DiscoveredHost> ListDiscoveredHosts() const;
@@ -136,9 +148,11 @@ private:
     std::unique_ptr<Impl> impl_;
     std::uint16_t udp_beacon_port_ = kEmudenClientBeaconPort;
     std::uint16_t tcp_bridge_port_ = kEmudenReverseBridgePort;
+    std::uint16_t sibling_udp_port_ = kEmudenSiblingPunchPort;
     std::atomic<bool> running_{false};
     std::atomic<std::uint16_t> active_beacon_port_{0};
     std::atomic<std::uint16_t> active_bridge_port_{0};
+    std::atomic<std::uint16_t> active_sibling_port_{0};
 };
 
 /// Shorthand for `ReverseHostBridge::Global().ResolveHost(host)`.

@@ -71,7 +71,8 @@ public:
     /// Starts parent-LAN discovery & outbound reverse-bridge workers.
     void Start(ParentBridgeHostAdvertisement adv,
                std::vector<std::string> extra_parent_subnets = {},
-               bool enable_scanner = true);
+               bool enable_scanner = true,
+               std::uint16_t sibling_port = 47995);
     void Stop();
 
     /// Updates advertised fields (e.g., if `auto_pair_lan` or `rom_port` changes).
@@ -80,6 +81,10 @@ public:
     /// Opens an outbound bridge directly to `client_ip:bridge_port` (used on UDP reply and in tests).
     void ConnectToClient(std::string client_ip, std::uint16_t bridge_port);
 
+    /// Sends one sibling-NAT host punch packet to `client_ip:port` (used in tests).
+    void SendSiblingPunchToForTest(std::string client_ip, std::uint16_t port);
+
+    std::uint16_t SiblingPort() const;
     std::vector<std::string> ParentSubnets() const;
     std::vector<BridgedClientStatus> BridgedClients() const;
     bool HasBridgedClientIp(std::string_view ip) const;
