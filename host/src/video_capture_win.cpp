@@ -218,6 +218,7 @@ struct VideoCapturePipeline::Impl {
     int cursor_hot_y = 0;
     int uploaded_cursor_w = 0;
     int uploaded_cursor_h = 0;
+    int last_cursor_metric_px = 0;
     HCURSOR last_win32_cursor = nullptr;
     std::vector<std::uint8_t> dxgi_shape_raw;
     std::vector<std::uint8_t> cursor_bgra;
@@ -280,6 +281,7 @@ struct VideoCapturePipeline::Impl {
         cursor_h = 0;
         uploaded_cursor_w = 0;
         uploaded_cursor_h = 0;
+        last_cursor_metric_px = 0;
         last_win32_cursor = nullptr;
         cursor_shape_dirty = false;
         duplication.Reset();
@@ -814,13 +816,18 @@ struct VideoCapturePipeline::Impl {
         ci.cbSize = sizeof(ci);
         const bool ci_ok = (GetCursorInfo(&ci) != FALSE);
         POINT pt{};
-        const bool pt_ok = (GetCursorPos(&pt) != FALSE);
+        const bool pt_ok = (GetPhysicalCursorPos(&pt) != FALSE) || (GetCursorPos(&pt) != FALSE);
         if (!ci_ok && !pt_ok) {
             return;
         }
 
         const bool win32_showing = ci_ok && ((ci.flags & CURSOR_SHOWING) != 0);
-        const POINT pos = win32_showing ? ci.ptScreenPos : (pt_ok ? pt : ci.ptScreenPos);
+        const POINT pos = pt_ok ? pt : ci.ptScreenPos;
+        const int cur_metric = GetSystemMetrics(SM_CXCURSOR);
+        if (cur_metric != last_cursor_metric_px) {
+            last_cursor_metric_px = cur_metric;
+            last_win32_cursor = nullptr;
+        }
         const bool no_hw_mouse = (GetSystemMetrics(SM_MOUSEPRESENT) == 0);
         const std::uint64_t last_ms = last_mouse_input_ms.load(std::memory_order_relaxed);
         const bool recent_mouse = (last_ms != 0) && (NowSteadyMs() - last_ms <= 15000ULL);
@@ -1546,9 +1553,15 @@ struct VideoCapturePipeline::Impl {
             if (acr == DXGI_ERROR_ACCESS_LOST) {
                 has_desktop_frame = false;
                 has_dxgi_pointer = false;
+                last_win32_cursor = nullptr;
                 duplication.Reset();
                 if (FAILED(target_output->DuplicateOutput(d3d_dev.Get(), &duplication))) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                } else {
+                    DXGI_OUTPUT_DESC od{};
+                    if (SUCCEEDED(target_output->GetDesc(&od))) {
+                        output_desktop_rect = od.DesktopCoordinates;
+                    }
                 }
                 idr_requested.store(true);
                 continue;

@@ -381,6 +381,9 @@ int RunServiceSupervisor() {
 }
 
 int RunHostWorker(const std::filesystem::path& user_data_dir) {
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        SetProcessDPIAware();
+    }
     HANDLE mtx = CreateMutexW(nullptr, TRUE, kWorkerMutexName);
     if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(mtx);

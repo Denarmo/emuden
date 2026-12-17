@@ -24,6 +24,9 @@ std::filesystem::path ExePath() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        SetProcessDPIAware();
+    }
     bool as_service = false;
     bool as_worker = false;
     bool install_service = false;
