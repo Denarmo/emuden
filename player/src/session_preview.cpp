@@ -10,6 +10,7 @@
 #include "den/base/log.h"
 #include "den/gfx/gl.h"
 #include "den/platform/pal.h"
+#include "picture_fit.h"
 #include "retro_preset.h"
 #include "session_impl.h"
 
@@ -127,15 +128,22 @@ gfx::Texture PlayerSession::PicturePreview(gfx::Canvas& canvas, const std::strin
 
     const PresetData* preset = FindPreset(id);
     const bool chained = preset && (!preset->passes.empty() || !preset->retro.empty());
-    SetFilter(preview_frame_.id, chained ? preset->input_linear : smooth_);
+    PictureSize grid{static_cast<float>(preview_frame_.width), static_cast<float>(preview_frame_.height)};
+    if (chained && preset->native_grid) {
+        grid = NativeGridSize(system_, grid.w, grid.h);
+    }
+    const bool downscaled = chained && (grid.w < static_cast<float>(preview_frame_.width) - 0.5f ||
+                                        grid.h < static_cast<float>(preview_frame_.height) - 0.5f);
+    SetFilter(preview_frame_.id, downscaled ? true : (chained ? preset->input_linear : smooth_));
     gfx::Texture out = device.CreateTexture(width, height, gfx::PixelFormat::Rgba8, nullptr, true);
     const Target target(out);
 
     gfx::EffectChain::Input input;
     input.texture = preview_frame_.id;
     input.uv = gfx::Rect{0, 1, 1, -1};
-    input.width = static_cast<float>(preview_frame_.width);
-    input.height = static_cast<float>(preview_frame_.height);
+    input.width = grid.w;
+    input.height = grid.h;
+    input.downscaled = downscaled;
     gfx::EffectChain::Output output;
     output.framebuffer = target.framebuffer;
     // The picture at its shown size, its middle on the preview's middle.

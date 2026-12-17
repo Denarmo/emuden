@@ -161,6 +161,8 @@ struct Snapshot {
     double audio_queued_ms = 0.0;   // sound waiting to be played
     int audio_underruns = 0;        // times the sound ran dry (audible gaps) since Open
     std::string picture;            // the picture preset in use ("plain", "crt", ...), never "auto"
+    bool picture_integer = false;
+    bool picture_near_integer = false;
     AudioStats audio;
     /// The buttons the game was last given per port, as RetroPad bits (B, Y, Select, Start,
     /// Up, Down, Left, Right, A, X, L, R, L2, R2, L3, R3 from bit 0).

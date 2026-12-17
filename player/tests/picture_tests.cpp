@@ -118,3 +118,42 @@ TEST_CASE("a folder without presets leaves the plain picture") {
     REQUIRE(catalogue.presets.size() == 1);
     CHECK(catalogue.presets.front().info.id == "plain");
 }
+
+TEST_CASE("upscaled frames map back to each console's native pixel grid for presets that use it") {
+    CHECK(NativePictureHeight("nds") == 192);
+    CHECK(NativePictureHeight("gba") == 160);
+    CHECK(NativePictureHeight("3ds") == 240);
+    CHECK(NativePictureHeight("unknown") == 0);
+
+    // DenPocket DS 2x widescreen top (684x384), 2x 4:3 bottom (512x384), 3x top (1026x576), and merged (854x480).
+    PictureSize grid = NativeGridSize("nds", 684.0f, 384.0f);
+    CHECK(grid.w == 342.0f);
+    CHECK(grid.h == 192.0f);
+    grid = NativeGridSize("nds", 512.0f, 384.0f);
+    CHECK(grid.w == 256.0f);
+    CHECK(grid.h == 192.0f);
+    grid = NativeGridSize("nds", 1026.0f, 576.0f);
+    CHECK(grid.w == 342.0f);
+    CHECK(grid.h == 192.0f);
+    grid = NativeGridSize("nds", 854.0f, 480.0f);
+    CHECK(grid.w == 342.0f);
+    CHECK(grid.h == 192.0f);
+
+    // GBA 2x frame (480x320) maps to 240x160; native 1x frames stay unchanged.
+    grid = NativeGridSize("gba", 480.0f, 320.0f);
+    CHECK(grid.w == 240.0f);
+    CHECK(grid.h == 160.0f);
+    grid = NativeGridSize("gba", 240.0f, 160.0f);
+    CHECK(grid.w == 240.0f);
+    CHECK(grid.h == 160.0f);
+    grid = NativeGridSize("nds", 256.0f, 192.0f);
+    CHECK(grid.w == 256.0f);
+    CHECK(grid.h == 192.0f);
+
+    const Catalogue catalogue = LoadCatalogue(PathFromUtf8(DEN_SHADER_DIR));
+    CHECK(!Find(catalogue, "sharp")->native_grid);
+    for (const char* id : {"crt", "lcd", "dotmatrix", "svideo", "smooth", "reflective"}) {
+        INFO(id);
+        CHECK(Find(catalogue, id)->native_grid);
+    }
+}

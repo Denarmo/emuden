@@ -193,10 +193,11 @@ std::string DualScreens::Summary() const {
 }
 
 void DualScreens::DrawMain(ui::Context& ctx, const gfx::Rect& room, bool integer, bool button, bool blank,
-                           const std::vector<gfx::Rect>& explicit_screens) {
+                           const std::vector<gfx::Rect>& explicit_screens, bool near_integer) {
     gfx::Canvas& canvas = *ctx.canvas;
     room_ = room;
     integer_ = integer;
+    near_integer_ = near_integer;
     rects_[0] = {};
     button_ = {};
     if (!Active()) {
@@ -206,16 +207,17 @@ void DualScreens::DrawMain(ui::Context& ctx, const gfx::Rect& room, bool integer
     ScreenLayout layout = ScreenLayout::One;
     if (split_) {
         const std::size_t shown = Mode() == MODE_TOP_ON_SECOND ? 1 : 0;
-        rects_[0][shown] = player::FitScreen(screens_[shown], room, scale, integer);
+        rects_[0][shown] = player::FitScreen(screens_[shown], room, scale, integer, 0, 0, near_integer);
     } else if (explicit_screens.size() >= 2) {
         const std::size_t first = Swapped() ? 1 : 0;
         const std::size_t second = Swapped() ? 0 : 1;
-        rects_[0][first] = player::FitScreen(screens_[first], explicit_screens[0], scale, integer);
-        rects_[0][second] = player::FitScreen(screens_[second], explicit_screens[1], scale, integer);
+        rects_[0][first] = player::FitScreen(screens_[first], explicit_screens[0], scale, integer, 0, 0, near_integer);
+        rects_[0][second] = player::FitScreen(screens_[second], explicit_screens[1], scale, integer, 0, 0, near_integer);
         layout = ScreenLayout::Stacked;
     } else {
         layout = LayoutFor(room);
-        rects_[0] = player::LayoutScreens({layout, room, scale, integer, Swapped()}, screens_[0], screens_[1]);
+        rects_[0] =
+            player::LayoutScreens({layout, room, scale, integer, Swapped(), near_integer}, screens_[0], screens_[1]);
     }
     // Blank: a black frame; the screens keep their places for the touches.
     for (int i = 0; i < 2 && !blank; ++i) {
@@ -240,7 +242,7 @@ void DualScreens::DrawSecond(ui::Context& ctx, const gfx::Rect& area) {
         return;
     }
     const std::size_t shown = Mode() == MODE_TOP_ON_SECOND ? 0 : 1;
-    const gfx::Rect target = player::FitScreen(screens_[shown], area, canvas.Scale(), integer_);
+    const gfx::Rect target = player::FitScreen(screens_[shown], area, canvas.Scale(), integer_, 0, 0, near_integer_);
     rects_[1][shown] = target;
     Svc().player->DrawScreen(canvas, static_cast<int>(shown), target);
 }

@@ -36,6 +36,7 @@
     },
     {
       "id": "sharp", "name": "Sharp bilinear", "group": "Clean",
+      "grid": "source",
       "passes": [{"shader": "sharp"}]
     },
     {

@@ -43,7 +43,7 @@ public:
     /// The main display's part. `button` shows the swap button of the one-screen layout;
     /// `blank` leaves the screens black (a black frame of black frame insertion).
     void DrawMain(ui::Context& ctx, const gfx::Rect& room, bool integer, bool button, bool blank = false,
-                  const std::vector<gfx::Rect>& explicit_screens = {});
+                  const std::vector<gfx::Rect>& explicit_screens = {}, bool near_integer = false);
     /// A press on the main display, in the canvas's units. True when it was for the swap
     /// button and not for the game.
     bool Pointer(const input::Event& event, float x, float y);
@@ -65,6 +65,7 @@ private:
     bool claimed_ = false;
     bool split_ = false;
     bool integer_ = false;
+    bool near_integer_ = false;
     // Where each screen was last drawn, per display (0 main, 1 second), in that canvas's units.
     std::array<std::array<gfx::Rect, 2>, 2> rects_{};
     gfx::Rect button_;

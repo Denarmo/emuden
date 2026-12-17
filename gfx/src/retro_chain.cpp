@@ -190,13 +190,13 @@ bool RetroChain::Draw(Device&, const EffectChain::Input& input, const EffectChai
         }
         ++region.frame_count;
     }
-    s.Ensure(region.original, width, height, gl::RGBA8);
-    if (new_picture) {
+    const bool resized = s.Ensure(region.original, width, height, gl::RGBA8);
+    if (new_picture || resized) {
         gl::BindFramebuffer(gl::FRAMEBUFFER, region.original.framebuffer);
         gl::Viewport(0, 0, region.original.width, region.original.height);
         gl::UseProgram(s.copy);
         gl::ActiveTexture(gl::TEXTURE0);
-        s.Sample(input.texture, false, RetroWrap::Edge, false);
+        s.Sample(input.texture, input.downscaled, RetroWrap::Edge, false);
         gl::Uniform1i(s.copy_texture, 0);
         gl::Uniform4f(s.copy_uv, input.uv.x, input.uv.y, input.uv.w, input.uv.h);
         gl::Uniform1f(s.copy_flip, 0.0f);

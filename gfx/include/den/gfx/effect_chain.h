@@ -52,6 +52,7 @@ public:
         unsigned texture = 0;
         Rect uv{0, 0, 1, 1};
         float width = 0, height = 0; // its own pixels
+        bool downscaled = false;     // true when grid width/height is smaller than the raw source
         std::uint64_t serial = 0;    // changes with every new picture
         std::uint64_t frame = 0;     // u_frame
     };

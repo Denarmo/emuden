@@ -34,6 +34,9 @@ void PlayerSession::SetPicture(const std::string& id) {
     picture_ = resolved;
     preset_ = preset;
     snapshot_.picture = picture_;
+    snapshot_.picture_integer = preset_ && preset_->integer;
+    snapshot_.picture_near_integer = preset_ && preset_->near_integer;
+    texture_filter_ = -1;
     chain_stale_ = true;
     picture_values_.clear();
     if (!preset_) {
@@ -143,6 +146,9 @@ void PlayerSession::ReleasePicture() {
     preset_ = nullptr;
     picture_values_.clear();
     picture_ = "plain";
+    snapshot_.picture_integer = false;
+    snapshot_.picture_near_integer = false;
+    texture_filter_ = -1;
 }
 
 } // namespace den::player

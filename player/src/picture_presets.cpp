@@ -42,6 +42,7 @@ bool ReadPreset(const JsonValue& json, const std::filesystem::path& dir, PresetD
     out.integer = Flag(json, "integer");
     out.near_integer = json.String("integer") == "near";
     out.input_linear = json.String("input") != "nearest";
+    out.native_grid = json.String("grid") != "source";
     if (const JsonValue* passes = json.Find("passes")) {
         for (const JsonValue& item : passes->items) {
             PresetPass pass;

@@ -34,7 +34,8 @@ gfx::Rect PlayerSession::PictureRect(const gfx::Canvas& canvas, const gfx::Rect&
     } else if (preset_ && preset_->near_integer) {
         whole = WholeScale::Near;
     }
-    const PictureSize fit = FitPicture(area.w * s, area.h * s, aspect, static_cast<int>(frame.height), whole);
+    const PictureSize grid = NativeGridSize(system_, static_cast<float>(frame.width), static_cast<float>(frame.height));
+    const PictureSize fit = FitPicture(area.w * s, area.h * s, aspect, static_cast<int>(std::lround(grid.h)), whole);
     const float w = fit.w / s, h = fit.h / s;
     // On whole device pixels, so nearest filtering stays even.
     const float x = std::round((area.x + (area.w - w) * 0.5f) * s) / s;
@@ -93,6 +94,7 @@ void PlayerSession::DrawRegion(gfx::Canvas& canvas, const PictureSource& source,
     const float s = canvas.Scale();
     const gfx::Rect uv{source.uv.x + region.part.x * source.uv.w, source.uv.y + region.part.y * source.uv.h,
                        region.part.w * source.uv.w, region.part.h * source.uv.h};
+    const float region_w = source.width * region.part.w;
     const float rows = source.height * region.part.h;
     shown_part_ = region.part;
     shown_w_ = region.target.w * s;
@@ -104,12 +106,17 @@ void PlayerSession::DrawRegion(gfx::Canvas& canvas, const PictureSource& source,
         canvas.RestoreState();
     }
     const bool chained = ReadyChain(device);
+    PictureSize grid{region_w, rows};
+    if (chained && (!preset_ || preset_->native_grid)) {
+        grid = NativeGridSize(system_, region_w, rows);
+    }
+    const bool downscaled = chained && (grid.w < region_w - 0.5f || grid.h < rows - 0.5f);
 
     // Pixel art at a whole multiple stays sharp; anything else is smoothed when asked. A
     // preset says itself how its first pass reads the picture.
     const bool whole = !source.hardware && rows > 0 &&
                        std::fabs(std::fmod(region.target.h * s, rows)) < 0.5f;
-    const bool linear = preset_ ? preset_->input_linear : smooth_ && !whole;
+    const bool linear = downscaled ? true : (preset_ ? preset_->input_linear : smooth_ && !whole);
     const int filter = linear ? gl::LINEAR : gl::NEAREST;
     if (filter != texture_filter_ || source.texture.id != filtered_texture_) {
         canvas.Flush();
@@ -125,8 +132,9 @@ void PlayerSession::DrawRegion(gfx::Canvas& canvas, const PictureSource& source,
         gfx::EffectChain::Input input;
         input.texture = source.texture.id;
         input.uv = uv;
-        input.width = source.width * region.part.w;
-        input.height = rows;
+        input.width = grid.w;
+        input.height = grid.h;
+        input.downscaled = downscaled;
         input.serial = source.serial;
         input.frame = picture_frame_;
         gfx::EffectChain::Output output;
@@ -137,6 +145,9 @@ void PlayerSession::DrawRegion(gfx::Canvas& canvas, const PictureSource& source,
         canvas.Flush();
         const bool drawn = retro_.Loaded() ? retro_.Draw(device, input, output, slot)
                                            : chain_.Draw(device, input, output, slot);
+        if (retro_.Loaded()) {
+            texture_filter_ = -1;
+        }
         canvas.RestoreState();
         if (drawn) {
             return;
@@ -174,17 +185,34 @@ std::vector<GameScreen> PlayerSession::Screens() const {
         const float fh = static_cast<float>(frame.height);
         for (std::size_t i = 0; i < views.size(); ++i) {
             const VideoView& v = views[i];
+            const PictureSize grid = NativeGridSize(system_, static_cast<float>(v.width), static_cast<float>(v.height));
             GameScreen screen;
             screen.part = gfx::Rect{static_cast<float>(v.x) / fw, static_cast<float>(v.y) / fh,
                                     static_cast<float>(v.width) / fw, static_cast<float>(v.height) / fh};
-            screen.width = static_cast<int>(v.width);
-            screen.height = static_cast<int>(v.height);
+            screen.width = static_cast<int>(std::lround(grid.w));
+            screen.height = static_cast<int>(std::lround(grid.h));
+            screen.aspect = v.aspect_ratio > 0.0f
+                                ? v.aspect_ratio
+                                : (v.height > 0 ? static_cast<float>(v.width) / static_cast<float>(v.height)
+                                                : 4.0f / 3.0f);
             screen.touch = (i == 1);
             out.push_back(screen);
         }
         return out;
     }
-    return ScreensOf(screen_shapes_, static_cast<int>(frame.width), static_cast<int>(frame.height));
+    std::vector<GameScreen> out =
+        ScreensOf(screen_shapes_, static_cast<int>(frame.width), static_cast<int>(frame.height));
+    for (GameScreen& screen : out) {
+        if (screen.width > 0 && screen.height > 0) {
+            const float orig_w = static_cast<float>(screen.width);
+            const float orig_h = static_cast<float>(screen.height);
+            screen.aspect = orig_w / orig_h;
+            const PictureSize grid = NativeGridSize(system_, orig_w, orig_h);
+            screen.width = static_cast<int>(std::lround(grid.w));
+            screen.height = static_cast<int>(std::lround(grid.h));
+        }
+    }
+    return out;
 }
 
 void PlayerSession::DrawScreen(gfx::Canvas& canvas, int screen, const gfx::Rect& target) {

@@ -316,10 +316,12 @@ void PlayerScreen::DrawGameLayer(ui::Context& ctx, const gfx::Rect& area, bool m
         if (dual_.Active()) {
             // Each screen at its own size; what the second display shows is drawn by its own frame.
             const bool integer = size_ == ScreenSize::PixelPerfect ||
-                                 svc.settings->GetBool("player.integer_scale", false);
+                                 svc.settings->GetBool("player.integer_scale", false) ||
+                                 snapshot.picture_integer;
+            const bool near_integer = !integer && snapshot.picture_near_integer;
             const std::vector<gfx::Rect> no_explicit;
             dual_.DrawMain(ctx, room, integer, view_ == View::Closed && !touch_.Visible(), black,
-                           portrait_deck ? touch_.SkinScreens() : no_explicit);
+                           portrait_deck ? touch_.SkinScreens() : no_explicit, near_integer);
         } else if (!black) {
             const Placement placement = Place(size_, room, snapshot.frame_width, snapshot.frame_height,
                                               snapshot.aspect, canvas.Scale());

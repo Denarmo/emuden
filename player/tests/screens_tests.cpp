@@ -89,3 +89,20 @@ TEST_CASE("screens from a plugin manifest's shapes, by the picture's proportions
     CHECK(ScreensOf(shapes, 640, 480).empty());
     CHECK(ScreensOf({}, 256, 384).empty());
 }
+
+TEST_CASE("near-integer screen fitting and explicit screen aspect") {
+    // Native 256x192 (4:3) on 1920x1080: 5x = 960 (loss 11.1% > 10%), stays full 1080; on 1920x1040: 5x = 960 (loss 7.7% <= 10%).
+    GameScreen nds{gfx::Rect{0, 0, 1, 1}, 256, 192, false, 0.0f};
+    gfx::Rect near_1080 = FitScreen(nds, gfx::Rect{0, 0, 1920, 1080}, 1.0f, false, 0, 0, true);
+    CHECK(near_1080.h == Approx(1080.0f));
+    gfx::Rect near_1040 = FitScreen(nds, gfx::Rect{0, 0, 1920, 1040}, 1.0f, false, 0, 0, true);
+    CHECK(near_1040.h == Approx(960.0f));
+    CHECK(near_1040.w == Approx(1280.0f));
+
+    // Widescreen NDS view normalized to 342x192 keeps its explicit 16:9 display aspect.
+    GameScreen wide{gfx::Rect{0, 0, 1, 0.5f}, 342, 192, false, 16.0f / 9.0f};
+    CHECK(wide.Aspect() == Approx(16.0f / 9.0f));
+    gfx::Rect wide_fit = FitScreen(wide, gfx::Rect{0, 0, 1920, 1080}, 1.0f, true);
+    CHECK(wide_fit.h == Approx(960.0f));
+    CHECK(wide_fit.w == Approx(960.0f * 16.0f / 9.0f).margin(1.0f));
+}

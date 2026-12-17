@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <string_view>
+
 namespace den::player {
 
 /// Off: fill the area. Near: a whole multiple when it loses at most NEAR_WHOLE_LOSS of the
@@ -22,5 +24,11 @@ struct PictureSize {
 /// The picture's size in the units of the area (device pixels for whole multiples to mean
 /// anything). `aspect` is width over height, `rows` the picture's own height in pixels.
 PictureSize FitPicture(float area_w, float area_h, float aspect, int rows, WholeScale whole);
+
+/// Native pixel height of a console screen (0 if unknown or variable).
+int NativePictureHeight(std::string_view system);
+
+/// Reduces an internally upscaled frame (or screen view) down to its console's native pixel grid.
+PictureSize NativeGridSize(std::string_view system, float width, float height);
 
 } // namespace den::player

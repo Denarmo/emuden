@@ -31,9 +31,10 @@ struct PresetPass {
 
 struct PresetData {
     PicturePreset info;
-    bool integer = false;     // shown at whole multiples of the picture's height
+    bool integer = false;      // shown at whole multiples of the picture's height
     bool near_integer = false; // the same, when the multiple is close to filling the area
-    bool input_linear = true; // how the first pass samples the picture
+    bool input_linear = true;  // how the first pass samples the picture
+    bool native_grid = true;   // reduce upscaled frames to native pixel grid for shader math
     std::vector<PresetPass> passes;
     /// An imported RetroArch preset (gfx::RetroChain) instead of passes.
     std::filesystem::path retro;

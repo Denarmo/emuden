@@ -54,7 +54,7 @@ const std::vector<ScreenShape>& BuiltinScreens(const std::string& system) {
 }
 
 gfx::Rect FitScreen(const GameScreen& screen, const gfx::Rect& box, float scale, bool integer, int align_x,
-                    int align_y) {
+                    int align_y, bool near_integer) {
     if (box.w <= 0 || box.h <= 0) {
         return {};
     }
@@ -64,13 +64,17 @@ gfx::Rect FitScreen(const GameScreen& screen, const gfx::Rect& box, float scale,
         h = box.h;
         w = h * aspect;
     }
-    if (integer && screen.width > 0 && screen.height > 0 && scale > 0) {
+    if ((integer || near_integer) && screen.width > 0 && screen.height > 0 && scale > 0) {
         const float multiple = std::floor(std::min(h * scale / static_cast<float>(screen.height),
                                                    w * scale / static_cast<float>(screen.width)) +
                                           0.01f);
         if (multiple >= 1.0f) {
-            h = multiple * static_cast<float>(screen.height) / scale;
-            w = multiple * static_cast<float>(screen.width) / scale;
+            const float whole_h = multiple * static_cast<float>(screen.height) / scale;
+            const float loss = 1.0f - whole_h / h;
+            if (integer || (multiple >= 2.0f && loss <= 0.10f)) {
+                h = whole_h;
+                w = h * aspect;
+            }
         }
     }
     w = Snap(w, scale);
@@ -85,6 +89,7 @@ std::array<gfx::Rect, 2> LayoutScreens(const LayoutRequest& request, const GameS
     const gfx::Rect& room = request.room;
     const float s = request.scale;
     const bool integer = request.integer;
+    const bool near_integer = request.near_integer;
     // `a` takes the leading place (upper, left, large, shown), `b` the other.
     const GameScreen& a = request.swapped ? second : first;
     const GameScreen& b = request.swapped ? first : second;
@@ -92,28 +97,29 @@ std::array<gfx::Rect, 2> LayoutScreens(const LayoutRequest& request, const GameS
     switch (request.layout) {
     case ScreenLayout::Stacked: {
         const float middle = Snap(room.y + room.h * 0.5f, s);
-        ra = FitScreen(a, gfx::Rect{room.x, room.y, room.w, middle - room.y}, s, integer, 0, 1);
-        rb = FitScreen(b, gfx::Rect{room.x, middle, room.w, room.Bottom() - middle}, s, integer, 0, -1);
+        ra = FitScreen(a, gfx::Rect{room.x, room.y, room.w, middle - room.y}, s, integer, 0, 1, near_integer);
+        rb = FitScreen(b, gfx::Rect{room.x, middle, room.w, room.Bottom() - middle}, s, integer, 0, -1, near_integer);
         break;
     }
     case ScreenLayout::SideBySide: {
         const float middle = Snap(room.x + room.w * 0.5f, s);
-        ra = FitScreen(a, gfx::Rect{room.x, room.y, middle - room.x, room.h}, s, integer, 1, 0);
-        rb = FitScreen(b, gfx::Rect{middle, room.y, room.Right() - middle, room.h}, s, integer, -1, 0);
+        ra = FitScreen(a, gfx::Rect{room.x, room.y, middle - room.x, room.h}, s, integer, 1, 0, near_integer);
+        rb = FitScreen(b, gfx::Rect{middle, room.y, room.Right() - middle, room.h}, s, integer, -1, 0, near_integer);
         break;
     }
     case ScreenLayout::LargeSmall: {
         // The large screen as high as the room, the small one in what is left beside it.
         const float most = Snap(room.w * (1.0f - SMALL_SHARE), s);
-        ra = FitScreen(a, gfx::Rect{room.x, room.y, most, room.h}, s, integer, -1, 0);
-        rb = FitScreen(b, gfx::Rect{ra.Right(), room.y, room.Right() - ra.Right(), room.h}, s, integer, -1, 0);
+        ra = FitScreen(a, gfx::Rect{room.x, room.y, most, room.h}, s, integer, -1, 0, near_integer);
+        rb = FitScreen(b, gfx::Rect{ra.Right(), room.y, room.Right() - ra.Right(), room.h}, s, integer, -1, 0,
+                       near_integer);
         const float shift = Snap((room.Right() - rb.Right()) * 0.5f, s);
         ra.x += shift;
         rb.x += shift;
         break;
     }
     case ScreenLayout::One:
-        ra = FitScreen(a, room, s, integer);
+        ra = FitScreen(a, room, s, integer, 0, 0, near_integer);
         break;
     }
     return request.swapped ? std::array<gfx::Rect, 2>{rb, ra} : std::array<gfx::Rect, 2>{ra, rb};

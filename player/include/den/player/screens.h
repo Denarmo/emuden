@@ -22,8 +22,10 @@ struct GameScreen {
     gfx::Rect part{0, 0, 1, 1}; // of the picture, 0..1, row 0 at the top
     int width = 0, height = 0;  // the console's own pixels (256 x 192)
     bool touch = false;         // presses on it reach the game
+    float aspect = 0.0f;        // optional explicit display aspect; 0 falls back to width/height
     float Aspect() const {
-        return height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 4.0f / 3.0f;
+        return aspect > 0.0f ? aspect
+                             : (height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 4.0f / 3.0f);
     }
 };
 
@@ -52,12 +54,13 @@ struct LayoutRequest {
     float scale = 1;       // device pixels per unit
     bool integer = false;  // whole multiples of the screen's own lines
     bool swapped = false;  // the second screen takes the first's place (upper, left, large, shown)
+    bool near_integer = false; // whole multiple when close to filling the box
 };
 
 /// A screen inside `box` at its aspect ratio, on whole device pixels. `align_x` and
 /// `align_y` are -1 (left, top), 0 (centre) or 1.
 gfx::Rect FitScreen(const GameScreen& screen, const gfx::Rect& box, float scale, bool integer,
-                    int align_x = 0, int align_y = 0);
+                    int align_x = 0, int align_y = 0, bool near_integer = false);
 
 /// Where the two screens go; a screen that is not shown gets an empty rectangle.
 std::array<gfx::Rect, 2> LayoutScreens(const LayoutRequest& request, const GameScreen& first,
