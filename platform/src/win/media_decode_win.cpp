@@ -479,6 +479,14 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
                                                    int width,
                                                    int height,
                                                    std::string* error_out) {
+    return Create(codec, width, height, 60, error_out);
+}
+
+std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
+                                                   int width,
+                                                   int height,
+                                                   int target_fps,
+                                                   std::string* error_out) {
     if (!EnsureMfStarted()) {
         if (error_out) {
             *error_out = "MFStartup failed.";
@@ -510,6 +518,8 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
                 MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE,
                                    static_cast<UINT32>(std::max(64, width)),
                                    static_cast<UINT32>(std::max(64, height)));
+                const UINT32 eff_fps = static_cast<UINT32>(std::clamp(target_fps > 0 ? target_fps : 60, 30, 240));
+                MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, eff_fps, 1);
                 if (SUCCEEDED(candidate->SetInputType(0, in_type.Get(), 0))) {
                     bool out_ok = false;
                     for (DWORD idx = 0;; ++idx) {

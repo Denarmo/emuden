@@ -254,6 +254,7 @@ struct HostServer::Impl {
         streaming::Codec codec = streaming::Codec::Hevc;
         int bitrate_kbps = 50000;
         int fec_percentage = 15;
+        int packet_size = 1392;
         int audio_channels = 2;
         bool hdr = false;
         bool use_virtual_display = true;
@@ -701,6 +702,7 @@ struct HostServer::Impl {
             session->codec = sdp.codec;
             session->bitrate_kbps = sdp.bitrate_kbps;
             session->fec_percentage = sdp.fec_percentage;
+            session->packet_size = sdp.packet_size;
             session->audio_channels = sdp.audio_channels;
             session->hdr = sdp.hdr;
             return BuildRtspOkResponse(req.cseq, {{"Session", session->rtsp_session_id}});
@@ -713,6 +715,7 @@ struct HostServer::Impl {
             sdp.codec = session->codec;
             sdp.bitrate_kbps = session->bitrate_kbps;
             sdp.fec_percentage = session->fec_percentage;
+            sdp.packet_size = session->packet_size;
             sdp.audio_channels = session->audio_channels;
             sdp.hdr = session->hdr;
             StartMediaPipelines(session.get(), sdp);
@@ -994,6 +997,10 @@ struct HostServer::Impl {
             {"packets_sent", JsonNumber(static_cast<double>(vstats.packets_sent))},
             {"active_codec", JsonString(vstats.active_codec)},
             {"client_video_ping", JsonBool(vstats.client_ping_received)},
+            {"uses_d3d_input", JsonBool(vstats.uses_d3d_input)},
+            {"stream_bitrate_kbps", JsonNumber(vstats.bitrate_kbps)},
+            {"stream_fec_percentage", JsonNumber(vstats.fec_percentage)},
+            {"capture_gdi", JsonString(vstats.capture_gdi)},
             {"stream_width", JsonNumber(s_width)},
             {"stream_height", JsonNumber(s_height)},
             {"stream_fps", JsonNumber(s_fps)},

@@ -718,3 +718,19 @@ TEST_CASE("BuildHostEnetDisconnectPacket encodes ENet DISCONNECT with ACKNOWLEDG
     CHECK(pkt[10] == 0x00);
     CHECK(pkt[11] == 0x00);
 }
+
+TEST_CASE("ParseAnnounceSdp preserves custom video packetSize") {
+    const std::string sdp =
+        "v=0\r\n"
+        "a=x-nv-video[0].clientViewportWd:1920\r\n"
+        "a=x-nv-video[0].clientViewportHt:1080\r\n"
+        "a=x-nv-video[0].maxFPS:120\r\n"
+        "a=x-nv-video[0].packetSize:1200\r\n"
+        "a=x-nv-vqos[0].bitStreamFormat:2\r\n";
+    const RtspAnnounceParams parsed = ParseAnnounceSdp(sdp);
+    CHECK(parsed.width == 1920);
+    CHECK(parsed.height == 1080);
+    CHECK(parsed.fps == 120);
+    CHECK(parsed.packet_size == 1200);
+    CHECK(parsed.codec == streaming::Codec::Av1);
+}

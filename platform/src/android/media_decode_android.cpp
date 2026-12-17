@@ -120,10 +120,12 @@ public:
         // Drain any already-decoded frames before requesting an input buffer so the codec cannot stall.
         drain_outputs(0);
 
-        ssize_t in_idx = AMediaCodec_dequeueInputBuffer(mc_, 8000);
+        const int64_t in_wait_us = has_output_ ? 4000 : 8000;
+        const int64_t out_wait_us = has_output_ ? 1500 : 4000;
+        ssize_t in_idx = AMediaCodec_dequeueInputBuffer(mc_, in_wait_us);
         if (in_idx < 0) {
-            drain_outputs(4000);
-            in_idx = AMediaCodec_dequeueInputBuffer(mc_, 8000);
+            drain_outputs(out_wait_us);
+            in_idx = AMediaCodec_dequeueInputBuffer(mc_, in_wait_us);
         }
         if (in_idx >= 0) {
             std::size_t in_cap = 0;
@@ -141,12 +143,16 @@ public:
             }
         }
 
-        drain_outputs(got_frame ? 0 : 4000);
+        drain_outputs(got_frame ? 0 : out_wait_us);
+        if (got_frame) {
+            has_output_ = true;
+        }
         return got_frame;
     }
 
     void Flush() override {
         std::lock_guard lock(mu_);
+        has_output_ = false;
         if (mc_) {
             AMediaCodec_flush(mc_);
         }
@@ -294,11 +300,17 @@ private:
         out.pts_us = pts_us;
         out.y_stride = cw;
         out.y_plane.resize(static_cast<std::size_t>(cw) * static_cast<std::size_t>(ch));
-        for (int row = 0; row < ch; ++row) {
-            const std::size_t src_off = static_cast<std::size_t>(crop_top_ + row) * stride +
-                                      static_cast<std::size_t>(crop_left_);
-            std::memcpy(out.y_plane.data() + static_cast<std::size_t>(row) * cw, src + src_off,
-                        static_cast<std::size_t>(cw));
+        if (crop_left_ == 0 && stride == static_cast<std::size_t>(cw)) {
+            const std::size_t y_src_off = static_cast<std::size_t>(crop_top_) * stride;
+            std::memcpy(out.y_plane.data(), src + y_src_off,
+                        static_cast<std::size_t>(cw) * static_cast<std::size_t>(ch));
+        } else {
+            for (int row = 0; row < ch; ++row) {
+                const std::size_t src_off = static_cast<std::size_t>(crop_top_ + row) * stride +
+                                            static_cast<std::size_t>(crop_left_);
+                std::memcpy(out.y_plane.data() + static_cast<std::size_t>(row) * cw, src + src_off,
+                            static_cast<std::size_t>(cw));
+            }
         }
 
         const bool is_i420 =
@@ -352,17 +364,24 @@ private:
             return false;
         }
         out.uv_plane.resize(static_cast<std::size_t>(cw) * static_cast<std::size_t>(half_h));
-        for (int row = 0; row < half_h; ++row) {
-            const std::size_t src_off = uv_base + static_cast<std::size_t>(crop_top_ / 2 + row) * stride +
-                                      static_cast<std::size_t>(crop_left_ & ~1);
-            std::memcpy(out.uv_plane.data() + static_cast<std::size_t>(row) * cw, src + src_off,
-                        static_cast<std::size_t>(cw));
+        if ((crop_left_ & ~1) == 0 && stride == static_cast<std::size_t>(cw)) {
+            const std::size_t uv_src_off = uv_base + static_cast<std::size_t>(crop_top_ / 2) * stride;
+            std::memcpy(out.uv_plane.data(), src + uv_src_off,
+                        static_cast<std::size_t>(cw) * static_cast<std::size_t>(half_h));
+        } else {
+            for (int row = 0; row < half_h; ++row) {
+                const std::size_t src_off = uv_base + static_cast<std::size_t>(crop_top_ / 2 + row) * stride +
+                                            static_cast<std::size_t>(crop_left_ & ~1);
+                std::memcpy(out.uv_plane.data() + static_cast<std::size_t>(row) * cw, src + src_off,
+                            static_cast<std::size_t>(cw));
+            }
         }
         return true;
     }
 
     VideoCodec codec_;
     AMediaCodec* mc_ = nullptr;
+    bool has_output_ = false;
     int width_ = 0;
     int height_ = 0;
     int stride_ = 0;
@@ -463,6 +482,14 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
                                                    int width,
                                                    int height,
                                                    std::string* error_out) {
+    return Create(codec, width, height, 60, error_out);
+}
+
+std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
+                                                   int width,
+                                                   int height,
+                                                   int target_fps,
+                                                   std::string* error_out) {
     const char* mime = MimeForCodec(codec);
     AMediaCodec* mc = AMediaCodec_createDecoderByType(mime);
     if (!mc) {
@@ -472,19 +499,28 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
         return nullptr;
     }
 
-    auto configure = [&](bool with_color_format) -> media_status_t {
+    const int eff_fps = std::clamp(target_fps > 0 ? target_fps : 60, 30, 240);
+    auto configure = [&](bool with_color_format, bool with_low_latency_extras) -> media_status_t {
         AMediaFormat* fmt = AMediaFormat_new();
         AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime);
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, std::max(64, width));
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, std::max(64, height));
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,
                               std::max(width * height * 2, 4 * 1024 * 1024));
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, eff_fps);
 #ifdef AMEDIAFORMAT_KEY_LOW_LATENCY
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_LOW_LATENCY, 1);
 #else
         AMediaFormat_setInt32(fmt, "low-latency", 1);
 #endif
         AMediaFormat_setInt32(fmt, "priority", 0);
+        if (with_low_latency_extras) {
+            // Lock VPU operating rate high and enable Qualcomm low-latency decoder mode to avoid
+            // power-save clock throttling (30 fps clock states) on 120 Hz streams and reconnects.
+            AMediaFormat_setInt32(fmt, "operating-rate", std::max(120, eff_fps * 2));
+            AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);
+            AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
+        }
         if (with_color_format) {
             AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatYuv420Flexible);
         }
@@ -493,9 +529,15 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
         return st;
     };
 
-    media_status_t st = configure(true);
+    media_status_t st = configure(true, true);
     if (st != AMEDIA_OK) {
-        st = configure(false);
+        st = configure(false, true);
+    }
+    if (st != AMEDIA_OK) {
+        st = configure(true, false);
+    }
+    if (st != AMEDIA_OK) {
+        st = configure(false, false);
     }
     if (st != AMEDIA_OK) {
         AMediaCodec_delete(mc);

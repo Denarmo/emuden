@@ -12,6 +12,14 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec, int, int, std::st
     return nullptr;
 }
 
+std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
+                                                   int width,
+                                                   int height,
+                                                   int,
+                                                   std::string* error_out) {
+    return Create(codec, width, height, error_out);
+}
+
 std::unique_ptr<OpusAudioDecoder> OpusAudioDecoder::Create(int, int, std::string* error_out) {
     if (error_out) {
         *error_out = "Opus hardware/system decoding is not implemented on this POSIX platform.";

@@ -208,6 +208,7 @@ struct VideoCapturePipeline::Impl {
     RECT output_desktop_rect{};
     UINT src_width = 0;
     UINT src_height = 0;
+    DXGI_FORMAT src_format = DXGI_FORMAT_B8G8R8A8_UNORM;
     bool has_dxgi_pointer = false;
     bool dxgi_has_shape = false;
     bool dxgi_pointer_visible = false;
@@ -318,6 +319,63 @@ struct VideoCapturePipeline::Impl {
         }
     }
 
+    Status CreateCaptureSurfaces(UINT w, UINT h, DXGI_FORMAT fmt) {
+        compose_in_view.Reset();
+        compose_rtv.Reset();
+        compose_bgra.Reset();
+        desktop_bgra.Reset();
+        for (std::size_t i = 0; i < kRingSize; ++i) {
+            nv12_out_views[i].Reset();
+        }
+        vp.Reset();
+        vp_enum.Reset();
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
+        cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        cdesc.InputWidth = w;
+        cdesc.InputHeight = h;
+        cdesc.OutputWidth = static_cast<UINT>(params.width);
+        cdesc.OutputHeight = static_cast<UINT>(params.height);
+        cdesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+        if (FAILED(video_dev->CreateVideoProcessorEnumerator(&cdesc, &vp_enum)) ||
+            FAILED(video_dev->CreateVideoProcessor(vp_enum.Get(), 0, &vp))) {
+            return Status::Fail("CreateVideoProcessor failed.");
+        }
+
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        for (std::size_t i = 0; i < kRingSize; ++i) {
+            if (FAILED(video_dev->CreateVideoProcessorOutputView(nv12_ring[i].Get(), vp_enum.Get(), &ovd,
+                                                                &nv12_out_views[i]))) {
+                return Status::Fail("CreateVideoProcessorOutputView failed.");
+            }
+        }
+
+        D3D11_TEXTURE2D_DESC bgra_desc{};
+        bgra_desc.Width = w;
+        bgra_desc.Height = h;
+        bgra_desc.MipLevels = 1;
+        bgra_desc.ArraySize = 1;
+        bgra_desc.Format = fmt;
+        bgra_desc.SampleDesc.Count = 1;
+        bgra_desc.Usage = D3D11_USAGE_DEFAULT;
+        if (SUCCEEDED(d3d_dev->CreateTexture2D(&bgra_desc, nullptr, &desktop_bgra))) {
+            bgra_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(d3d_dev->CreateTexture2D(&bgra_desc, nullptr, &compose_bgra))) {
+                (void)d3d_dev->CreateRenderTargetView(compose_bgra.Get(), nullptr, &compose_rtv);
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC civd{};
+                civd.FourCC = 0;
+                civd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                (void)video_dev->CreateVideoProcessorInputView(
+                    compose_bgra.Get(), vp_enum.Get(), &civd, &compose_in_view);
+            }
+        }
+        src_width = w;
+        src_height = h;
+        src_format = fmt;
+        return {};
+    }
+
     Status InitD3dAndDuplication() {
         ComPtr<IDXGIFactory1> factory;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
@@ -395,13 +453,15 @@ struct VideoCapturePipeline::Impl {
         DXGI_OUTPUT_DESC out_desc{};
         chosen_output->GetDesc(&out_desc);
         output_desktop_rect = out_desc.DesktopCoordinates;
+        {
+            std::lock_guard lock(stats_mutex);
+            stats.capture_gdi = WideToUtf8(out_desc.DeviceName);
+        }
 
         DXGI_OUTDUPL_DESC dd{};
         duplication->GetDesc(&dd);
         const UINT src_w = std::max<UINT>(1, dd.ModeDesc.Width);
         const UINT src_h = std::max<UINT>(1, dd.ModeDesc.Height);
-        src_width = src_w;
-        src_height = src_h;
         const DXGI_FORMAT src_fmt =
             dd.ModeDesc.Format != DXGI_FORMAT_UNKNOWN ? dd.ModeDesc.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -429,51 +489,13 @@ struct VideoCapturePipeline::Impl {
         st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         (void)d3d_dev->CreateTexture2D(&st_desc, nullptr, &nv12_staging);
 
-        D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
-        cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-        cdesc.InputWidth = src_w;
-        cdesc.InputHeight = src_h;
-        cdesc.OutputWidth = td.Width;
-        cdesc.OutputHeight = td.Height;
-        cdesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
-        if (FAILED(video_dev->CreateVideoProcessorEnumerator(&cdesc, &vp_enum)) ||
-            FAILED(video_dev->CreateVideoProcessor(vp_enum.Get(), 0, &vp))) {
-            return Status::Fail("CreateVideoProcessor failed.");
-        }
-
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
-        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        for (std::size_t i = 0; i < kRingSize; ++i) {
-            if (FAILED(video_dev->CreateVideoProcessorOutputView(nv12_ring[i].Get(), vp_enum.Get(), &ovd,
-                                                                &nv12_out_views[i]))) {
-                return Status::Fail("CreateVideoProcessorOutputView failed.");
-            }
+        if (const Status surf_st = CreateCaptureSurfaces(src_w, src_h, src_fmt); !surf_st.ok) {
+            return surf_st;
         }
 
         if (FAILED(MFCreateDXGIDeviceManager(&dxgi_reset_token, &dxgi_mgr)) ||
             FAILED(dxgi_mgr->ResetDevice(d3d_dev.Get(), dxgi_reset_token))) {
             return Status::Fail("MFCreateDXGIDeviceManager failed.");
-        }
-
-        // Persistent GPU desktop/compose buffers and shader state for zero-readback cursor compositing.
-        D3D11_TEXTURE2D_DESC bgra_desc{};
-        bgra_desc.Width = src_w;
-        bgra_desc.Height = src_h;
-        bgra_desc.MipLevels = 1;
-        bgra_desc.ArraySize = 1;
-        bgra_desc.Format = src_fmt;
-        bgra_desc.SampleDesc.Count = 1;
-        bgra_desc.Usage = D3D11_USAGE_DEFAULT;
-        if (SUCCEEDED(d3d_dev->CreateTexture2D(&bgra_desc, nullptr, &desktop_bgra))) {
-            bgra_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            if (SUCCEEDED(d3d_dev->CreateTexture2D(&bgra_desc, nullptr, &compose_bgra))) {
-                (void)d3d_dev->CreateRenderTargetView(compose_bgra.Get(), nullptr, &compose_rtv);
-                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC civd{};
-                civd.FourCC = 0;
-                civd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-                (void)video_dev->CreateVideoProcessorInputView(
-                    compose_bgra.Get(), vp_enum.Get(), &civd, &compose_in_view);
-            }
         }
 
         static constexpr const char kCursorVsSrc[] =
@@ -1088,10 +1110,15 @@ struct VideoCapturePipeline::Impl {
 
             v.ulVal = bitrate_bps;
             codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-            v.ulVal = static_cast<ULONG>(static_cast<double>(bitrate_bps) * 1.15);
+            v.ulVal = static_cast<ULONG>(static_cast<double>(bitrate_bps) * 1.10);
             codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
 
-            const ULONG buf_bytes = std::clamp<ULONG>(bitrate_bps / 8u, 2u * 1024u * 1024u, 16u * 1024u * 1024u);
+            // Low-latency VBV sizing (~4 frame intervals) prevents multi-megabyte IDR spikes.
+            const std::uint64_t four_frames_bytes =
+                (static_cast<std::uint64_t>(bitrate_bps) * 4ULL) /
+                (8ULL * static_cast<std::uint64_t>(std::max(30, params.fps)));
+            const ULONG buf_bytes = std::clamp<ULONG>(static_cast<ULONG>(four_frames_bytes),
+                                                      256u * 1024u, 2u * 1024u * 1024u);
             v.ulVal = buf_bytes;
             codec_api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
@@ -1140,6 +1167,9 @@ struct VideoCapturePipeline::Impl {
             if (ok) {
                 std::lock_guard lock(stats_mutex);
                 stats.active_codec = streaming::ToString(active_codec);
+                stats.uses_d3d_input = uses_d3d_input;
+                stats.bitrate_kbps = params.bitrate_kbps;
+                stats.fec_percentage = params.fec_percentage;
                 stats.last_error.clear();
                 return {};
             }
@@ -1168,6 +1198,9 @@ struct VideoCapturePipeline::Impl {
                 if (ok) {
                     std::lock_guard lock(stats_mutex);
                     stats.active_codec = "h264-sw";
+                    stats.uses_d3d_input = uses_d3d_input;
+                    stats.bitrate_kbps = params.bitrate_kbps;
+                    stats.fec_percentage = params.fec_percentage;
                     stats.last_error.clear();
                     return {};
                 }
@@ -1242,6 +1275,23 @@ struct VideoCapturePipeline::Impl {
             WriteLe32(nv + 12, fec_info);
         };
 
+        const std::size_t est_parity = fec_pct > 0 ? ((total_data_shards * fec_pct + 99u) / 100u) : 0u;
+        const std::size_t est_total_pkts = total_data_shards + est_parity;
+        const bool pace_burst = est_total_pkts > 32u;
+        std::chrono::microseconds paced_total{0};
+        auto pace_if_needed = [&](std::size_t sent_so_far) {
+            if (!pace_burst || (sent_so_far & 15u) != 0 || paced_total >= std::chrono::microseconds(1200)) {
+                return;
+            }
+            const auto p0 = std::chrono::steady_clock::now();
+            const auto target = p0 + std::chrono::microseconds(40);
+            while (std::chrono::steady_clock::now() < target) {
+                YieldProcessor();
+            }
+            paced_total += std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - p0);
+        };
+
         std::uint64_t sent_count = 0;
         std::size_t global_shard = 0;
         for (std::size_t b = 0; b < block_count; ++b) {
@@ -1274,6 +1324,7 @@ struct VideoCapturePipeline::Impl {
                        reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
                 ++sent_count;
                 ++global_shard;
+                pace_if_needed(static_cast<std::size_t>(sent_count));
             }
 
             if (fec_pct > 0 && k > 0) {
@@ -1289,6 +1340,7 @@ struct VideoCapturePipeline::Impl {
                                static_cast<int>(parity[r].size()), 0,
                                reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
                         ++sent_count;
+                        pace_if_needed(static_cast<std::size_t>(sent_count));
                     }
                 }
             }
@@ -1634,10 +1686,15 @@ struct VideoCapturePipeline::Impl {
             const auto t0 = std::chrono::steady_clock::now();
             ComPtr<IDXGIResource> res;
             DXGI_OUTDUPL_FRAME_INFO fi{};
-            const UINT acq_ms = has_converted_frame ? 8u : 50u;
+            UINT acq_ms = 50u;
+            if (has_converted_frame) {
+                const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(next_tick - t0).count();
+                acq_ms = rem_ms > 2 ? static_cast<UINT>(std::min<long long>(rem_ms - 2, 3)) : 0u;
+            }
             const HRESULT acr = duplication->AcquireNextFrame(acq_ms, &fi, &res);
             if (acr == DXGI_ERROR_ACCESS_LOST) {
                 has_desktop_frame = false;
+                has_converted_frame = false;
                 has_dxgi_pointer = false;
                 dxgi_has_shape = false;
                 dxgi_pointer_visible = false;
@@ -1649,6 +1706,15 @@ struct VideoCapturePipeline::Impl {
                     DXGI_OUTPUT_DESC od{};
                     if (SUCCEEDED(target_output->GetDesc(&od))) {
                         output_desktop_rect = od.DesktopCoordinates;
+                    }
+                    DXGI_OUTDUPL_DESC new_dd{};
+                    duplication->GetDesc(&new_dd);
+                    const UINT new_w = std::max<UINT>(1, new_dd.ModeDesc.Width);
+                    const UINT new_h = std::max<UINT>(1, new_dd.ModeDesc.Height);
+                    const DXGI_FORMAT new_fmt =
+                        new_dd.ModeDesc.Format != DXGI_FORMAT_UNKNOWN ? new_dd.ModeDesc.Format : src_format;
+                    if (new_w != src_width || new_h != src_height || new_fmt != src_format) {
+                        (void)CreateCaptureSurfaces(new_w, new_h, new_fmt);
                     }
                 }
                 idr_requested.store(true);

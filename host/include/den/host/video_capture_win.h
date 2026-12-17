@@ -35,6 +35,10 @@ struct VideoPipelineStats {
     std::uint64_t packets_sent = 0;
     std::string active_codec;
     bool client_ping_received = false;
+    bool uses_d3d_input = false;
+    int bitrate_kbps = 0;
+    int fec_percentage = 0;
+    std::string capture_gdi;
     bool cursor_visible = false;
     int cursor_x = 0;
     int cursor_y = 0;

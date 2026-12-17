@@ -212,8 +212,22 @@ NetworkMetrics ProbeHostNetwork(const ProbeConfig& config) {
 
     std::vector<double> rtts;
     rtts.reserve(static_cast<std::size_t>(count));
-    const double probe_start = pal::NowSeconds();
     const double per_probe_limit = std::max(0.15, static_cast<double>(config.timeout_ms) / 1000.0 / count);
+
+    if (count >= 2) {
+        // Wake Wi-Fi power-save sleep before timing so the first wakeup spike does not poison LAN jitter.
+        if (auto warm = pal::net::ConnectTcp(target)) {
+            const double w0 = pal::NowSeconds();
+            while (pal::NowSeconds() - w0 < per_probe_limit) {
+                if ((*warm)->Ready()) {
+                    break;
+                }
+                pal::SleepMs(1);
+            }
+        }
+    }
+
+    const double probe_start = pal::NowSeconds();
 
     for (int i = 0; i < count; ++i) {
         const double t0 = pal::NowSeconds();

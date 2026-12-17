@@ -12,7 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <random>
+#include <utility>
 
 #include "den/base/files.h"
 #include "den/base/log.h"
@@ -1012,6 +1014,7 @@ void StreamSession::Start(const StreamSessionConfig& config) {
             std::lock_guard f_lock(frame_mu_);
             latest_frame_ = {};
             latest_frame_seq_ = 0;
+            latest_frame_ready_ = false;
         }
         SetStatus(StreamState::Connecting, "Connecting to " + config.host.name + "...");
         startup_thread_ = std::thread(&StreamSession::RunSession, this, config);
@@ -1085,10 +1088,11 @@ StreamStats StreamSession::Stats() const {
 bool StreamSession::TakeLatestFrame(std::uint64_t& in_out_seq,
                                     pal::media::DecodedVideoFrame& out_frame) {
     std::lock_guard lock(frame_mu_);
-    if (latest_frame_seq_ <= in_out_seq || latest_frame_.y_plane.empty()) {
+    if (!latest_frame_ready_ || latest_frame_seq_ <= in_out_seq || latest_frame_.y_plane.empty()) {
         return false;
     }
-    out_frame = latest_frame_;
+    std::swap(out_frame, latest_frame_);
+    latest_frame_ready_ = false;
     in_out_seq = latest_frame_seq_;
     return true;
 }
@@ -1167,20 +1171,29 @@ void StreamSession::RunSession(StreamSessionConfig config) {
         return;
     }
 
-    // 2. Probe local decoder availability + network quality -> optimal profile (defaulting virtual_display=true for Apollo).
+    // 2. Probe local decoder availability (cached when Auto) + network quality -> optimal profile (defaulting virtual_display=true for Apollo).
     ClientCapabilities caps = config.client_caps;
-    if (!pal::media::VideoDecoder::Create(pal::media::VideoCodec::Av1, 1280, 720)) {
-        caps.supports_av1 = false;
-    }
-    if (!pal::media::VideoDecoder::Create(pal::media::VideoCodec::Hevc, 1280, 720)) {
-        caps.supports_hevc = false;
+    if (config.settings.codec == Codec::Auto) {
+        static std::once_flag probe_once;
+        static bool cached_av1 = false;
+        static bool cached_hevc = false;
+        std::call_once(probe_once, [] {
+            cached_av1 = static_cast<bool>(pal::media::VideoDecoder::Create(pal::media::VideoCodec::Av1, 1280, 720, 60));
+            cached_hevc = static_cast<bool>(pal::media::VideoDecoder::Create(pal::media::VideoCodec::Hevc, 1280, 720, 60));
+        });
+        if (!cached_av1) {
+            caps.supports_av1 = false;
+        }
+        if (!cached_hevc) {
+            caps.supports_hevc = false;
+        }
     }
 
     ProbeConfig pcfg;
     pcfg.host_address = host.address;
     pcfg.port = host.http_port;
-    pcfg.probe_count = 4;
-    pcfg.timeout_ms = 800;
+    pcfg.probe_count = 6;
+    pcfg.timeout_ms = 2400;
     const NetworkMetrics metrics = ProbeHostNetwork(pcfg);
     StreamSettings settings = config.settings;
     if (host.supports_apollo_virtual_display) {
@@ -1190,6 +1203,11 @@ void StreamSession::RunSession(StreamSessionConfig config) {
     if (host.supports_apollo_virtual_display && config.settings.virtual_display) {
         profile.virtual_display = true;
     }
+    log::Info("artemis",
+              "Resolved profile: tier={}, codec={}, {}x{}@{}, {} kbps, FEC {}%, probe rtt={:.1f}ms jitter={:.1f}ms loss={:.1f}%",
+              ToString(profile.tier), ToString(profile.codec), profile.width, profile.height,
+              profile.fps, profile.bitrate_kbps, profile.fec_percentage,
+              metrics.min_rtt_ms, metrics.jitter_ms, metrics.packet_loss_pct);
 
     {
         std::lock_guard lock(state_mu_);
@@ -1664,7 +1682,7 @@ void StreamSession::VideoLoop(std::string host_address,
                 bool overflow_recovery = false;
                 {
                     std::lock_guard q_lock(video_queue_mu_);
-                    if (video_frame_queue_.size() >= 8) {
+                    if (video_frame_queue_.size() >= 16) {
                         video_frame_queue_.clear();
                         if (!df.is_idr) {
                             overflow_recovery = true;
@@ -1723,7 +1741,7 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
         : profile.codec == Codec::Hevc ? pal::media::VideoCodec::Hevc
                                        : pal::media::VideoCodec::H264;
     std::string dec_err;
-    auto decoder = pal::media::VideoDecoder::Create(media_codec, profile.width, profile.height, &dec_err);
+    auto decoder = pal::media::VideoDecoder::Create(media_codec, profile.width, profile.height, profile.fps, &dec_err);
     if (!decoder) {
         const std::string err = "[Video] Video decoder init failed: " + dec_err;
         SetStatus(StreamState::Failed, err, err);
@@ -1793,7 +1811,8 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             }
             {
                 std::lock_guard f_lock(frame_mu_);
-                latest_frame_ = std::move(decoded);
+                std::swap(latest_frame_, decoded);
+                latest_frame_ready_ = true;
                 ++latest_frame_seq_;
             }
             ++fps_window_frames;

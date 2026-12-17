@@ -37,6 +37,11 @@ public:
                                                 int width,
                                                 int height,
                                                 std::string* error_out = nullptr);
+    static std::unique_ptr<VideoDecoder> Create(VideoCodec codec,
+                                                int width,
+                                                int height,
+                                                int target_fps,
+                                                std::string* error_out = nullptr);
 
     virtual ~VideoDecoder() = default;
     virtual VideoCodec Codec() const = 0;

@@ -336,6 +336,7 @@ private:
     std::mutex frame_mu_;
     pal::media::DecodedVideoFrame latest_frame_;
     std::uint64_t latest_frame_seq_ = 0;
+    bool latest_frame_ready_ = false;
 
     std::mutex stop_mu_;
 };

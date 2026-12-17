@@ -1750,3 +1750,51 @@ TEST_CASE("artemis streaming: depacketizer IDR recovery gate, gap detection, and
     REQUIRE(udp_res.ok());
     CHECK(udp_res.value()->SetReceiveBufferSize(4 * 1024 * 1024));
 }
+
+TEST_CASE("network quality: ProbeHostNetwork warms up connection and keeps exact sample count") {
+    den::pal::net::SetLoopbackOnly(true);
+    auto listener_res = den::pal::net::ListenTcp(0);
+    REQUIRE(listener_res.ok());
+    auto listener = std::move(listener_res.value());
+    const std::uint16_t port = listener->Port();
+    REQUIRE(port != 0);
+
+    std::atomic<bool> srv_ready{false};
+    std::atomic<bool> stop_accept{false};
+    std::atomic<int> accepted{0};
+    std::thread srv([&] {
+        std::vector<std::unique_ptr<den::pal::net::TcpConnection>> conns;
+        srv_ready.store(true);
+        while (!stop_accept.load()) {
+            while (auto c = listener->Accept()) {
+                ++accepted;
+                conns.push_back(std::move(c));
+            }
+            std::this_thread::yield();
+        }
+        while (auto c = listener->Accept()) {
+            ++accepted;
+            conns.push_back(std::move(c));
+        }
+    });
+    while (!srv_ready.load()) {
+        std::this_thread::yield();
+    }
+
+    ProbeConfig cfg;
+    cfg.host_address = "127.0.0.1";
+    cfg.port = port;
+    cfg.probe_count = 4;
+    cfg.timeout_ms = 1200;
+    const NetworkMetrics m = ProbeHostNetwork(cfg);
+
+    stop_accept.store(true);
+    srv.join();
+
+    CHECK(m.probe_succeeded);
+    CHECK(m.is_lan);
+    CHECK(m.samples_sent == 4);
+    CHECK(m.samples_received == 4);
+    CHECK(m.packet_loss_pct == Approx(0.0));
+    CHECK(accepted.load() >= 5);
+}

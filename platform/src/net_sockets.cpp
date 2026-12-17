@@ -304,7 +304,7 @@ Result<std::unique_ptr<TcpListener>> ListenTcp(std::uint16_t port) {
     SetFlag(socket, SOL_SOCKET, SO_REUSEADDR);
 #endif
     const sockaddr_in address = ToSockaddr({BindIp(), port});
-    if (bind(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 || listen(socket, 4) != 0) {
+    if (bind(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 || listen(socket, 16) != 0) {
         DEN_CLOSE_SOCKET(socket);
         return Status::Fail("TCP port " + std::to_string(port) + " is taken");
     }
