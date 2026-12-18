@@ -357,6 +357,7 @@ struct HostServer::Impl {
 
     std::unique_ptr<PairingStore> pairing;
     std::unique_ptr<VirtualDisplayManager> vdisplay;
+    std::unique_ptr<HostAudioSilencer> audio_silencer;
     std::unique_ptr<LanRomServer> rom_server;
     std::unique_ptr<WinHttpServer> http_srv;
     std::unique_ptr<WinHttpServer> https_srv;
@@ -390,6 +391,7 @@ struct HostServer::Impl {
         int audio_channels = 2;
         bool hdr = false;
         bool use_virtual_display = true;
+        bool mute_host_audio = true;
         std::array<std::uint8_t, 16> ri_key{};
         std::uint32_t ri_key_id = 0;
         std::uint32_t connect_data = 0;
@@ -551,9 +553,6 @@ struct HostServer::Impl {
         if (dead->video) {
             dead->video->Stop();
         }
-        if (dead->audio) {
-            dead->audio->Stop();
-        }
         if (dead->input) {
             dead->input->Shutdown();
         }
@@ -565,6 +564,12 @@ struct HostServer::Impl {
         }
         if (dead->is_steam_launch) {
             CloseBigPictureIfNeeded(true);
+        }
+        if (dead->audio) {
+            dead->audio->Stop();
+        }
+        if (audio_silencer) {
+            audio_silencer->RestoreLocalPlayback();
         }
         if (vdisplay) {
             (void)vdisplay->RestorePhysicalDisplays();
@@ -592,6 +597,31 @@ struct HostServer::Impl {
             if (auto vd = vdisplay->IsolateVirtualDisplay(sess->width, sess->height, sess->fps)) {
                 capture_gdi = vd->virtual_gdi_name;
             }
+        }
+
+        // Route or mute host audio before launching the game so sound only plays on the guest.
+        if (!sess->audio) {
+            sess->audio = std::make_unique<AudioCapturePipeline>();
+        }
+        if (!sess->audio->Running()) {
+            AudioStreamParams ap;
+            ap.channels = sess->audio_channels;
+            ap.bitrate_bps = 160000;
+            ap.audio_bind_port = 0;
+            ap.client_ip = sess->client_ip;
+            if (sess->mute_host_audio && audio_silencer) {
+                if (auto sink_id = audio_silencer->ActivateVirtualSink()) {
+                    ap.capture_device_id = *sink_id;
+                } else {
+                    ap.use_process_loopback = true;
+                    ap.on_process_loopback_started = [silencer = audio_silencer.get(), sess] {
+                        if (silencer && sess->active.load(std::memory_order_acquire)) {
+                            (void)silencer->MuteActiveDefaultEndpoints();
+                        }
+                    };
+                }
+            }
+            (void)sess->audio->Start(ap);
         }
 
         // Launch requested app (Steam Big Picture + game URI) after virtual display is active.
@@ -725,18 +755,6 @@ struct HostServer::Impl {
             vp.client_ip = sess->client_ip;
             vp.video_bind_port = 0;
             (void)sess->video->Start(vp);
-        }
-
-        if (!sess->audio) {
-            sess->audio = std::make_unique<AudioCapturePipeline>();
-        }
-        if (!sess->audio->Running()) {
-            AudioStreamParams ap;
-            ap.channels = sess->audio_channels;
-            ap.bitrate_bps = 160000;
-            ap.audio_bind_port = 0;
-            ap.client_ip = sess->client_ip;
-            (void)sess->audio->Start(ap);
         }
     }
 
@@ -1351,6 +1369,9 @@ struct HostServer::Impl {
             {"virtual_display_ready", JsonBool(hw_probe.virtual_display_ready)},
             {"optimal_summary", JsonString(optimal.summary)},
             {"preferred_codec", JsonString(config.preferred_codec)},
+            {"mute_host_audio", JsonBool(config.mute_host_audio)},
+            {"host_audio_mode", JsonString(audio_silencer ? audio_silencer->ActiveMode() : "none")},
+            {"host_audio_muted", JsonBool(audio_silencer && audio_silencer->IsLocalAudioMuted())},
             {"max_bitrate_kbps", JsonNumber(config.max_bitrate_kbps)},
             {"target_fps_cap", JsonNumber(config.target_fps_cap)},
             {"paired_clients", JsonNumber(static_cast<double>(paired_list.size()))},
@@ -1424,6 +1445,10 @@ struct HostServer::Impl {
     void StopAll() {
         stop_requested.store(true);
         EndActiveStreamSession();
+        if (audio_silencer) {
+            audio_silencer->RestoreLocalPlayback();
+            audio_silencer.reset();
+        }
         if (parent_bridge) {
             parent_bridge->Stop();
             parent_bridge.reset();
@@ -1479,6 +1504,10 @@ Status HostServer::Start() {
     impl_->vdisplay = std::make_unique<VirtualDisplayManager>(
         impl_->user_data_dir.empty() ? std::filesystem::path{} : (HostDir(impl_->user_data_dir) / "display_backup.json"));
     impl_->vdisplay->RecoverStaleBackupIfNeeded();
+
+    impl_->audio_silencer = std::make_unique<HostAudioSilencer>(
+        impl_->user_data_dir.empty() ? std::filesystem::path{} : (HostDir(impl_->user_data_dir) / "audio_backup.json"));
+    impl_->audio_silencer->RecoverStaleBackupIfNeeded();
 
     impl_->pairing = std::make_unique<PairingStore>(HostDir(impl_->user_data_dir));
     if (const Status st = impl_->pairing->Initialize(); !st.ok) {
@@ -1611,6 +1640,7 @@ Status HostServer::Start() {
             }
             sess->hdr = get("hdrMode") == "1";
             sess->use_virtual_display = use_vd;
+            sess->mute_host_audio = impl_->config.mute_host_audio && get("localAudioPlayMode") != "1";
             sess->ri_key_id = rikeyid;
             if (auto rk = streaming::HexToBytes(rikey_hex); rk && rk->size() >= 16) {
                 std::memcpy(sess->ri_key.data(), rk->data(), 16);

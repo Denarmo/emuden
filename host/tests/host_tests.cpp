@@ -27,6 +27,7 @@
 #include "den/streaming/stream_session.h"
 
 #ifdef _WIN32
+#include "den/host/audio_capture_win.h"
 #include "den/host/host_server.h"
 #include "den/host/input_inject_win.h"
 #include "den/host/parent_lan_bridge_win.h"
@@ -57,6 +58,54 @@ struct TempDir {
         std::filesystem::remove_all(dir, ec);
     }
 };
+
+TEST_CASE("host config mute_host_audio defaults true and round-trips") {
+    TempDir tmp;
+    const HostConfig created = LoadOrCreateHostConfig(tmp.dir);
+    CHECK(created.mute_host_audio);
+
+    HostConfig updated = created;
+    updated.mute_host_audio = false;
+    REQUIRE(SaveHostConfig(tmp.dir, updated).ok);
+    CHECK_FALSE(LoadOrCreateHostConfig(tmp.dir).mute_host_audio);
+
+    // Legacy config without mute_host_audio defaults to muting host speakers.
+    WriteFileAtomic(HostConfigPath(tmp.dir), "{\"host_name\":\"Legacy\",\"unique_id\":\"u1\"}\n");
+    CHECK(LoadOrCreateHostConfig(tmp.dir).mute_host_audio);
+}
+
+#ifdef _WIN32
+TEST_CASE("SelectVirtualAudioSinkIndex prefers Steam Streaming Speakers and skips microphones") {
+    const std::vector<AudioEndpointInfo> only_physical = {
+        {"{1}", "AG346UCD (NVIDIA High Definition Audio)"},
+        {"{2}", "Speakers (fifine Microphone)"},
+        {"{3}", "Speakers (Steam Streaming Microphone)"},
+    };
+    CHECK(SelectVirtualAudioSinkIndex(only_physical) == -1);
+
+    const std::vector<AudioEndpointInfo> with_cable = {
+        {"{1}", "HDMI (NVIDIA High Definition Audio)"},
+        {"{2}", "CABLE Input (VB-Audio Virtual Cable)"},
+    };
+    CHECK(SelectVirtualAudioSinkIndex(with_cable) == 1);
+
+    const std::vector<AudioEndpointInfo> with_steam = {
+        {"{1}", "CABLE Input (VB-Audio Virtual Cable)"},
+        {"{2}", "Speakers (Steam Streaming Microphone)"},
+        {"{3}", "Speakers (Steam Streaming Speakers)"},
+    };
+    CHECK(SelectVirtualAudioSinkIndex(with_steam) == 2);
+
+    TempDir tmp;
+    const std::filesystem::path backup = tmp.dir / "audio_backup.json";
+    WriteFileAtomic(backup, "{}\n");
+    HostAudioSilencer silencer(backup);
+    silencer.RecoverStaleBackupIfNeeded();
+    CHECK_FALSE(std::filesystem::exists(backup));
+    CHECK(silencer.ActiveMode() == "none");
+    CHECK_FALSE(silencer.IsLocalAudioMuted());
+}
+#endif
 
 } // namespace
 

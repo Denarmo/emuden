@@ -3,7 +3,7 @@
 if(WIN32)
     den_module(host
         DEPS den_base den_platform den_net den_streaming den_library den_store
-        PRIVATE_DEPS opus d3d11 d3dcompiler dxgi gdi32 mf mfplat mfuuid mfreadwrite evr avrt winmm
+        PRIVATE_DEPS opus d3d11 d3dcompiler dxgi gdi32 mf mfplat mfuuid mfreadwrite evr avrt mmdevapi winmm
                      ws2_32 iphlpapi secur32 crypt32 ncrypt wtsapi32 userenv advapi32
                      shell32 ole32 user32 shlwapi setupapi)
     target_compile_definitions(den_host PUBLIC
@@ -12,7 +12,7 @@ if(WIN32)
         DEN_HOST_PROTOCOL_VERSION=1)
     if(DEN_BUILD_TESTS AND TARGET den_host_tests)
         target_link_libraries(den_host_tests PRIVATE
-            opus d3d11 d3dcompiler dxgi gdi32 mf mfplat mfuuid mfreadwrite evr avrt winmm
+            opus d3d11 d3dcompiler dxgi gdi32 mf mfplat mfuuid mfreadwrite evr avrt mmdevapi winmm
             ws2_32 iphlpapi secur32 crypt32 ncrypt wtsapi32 userenv advapi32
             shell32 ole32 user32 shlwapi setupapi)
     endif()

@@ -92,6 +92,7 @@ HostConfig LoadOrCreateHostConfig(const std::filesystem::path& user_data_dir) {
                 static_cast<std::uint16_t>(std::clamp(static_cast<int>(NumVal(*parsed, "preferred_rom_port", 47970)), 1, 65535));
             cfg.auto_optimize = BoolVal(*parsed, "auto_optimize", true);
             cfg.isolate_virtual_display = BoolVal(*parsed, "isolate_virtual_display", true);
+            cfg.mute_host_audio = BoolVal(*parsed, "mute_host_audio", true);
             cfg.serve_lan_roms = BoolVal(*parsed, "serve_lan_roms", true);
             cfg.expose_steam_library = BoolVal(*parsed, "expose_steam_library", true);
             const int ver = static_cast<int>(NumVal(*parsed, "config_version", 1));
@@ -155,6 +156,7 @@ Status SaveHostConfig(const std::filesystem::path& user_data_dir, const HostConf
         {"preferred_rom_port", JsonNumber(cfg.preferred_rom_port)},
         {"auto_optimize", JsonBool(cfg.auto_optimize)},
         {"isolate_virtual_display", JsonBool(cfg.isolate_virtual_display)},
+        {"mute_host_audio", JsonBool(cfg.mute_host_audio)},
         {"serve_lan_roms", JsonBool(cfg.serve_lan_roms)},
         {"expose_steam_library", JsonBool(cfg.expose_steam_library)},
         {"auto_approve_lan_pin", JsonBool(cfg.auto_approve_lan_pin)},

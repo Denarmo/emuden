@@ -21,6 +21,7 @@ struct HostConfig {
     std::uint16_t preferred_rom_port = 47970;
     bool auto_optimize = true;
     bool isolate_virtual_display = true;
+    bool mute_host_audio = true;
     bool serve_lan_roms = true;
     bool expose_steam_library = true;
     bool auto_approve_lan_pin = true;
