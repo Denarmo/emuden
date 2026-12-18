@@ -135,7 +135,7 @@ void HackSources::FromCollection(const std::string& repo, const HackQuery& query
         const std::string path = item.String("path");
         const fs::path file = PathFromUtf8(path);
         const std::string extension = ToLower(PathToUtf8(file.extension()));
-        if (extension != ".png" && extension != ".jpg" && extension != ".jpeg") {
+        if (extension != ".png" && extension != ".jpg" && extension != ".jpeg" && extension != ".webp") {
             continue;
         }
         const std::string title = PathToUtf8(file.stem());
@@ -249,7 +249,9 @@ void HackSources::FromSteamGridDb(const HackQuery& query, const std::string& key
         for (const JsonValue& grid : data != nullptr ? data->items : std::vector<JsonValue>()) {
             const std::string url = grid.String("url");
             const std::string lower = ToLower(url);
-            if (taken < 3 && (lower.ends_with(".png") || lower.ends_with(".jpg"))) {
+            if (taken < 3 &&
+                (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") ||
+                 lower.ends_with(".webp"))) {
                 Add(out, "steamgriddb", title, url, match, -taken++);
             }
         }

@@ -1,5 +1,5 @@
 den_module(player DEPS den_base den_platform den_net den_gfx den_input den_store den_engine den_states
-    PRIVATE_DEPS SDL3::SDL3-static)
+    PRIVATE_DEPS SDL3::SDL3-static den_stb)
 target_include_directories(den_player PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libretro")
 
 # The tests run a tiny libretro core built here (tests/testcore).

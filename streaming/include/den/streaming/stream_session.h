@@ -241,6 +241,7 @@ struct StreamSessionConfig {
     bool local_audio_play_mode = false;
     double keepalive_timeout_seconds = 6.0;
     const PairingTransport* custom_transport = nullptr;
+    std::function<void(std::uint16_t controller, std::uint16_t low_freq, std::uint16_t high_freq)> on_rumble;
 };
 
 struct StreamStats {
@@ -333,6 +334,7 @@ private:
     HostProfile active_host_;
     ClientIdentity active_identity_;
     const PairingTransport* custom_transport_ = nullptr;
+    std::function<void(std::uint16_t controller, std::uint16_t low_freq, std::uint16_t high_freq)> on_rumble_;
 
     std::thread startup_thread_;
     std::thread control_thread_;

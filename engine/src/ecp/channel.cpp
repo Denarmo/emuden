@@ -247,6 +247,16 @@ bool Channel::Handshake() {
     if (Has("menu") && !launch_.menu_chord.empty()) {
         fields.emplace_back("menu_chord", Strings(launch_.menu_chord));
     }
+    if (level_ >= 2 && (!launch_.data_root.empty() || !launch_.saves_root.empty())) {
+        Fields roots;
+        if (!launch_.data_root.empty()) {
+            roots.emplace_back("data", JsonString(launch_.data_root));
+        }
+        if (!launch_.saves_root.empty()) {
+            roots.emplace_back("saves", JsonString(launch_.saves_root));
+        }
+        fields.emplace_back("roots", JsonObject(std::move(roots)));
+    }
     {
         std::lock_guard lock(mutex_);
         for (const SettingDef& setting : schema_) {

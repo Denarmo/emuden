@@ -82,6 +82,19 @@ public:
         const library::PatchFile& file = work_->file;
         std::vector<ui::RowSpec> rows;
         rows.push_back(ValueRow("patch.file", file.title, [format = file.info.format_name] { return format; }));
+        if (file.patches.size() > 1) {
+            const std::string current_label =
+                selected_variant_ < file.patch_labels.size() ? file.patch_labels[selected_variant_] : file.title;
+            rows.push_back(ChoiceRow(
+                "patch.variant", "Patch variant", file.patch_labels,
+                [this] { return static_cast<int>(selected_variant_); },
+                [this](int idx) {
+                    if (idx >= 0 && static_cast<std::size_t>(idx) != selected_variant_) {
+                        SelectVariant(static_cast<std::size_t>(idx));
+                    }
+                }));
+            (void)current_label;
+        }
         if (work_->installing) {
             rows.push_back(ValueRow("patch.progress", "Patching", [job = job_] { return JobText(job, "Done"); }));
             AddRows(list, std::move(rows));
@@ -186,9 +199,31 @@ private:
         });
     }
 
+    void SelectVariant(std::size_t index) {
+        selected_variant_ = index;
+        Svc().jobs->Run("Inspecting patch variant", [work = work_, index, library = Svc().library](Job& job) {
+            library::PatchFile copy;
+            {
+                std::lock_guard lock(work->mutex);
+                copy = work->file;
+            }
+            const Status status = library::SelectPatchVariant(*library, copy, index, &job);
+            std::lock_guard lock(work->mutex);
+            if (status) {
+                work->file = std::move(copy);
+                work->open_status = {};
+            } else {
+                work->open_status = status;
+            }
+            ++work->stamp;
+            return Status{};
+        });
+    }
+
     std::shared_ptr<Work> work_;
     JobPtr job_;
     int seen_ = 0;
+    std::size_t selected_variant_ = 0;
 };
 
 } // namespace

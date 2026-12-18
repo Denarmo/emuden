@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <map>
@@ -35,19 +36,49 @@ constexpr std::array<std::string_view, static_cast<std::size_t>(PadButton::Count
     "south", "east", "west", "north", "up", "down",  "left",   "right", "l1",
     "r1",    "l2",   "r2",   "l3",    "r3", "start", "select", "guide"};
 
-std::int16_t Axis(float value) {
-    if (std::fabs(value) < STICK_DEADZONE) {
+std::int16_t Axis(float value, float deadzone) {
+    const float dz = std::clamp(deadzone, 0.0f, 0.45f);
+    if (std::fabs(value) < dz) {
         return 0;
     }
-    return static_cast<std::int16_t>(std::clamp(value, -1.0f, 1.0f) * 32767.0f);
+    const float scaled = (std::fabs(value) - dz) / std::max(1.0f - dz, 0.01f);
+    const float signed_val = std::copysign(std::clamp(scaled, 0.0f, 1.0f), value);
+    return static_cast<std::int16_t>(signed_val * 32767.0f);
 }
 
 constexpr std::array<std::string_view, SHORTCUTS> SHORTCUT_NAMES = {
     "menu",         "fast_forward", "rewind",     "save_state", "load_state",
-    "next_picture", "swap_screens", "frame_rate", "microphone"};
+    "next_picture", "swap_screens", "frame_rate", "microphone", "screenshot",
+    "record_clip"};
 
-std::string RemapKey(std::string_view system, int button) {
-    return std::format("player.buttons.{}.{}", system, GAME_NAMES[static_cast<std::size_t>(button)]);
+std::string CleanPadId(std::string_view pad_id) {
+    std::string out;
+    out.reserve(pad_id.size());
+    for (char c : pad_id) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::string ScopePrefix(std::string_view system, const ButtonScope& scope) {
+    const std::string pad = CleanPadId(scope.pad_id);
+    if (!pad.empty()) {
+        return std::format("player.buttons.{}.pad.{}", system, pad);
+    }
+    if (scope.port >= 0) {
+        return std::format("player.buttons.{}.port.{}", system, scope.port);
+    }
+    return std::format("player.buttons.{}", system);
+}
+
+std::string RemapKey(std::string_view system, int button, const ButtonScope& scope = {}) {
+    return std::format("{}.{}", ScopePrefix(system, scope), GAME_NAMES[static_cast<std::size_t>(button)]);
+}
+
+std::string DeadzoneKey(std::string_view system, const ButtonScope& scope = {}) {
+    return std::format("{}.deadzone", ScopePrefix(system, scope));
 }
 
 std::string ShortcutKey(std::string_view system, int shortcut) {
@@ -124,55 +155,117 @@ ButtonMap DefaultButtons(std::string_view system, input::PadFamily family, bool 
     return map;
 }
 
-ButtonMap LoadButtons(const store::Settings* settings, std::string_view system,
-                      input::PadFamily family, bool by_label) {
+ButtonMap LoadButtonsScoped(const store::Settings* settings, std::string_view system,
+                            input::PadFamily family, bool by_label, const ButtonScope& scope) {
     ButtonMap map = DefaultButtons(system, family, by_label);
     if (!settings) {
         return map;
     }
-    for (int button = 0; button < GAME_BUTTONS; ++button) {
-        const std::string key = RemapKey(system, button);
-        if (!settings->Has(key)) {
-            continue;
+    auto apply_scope = [&](const ButtonScope& s) {
+        for (int button = 0; button < GAME_BUTTONS; ++button) {
+            const std::string key = RemapKey(system, button, s);
+            if (!settings->Has(key)) {
+                continue;
+            }
+            const std::string name = settings->GetString(key);
+            const PadButton source = PadButtonFromName(name);
+            if (source != PadButton::Count || name == "none") {
+                map[static_cast<std::size_t>(button)] = source;
+            }
         }
-        const std::string name = settings->GetString(key);
-        const PadButton source = PadButtonFromName(name);
-        if (source != PadButton::Count || name == "none") {
-            map[static_cast<std::size_t>(button)] = source;
-        }
+    };
+    apply_scope({});
+    if (scope.port >= 0) {
+        apply_scope({{}, scope.port});
+    }
+    if (!scope.pad_id.empty()) {
+        apply_scope({scope.pad_id, -1});
     }
     return map;
 }
 
-void SaveButton(store::Settings& settings, std::string_view system, int button, PadButton source) {
+ButtonMap LoadButtons(const store::Settings* settings, std::string_view system,
+                      input::PadFamily family, bool by_label) {
+    return LoadButtonsScoped(settings, system, family, by_label, {});
+}
+
+void SaveButtonScoped(store::Settings& settings, std::string_view system, int button, PadButton source,
+                      const ButtonScope& scope) {
     if (button < 0 || button >= GAME_BUTTONS) {
         return;
     }
-    settings.SetString(RemapKey(system, button),
+    settings.SetString(RemapKey(system, button, scope),
                        source == PadButton::Count ? "none" : PadButtonName(source));
 }
 
-void ResetButtons(store::Settings& settings, std::string_view system) {
+void SaveButton(store::Settings& settings, std::string_view system, int button, PadButton source) {
+    SaveButtonScoped(settings, system, button, source, {});
+}
+
+void ResetButtonsScoped(store::Settings& settings, std::string_view system, const ButtonScope& scope) {
     for (int button = 0; button < GAME_BUTTONS; ++button) {
-        settings.Remove(RemapKey(system, button));
+        settings.Remove(RemapKey(system, button, scope));
     }
-    for (int shortcut = 0; shortcut < SHORTCUTS; ++shortcut) {
-        settings.Remove(ShortcutKey(system, shortcut));
+    settings.Remove(DeadzoneKey(system, scope));
+    if (scope.pad_id.empty() && scope.port < 0) {
+        for (int shortcut = 0; shortcut < SHORTCUTS; ++shortcut) {
+            settings.Remove(ShortcutKey(system, shortcut));
+        }
     }
 }
 
-bool HasRemap(const store::Settings& settings, std::string_view system) {
+void ResetButtons(store::Settings& settings, std::string_view system) {
+    ResetButtonsScoped(settings, system, {});
+}
+
+bool HasRemapScoped(const store::Settings& settings, std::string_view system, const ButtonScope& scope) {
     for (int button = 0; button < GAME_BUTTONS; ++button) {
-        if (settings.Has(RemapKey(system, button))) {
+        if (settings.Has(RemapKey(system, button, scope))) {
             return true;
         }
     }
-    for (int shortcut = 0; shortcut < SHORTCUTS; ++shortcut) {
-        if (settings.Has(ShortcutKey(system, shortcut))) {
-            return true;
+    if (settings.Has(DeadzoneKey(system, scope))) {
+        return true;
+    }
+    if (scope.pad_id.empty() && scope.port < 0) {
+        for (int shortcut = 0; shortcut < SHORTCUTS; ++shortcut) {
+            if (settings.Has(ShortcutKey(system, shortcut))) {
+                return true;
+            }
         }
     }
     return false;
+}
+
+bool HasRemap(const store::Settings& settings, std::string_view system) {
+    return HasRemapScoped(settings, system, {});
+}
+
+float LoadDeadzone(const store::Settings* settings, std::string_view system, const ButtonScope& scope) {
+    if (!settings) {
+        return DEFAULT_STICK_DEADZONE;
+    }
+    if (!scope.pad_id.empty()) {
+        const std::string key = DeadzoneKey(system, {scope.pad_id, -1});
+        if (settings->Has(key)) {
+            return std::clamp(static_cast<float>(settings->GetNumber(key, DEFAULT_STICK_DEADZONE)), 0.0f, 0.45f);
+        }
+    }
+    if (scope.port >= 0) {
+        const std::string key = DeadzoneKey(system, {{}, scope.port});
+        if (settings->Has(key)) {
+            return std::clamp(static_cast<float>(settings->GetNumber(key, DEFAULT_STICK_DEADZONE)), 0.0f, 0.45f);
+        }
+    }
+    const std::string key = DeadzoneKey(system, {});
+    if (settings->Has(key)) {
+        return std::clamp(static_cast<float>(settings->GetNumber(key, DEFAULT_STICK_DEADZONE)), 0.0f, 0.45f);
+    }
+    return DEFAULT_STICK_DEADZONE;
+}
+
+void SaveDeadzone(store::Settings& settings, std::string_view system, float deadzone, const ButtonScope& scope) {
+    settings.SetNumber(DeadzoneKey(system, scope), std::clamp(deadzone, 0.0f, 0.45f));
 }
 
 const char* ShortcutName(Shortcut shortcut) {
@@ -207,7 +300,7 @@ void SaveShortcut(store::Settings& settings, std::string_view system, Shortcut s
     }
 }
 
-RetroPad MapPad(const input::PadState& pad, std::string_view system, const ButtonMap& map) {
+RetroPad MapPad(const input::PadState& pad, std::string_view system, const ButtonMap& map, float deadzone) {
     RetroPad out;
     for (int button = 0; button < GAME_BUTTONS; ++button) {
         const PadButton source = map[static_cast<std::size_t>(button)];
@@ -228,10 +321,10 @@ RetroPad MapPad(const input::PadState& pad, std::string_view system, const Butto
         out.buttons |= pad.ly < -PUSHED ? RETRO_UP : 0;
         out.buttons |= pad.ly > PUSHED ? RETRO_DOWN : 0;
     }
-    out.lx = Axis(pad.lx);
-    out.ly = Axis(pad.ly);
-    out.rx = Axis(pad.rx);
-    out.ry = Axis(pad.ry);
+    out.lx = Axis(pad.lx, deadzone);
+    out.ly = Axis(pad.ly, deadzone);
+    out.rx = Axis(pad.rx, deadzone);
+    out.ry = Axis(pad.ry, deadzone);
     return out;
 }
 

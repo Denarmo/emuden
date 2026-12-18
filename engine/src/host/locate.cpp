@@ -58,6 +58,29 @@ int LevelOf(const KnownEngine* engine, const std::filesystem::path& file) {
     return 0;
 }
 
+std::optional<Install> FindByManifestNames(const std::string& system, const std::filesystem::path& data_dir,
+                                           const store::Settings* settings) {
+    if (!settings) {
+        return std::nullopt;
+    }
+    const std::vector<std::string> exes = settings->GetList("engine." + system + ".executables");
+    if (exes.empty()) {
+        return std::nullopt;
+    }
+    for (const char* folder : {"engines", "emulators"}) {
+        const std::filesystem::path root = data_dir / folder / system;
+        for (const std::filesystem::path& dir : {root / "bin", root}) {
+            for (const std::string& exe : exes) {
+                const std::filesystem::path file = dir / PathFromUtf8(exe);
+                if (IsRegularFile(file)) {
+                    return Install{file, "plugin", 2};
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<Install> InFolder(const KnownEngine& engine, const std::filesystem::path& folder,
                                 const char* source) {
     if (folder.empty() || !IsDirectory(folder)) {
@@ -115,6 +138,9 @@ std::optional<Install> Locate(const std::string& system, const std::filesystem::
             return Install{path, "setting", LevelOf(engine, path)};
         }
         return engine ? InFolder(*engine, path, "setting") : std::nullopt;
+    }
+    if (auto manifest_found = FindByManifestNames(EngineName(system), data_dir, settings)) {
+        return manifest_found;
     }
     if (!engine) {
         return std::nullopt;

@@ -79,7 +79,9 @@ Hacks& HacksOf(Library& library);
 
 /// A patch file the user chose, ready to install.
 struct PatchFile {
-    std::filesystem::path patch; // the patch itself (unpacked when it came in a zip)
+    std::filesystem::path patch; // the selected patch (unpacked when it came in a zip)
+    std::vector<std::filesystem::path> patches;     // all patch files found (archive with variants)
+    std::vector<std::string> patch_labels;          // display/relative path of each patch variant
     std::string title;           // from the file name
     patching::PatchInfo info;
     /// The game the patch names by its checksum, when the library has it.
@@ -95,5 +97,7 @@ struct PatchFile {
 /// unpacked to `work_dir`) and looks for its base game. Blocking.
 Result<PatchFile> OpenPatchFile(Library& library, const std::filesystem::path& file,
                                 const std::filesystem::path& work_dir, const Job* cancel = nullptr);
+/// Switches `opened` to another patch variant inside `opened.patches` and re-inspects it.
+Status SelectPatchVariant(Library& library, PatchFile& opened, std::size_t index, const Job* cancel = nullptr);
 
 } // namespace den::library

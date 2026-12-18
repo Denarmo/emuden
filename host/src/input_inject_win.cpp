@@ -104,6 +104,8 @@ using FnTargetFree = void(__stdcall*)(PVigemTarget);
 using FnTargetAdd = std::uint32_t(__stdcall*)(PVigemClient, PVigemTarget);
 using FnTargetRemove = std::uint32_t(__stdcall*)(PVigemClient, PVigemTarget);
 using FnX360Update = std::uint32_t(__stdcall*)(PVigemClient, PVigemTarget, XusbReport);
+using FnX360Notify = void(__stdcall*)(PVigemClient, PVigemTarget, UCHAR, UCHAR, UCHAR, void*);
+using FnX360RegisterNotify = std::uint32_t(__stdcall*)(PVigemClient, PVigemTarget, FnX360Notify, void*);
 
 std::uint16_t MapMoonlightButtonsToXusb(std::uint32_t nv_flags) {
     // Moonlight NV button flags map bit-for-bit on the lower 16 bits for Xbox 360 except minor order;
@@ -199,6 +201,16 @@ struct WinInputInjector::Impl {
     FnTargetAdd fn_target_add = nullptr;
     FnTargetRemove fn_target_remove = nullptr;
     FnX360Update fn_x360_update = nullptr;
+    FnX360RegisterNotify fn_x360_register_notify = nullptr;
+
+    static void __stdcall OnX360Notification(PVigemClient, PVigemTarget, UCHAR large_motor,
+                                             UCHAR small_motor, UCHAR, void* user_data) {
+        auto* self = static_cast<Impl*>(user_data);
+        if (self && self->on_rumble) {
+            self->on_rumble(0, static_cast<std::uint16_t>(large_motor) * 257u,
+                            static_cast<std::uint16_t>(small_motor) * 257u);
+        }
+    }
 
     bool TryOpenDirectViGEmBus() {
         HDEVINFO devs = SetupDiGetClassDevsW(
@@ -284,6 +296,8 @@ struct WinInputInjector::Impl {
         fn_target_add = reinterpret_cast<FnTargetAdd>(GetProcAddress(vigem_dll, "vigem_target_add"));
         fn_target_remove = reinterpret_cast<FnTargetRemove>(GetProcAddress(vigem_dll, "vigem_target_remove"));
         fn_x360_update = reinterpret_cast<FnX360Update>(GetProcAddress(vigem_dll, "vigem_target_x360_update"));
+        fn_x360_register_notify =
+            reinterpret_cast<FnX360RegisterNotify>(GetProcAddress(vigem_dll, "vigem_target_x360_register_notification"));
 
         if (!fn_alloc || !fn_connect || !fn_x360_alloc || !fn_target_add || !fn_x360_update) {
             FreeLibrary(vigem_dll);
@@ -307,6 +321,9 @@ struct WinInputInjector::Impl {
             }
             x360_pad = nullptr;
             return;
+        }
+        if (fn_x360_register_notify) {
+            (void)fn_x360_register_notify(vigem_client, x360_pad, &Impl::OnX360Notification, this);
         }
         log::Info("host", "ViGEmBus virtual Xbox 360 controller attached.");
     }

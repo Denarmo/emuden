@@ -92,6 +92,13 @@ PlayerScreen::~PlayerScreen() {
     AbandonGate();
     StopDisplays();
     if (phase_ == Phase::Running) {
+        if (Svc().player && Svc().library) {
+            const player::Snapshot snapshot = Svc().player->GetSnapshot();
+            if (!snapshot.external && started_unix_ > 0) {
+                Svc().library->RecordPlay(game_.id, started_unix_,
+                                          static_cast<std::int64_t>(pal::NowSeconds() - started_));
+            }
+        }
         Svc().player->Close();
     }
     Svc().input->SetNavFromPads(true);
@@ -265,6 +272,7 @@ void PlayerScreen::Begin(const std::filesystem::path& content, bool resume) {
     aspect_sent_ = 0;
     svc.player->SetAspectOverride(0);
     LoadPicture();
+    RestorePlayers();
     LoadShortcutMap();
     resume_told_ = false;
     svc.input->SetNavFromPads(loading_nav_pads_);

@@ -75,6 +75,7 @@ struct ArtemisUiState {
 struct LocalHostSummary {
     bool running = false;
     bool service_installed = false;
+    std::string host_version;
     std::string gpu_name;
     std::string optimal_summary;
     std::uint16_t http_port = 47989;
@@ -101,6 +102,7 @@ LocalHostSummary ParseLocalHostStatus(std::string_view json_text) {
     };
     s.running = bval(*parsed, "running");
     s.service_installed = bval(*parsed, "service_installed");
+    s.host_version = parsed->String("host_version");
     s.gpu_name = parsed->String("gpu_name");
     s.optimal_summary = parsed->String("optimal_summary");
     s.http_port = static_cast<std::uint16_t>(nval(*parsed, "http_port", 47989));
@@ -384,8 +386,10 @@ public:
             list->Add(std::move(host_heading));
 
             std::vector<ui::RowSpec> host_rows;
+            const std::string ver_suffix =
+                hs.host_version.empty() ? std::string() : (" v" + hs.host_version);
             const std::string state_text =
-                hs.running ? std::format("Running (HTTP {}, LAN ROM {})", hs.http_port, hs.rom_port)
+                hs.running ? std::format("Running{} (HTTP {}, LAN ROM {})", ver_suffix, hs.http_port, hs.rom_port)
                            : (hs.service_installed ? "Service Installed (Starting...)" : "Stopped");
             ui::RowSpec status_row = ValueRow(
                 "artemis.local_host.status", "Background Host Status",
@@ -456,6 +460,27 @@ public:
                     "Registers emuden-host.exe to start automatically on Windows startup with lowest-lag defaults."));
             } else {
                 const std::filesystem::path dir = Svc().data_dir;
+#ifdef DEN_HOST_VERSION
+                const bool host_outdated = !hs.host_version.empty() && hs.host_version != DEN_HOST_VERSION;
+#else
+                const bool host_outdated = false;
+#endif
+                if (host_outdated) {
+                    host_rows.push_back(ActionRow(
+                        "artemis.local_host.update", "Update Host Service",
+                        [dir] {
+                            const std::filesystem::path exe = FindHostExeSibling();
+                            Svc().jobs->Run("artemis.host_update", [exe, dir](Job&) {
+                                std::string mode;
+                                (void)den::host::InstallAndStartHostService(exe, dir, mode);
+                                return Status{};
+                            }, [](Job&) {
+                                Svc().stage->Toast("EmuDEN Host service updated and restarted.", 3.0f);
+                                RefreshLocalHostStatusJob();
+                            });
+                        },
+                        "Reinstalls and restarts the background host service with this build's emuden-host.exe."));
+                }
                 host_rows.push_back(ActionRow(
                     "artemis.local_host.optimize", "Auto-Optimize Host Settings",
                     [dir] {

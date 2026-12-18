@@ -7,7 +7,9 @@
 #include "den/app/pages.h"
 #include "den/app/registry.h"
 #include "den/base/files.h"
+#include "den/base/log.h"
 #include "den/platform/pal.h"
+#include "den/system/diagnostics.h"
 #include "den/system/info.h"
 #include "keyboard.h"
 
@@ -40,6 +42,34 @@ std::vector<ui::RowSpec> SystemRows() {
             rows.push_back(std::move(engine));
         }
     }
+
+    rows.push_back(ToggleRow(
+        "system.verbose_logging", "Verbose logging",
+        [] { return log::MinimumLevel() == log::Level::Debug; },
+        [](bool on) {
+            log::SetMinimumLevel(on ? log::Level::Debug : log::Level::Info);
+            Svc().settings->SetBool("system.verbose_logging", on);
+        }));
+    rows.push_back(ActionRow(
+        "system.export_diagnostics", "Export diagnostics",
+        [] {
+            Svc().jobs->Run(
+                "Export diagnostics",
+                [](Job&) {
+                    const auto res = system::ExportDiagnostics(Svc().data_dir, Svc().settings);
+                    if (!res) {
+                        return res.status();
+                    }
+                    log::Info("system", "exported diagnostics to {}", PathToUtf8(res.value()));
+                    return Status{};
+                },
+                [](Job& job) {
+                    Svc().stage->Toast(
+                        job.State() == JobState::Done ? "Diagnostics zip saved under diagnostics/" : job.Error(),
+                        4.0f);
+                });
+        },
+        "Saves logs and redacted settings as a zip (no ROMs, saves, keys, or tokens)"));
 
     rows.push_back(ActionRow("system.quit", "Close EmuDEN", [] {
         Svc().stage->Confirm("Close EmuDEN?", "The app closes and returns to the system.", "Close",

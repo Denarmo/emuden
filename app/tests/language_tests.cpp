@@ -22,7 +22,9 @@ TEST_CASE("format fields are counted") {
     CHECK(CountFields("{} of {}") == 2);
     CHECK(CountFields("{{literal}} {}") == 1);
     CHECK(CountFields("{") == -1);
-    CHECK(CountFields("{0}") == -1);
+    CHECK(CountFields("{0}") == 1);
+    CHECK(CountFields("{1} before {0}") == 2);
+    CHECK(CountFields("{0} {}") == -1);
     CHECK(CountFields("{:x} {:.1f}") == 2);
     CHECK(CountFields("a }") == -1);
 }

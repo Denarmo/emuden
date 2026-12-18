@@ -363,6 +363,7 @@ Status EngineImpl::ResolveGame(const std::string& game_id, bool use_online) {
                                       ? p.journal_hash.empty() && p.journal_rev.empty()
                                       : entry->second.hash == p.journal_hash && entry->second.rev == p.journal_rev;
         if (!same_journal || Sha256File(p.local).value_or("") != p.local_hash) {
+            log::Warn("sync", "{}: {} changed while waiting for conflict choice; skipped", game_id, p.path);
             fs::remove(p.fetched, ec); // a run sorted it out meanwhile
             continue;
         }
@@ -398,6 +399,53 @@ Status EngineImpl::ResolveGame(const std::string& game_id, bool use_online) {
     log::Info("sync", "{}: {} chosen for {} files", game_id, use_online ? "the online save" : "this device's save",
               list.size());
     return status;
+}
+
+Status EngineImpl::KeepBothGame(const std::string& game_id) {
+    std::vector<PendingConflict> list;
+    {
+        std::lock_guard lock(mutex_);
+        if (const auto found = pending_conflicts_.find(game_id); found != pending_conflicts_.end()) {
+            list = std::move(found->second);
+            pending_conflicts_.erase(found);
+        }
+    }
+    const std::string id = Active();
+    if (list.empty() || id.empty()) {
+        return {};
+    }
+    std::unique_lock<std::timed_mutex> files;
+    if (!LockFiles(files, &stop_)) {
+        return Status::Fail("The app is closing.");
+    }
+    Journal journal(SyncDir(id) / "journal.json");
+    for (const PendingConflict& p : list) {
+        std::error_code ec;
+        const auto entry = journal.entries.find(p.path);
+        const bool same_journal = entry == journal.entries.end()
+                                      ? p.journal_hash.empty() && p.journal_rev.empty()
+                                      : entry->second.hash == p.journal_hash && entry->second.rev == p.journal_rev;
+        if (!same_journal || Sha256File(p.local).value_or("") != p.local_hash) {
+            log::Warn("sync", "{}: {} changed while waiting for conflict choice; skipped", game_id, p.path);
+            fs::remove(p.fetched, ec);
+            continue;
+        }
+        fs::path mine = p.fetched;
+        mine += ".mine";
+        fs::copy_file(p.local, mine, fs::copy_options::overwrite_existing, ec);
+        if (!ec) {
+            KeepLoser(p.path, mine, config_.device, game_id);
+        } else {
+            fs::remove(mine, ec);
+        }
+        KeepLoser(p.path, p.fetched, p.from.empty() ? std::string("another device") : p.from, game_id);
+        journal.entries[p.path] = {p.fetched_hash, p.remote.rev, p.remote.size, Now()};
+        NoteTouched(p.path);
+    }
+    journal.Save();
+    Touch();
+    log::Info("sync", "{}: both saves kept for {} files", game_id, list.size());
+    return {};
 }
 
 Status EngineImpl::SyncGameOnce(const std::string& game_id, const std::atomic<bool>* cancel) {

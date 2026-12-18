@@ -428,6 +428,16 @@ public:
     virtual Result<AudioCapture> SaveAudioCapture(const std::filesystem::path& /*wav*/) {
         return Status::Fail("This player cannot record its sound.");
     }
+    /// Begins recording gameplay video + audio to an MJPEG/PCM AVI clip.
+    virtual Status StartClip() {
+        return Status::Fail("This player cannot record video clips.");
+    }
+    virtual Status StopClip(const std::filesystem::path& /*avi*/) {
+        return Status::Fail("This player cannot record video clips.");
+    }
+    virtual bool IsRecordingClip() const {
+        return false;
+    }
 
     virtual Snapshot GetSnapshot() const = 0;
 

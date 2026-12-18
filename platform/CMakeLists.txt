@@ -58,6 +58,6 @@ else()
         target_link_libraries(den_platform PRIVATE OpenSSL::SSL OpenSSL::Crypto)
         target_compile_definitions(den_platform PRIVATE DEN_HAVE_OPENSSL)
     endif()
-    # dlopen for the web engine (src/linux): never a link dependency on it.
-    target_link_libraries(den_platform PRIVATE ${CMAKE_DL_LIBS})
+    # dlopen for the web engine (src/linux) and FFmpeg video decode: never a link dependency.
+    target_link_libraries(den_platform PRIVATE opus ${CMAKE_DL_LIBS})
 endif()

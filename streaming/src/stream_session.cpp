@@ -1020,6 +1020,7 @@ void StreamSession::Start(const StreamSessionConfig& config) {
             latest_frame_seq_ = 0;
             latest_frame_ready_ = false;
         }
+        on_rumble_ = config.on_rumble;
         SetStatus(StreamState::Connecting, "Connecting to " + config.host.name + "...");
         startup_thread_ = std::thread(&StreamSession::RunSession, this, config);
     }
@@ -1217,11 +1218,13 @@ void StreamSession::RunSession(StreamSessionConfig config) {
         metrics.avg_rtt_ms = std::max(metrics.avg_rtt_ms, bridge_ep.rtt_ms);
     }
     StreamSettings settings = config.settings;
-    if (host.supports_apollo_virtual_display) {
+    if (!host.virtual_display) {
+        settings.virtual_display = false;
+    } else if (host.supports_apollo_virtual_display) {
         settings.virtual_display = true;
     }
     ResolvedStreamProfile profile = SelectOptimalProfile(metrics, caps, settings);
-    if (host.supports_apollo_virtual_display && config.settings.virtual_display) {
+    if (host.supports_apollo_virtual_display && settings.virtual_display) {
         profile.virtual_display = true;
     }
     log::Info("artemis",
@@ -1613,6 +1616,15 @@ void StreamSession::ControlLoop(std::string host_address,
                     cmd_len = 8;
                     if (off + cmd_len <= dg->data.size()) {
                         const std::uint16_t acked_seq = ReadBe16(dg->data, off + 4);
+                        const std::uint16_t ack_sent_time = ReadBe16(dg->data, off + 6);
+                        const std::uint16_t now_ms16 = MonotonicMs16();
+                        const std::uint16_t sample_ms = static_cast<std::uint16_t>(now_ms16 - ack_sent_time);
+                        if (sample_ms > 0 && sample_ms < 2000) {
+                            std::lock_guard lock(state_mu_);
+                            stats_.rtt_ms = stats_.rtt_ms <= 0.0
+                                                ? static_cast<double>(sample_ms)
+                                                : (stats_.rtt_ms * 0.8 + static_cast<double>(sample_ms) * 0.2);
+                        }
                         std::erase_if(pending, [&](const PendingReliable& p) {
                             return p.channel == ch && p.seq == acked_seq;
                         });
@@ -1636,6 +1648,31 @@ void StreamSession::ControlLoop(std::string host_address,
                     }
                     const std::uint16_t dlen = ReadBe16(dg->data, off + 4);
                     cmd_len = 6u + dlen;
+                    if (off + cmd_len <= dg->data.size()) {
+                        const auto enc = std::span<const std::uint8_t>(dg->data).subspan(off + 6, dlen);
+                        if (enc.size() >= 24 && ReadLe16(enc, 0) == 0x0001u) {
+                            const std::uint32_t seq = ReadLe32(enc, 4);
+                            const auto tag = enc.subspan(8, 16);
+                            const auto ct = enc.subspan(24);
+                            std::array<std::uint8_t, 12> iv{};
+                            iv[0] = static_cast<std::uint8_t>(seq & 0xFFu);
+                            iv[1] = static_cast<std::uint8_t>((seq >> 8) & 0xFFu);
+                            iv[2] = static_cast<std::uint8_t>((seq >> 16) & 0xFFu);
+                            iv[3] = static_cast<std::uint8_t>((seq >> 24) & 0xFFu);
+                            iv[10] = 'H';
+                            iv[11] = 'C';
+                            std::vector<std::uint8_t> pt;
+                            if (Aes128GcmDecrypt(ri_key, iv, ct, tag, pt)) {
+                                if (const auto rumble = ParseRumblePacket(pt); rumble && on_rumble_) {
+                                    on_rumble_(rumble->controller_number, rumble->low_freq_motor,
+                                               rumble->high_freq_motor);
+                                }
+                            }
+                        } else if (const auto rumble = ParseRumblePacket(enc); rumble && on_rumble_) {
+                            on_rumble_(rumble->controller_number, rumble->low_freq_motor,
+                                       rumble->high_freq_motor);
+                        }
+                    }
                 } else if (cmd_num == 7 || cmd_num == 9) { // SEND_UNRELIABLE / UNSEQUENCED
                     if (off + 8 > dg->data.size()) {
                         break;
@@ -1873,6 +1910,10 @@ void StreamSession::VideoLoop(std::string host_address,
                 tel.decode_ms = stats_.decode_ms;
                 stats_.frames_dropped = dstats.frames_dropped;
                 stats_.packets_recovered_fec = dstats.packets_recovered_fec;
+                const std::uint64_t total_f = dstats.frames_completed + dstats.frames_dropped;
+                stats_.packet_loss_pct =
+                    total_f > 0 ? (100.0 * static_cast<double>(dstats.frames_dropped) / static_cast<double>(total_f))
+                                : 0.0;
             }
             const auto dec = abr.Update(tel);
             if (dec.request_idr && now - last_idr_req >= 0.25) {
@@ -1976,7 +2017,10 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             stats_.decode_ms = stats_.decode_ms <= 0.0
                                    ? decode_ms
                                    : (stats_.decode_ms * 0.85 + decode_ms * 0.15);
-            stats_.net_to_glass_ms = stats_.rtt_ms * 0.5 + stats_.decode_ms;
+            if (stats_.decoder_backend.empty()) {
+                stats_.decoder_backend = decoder->BackendName();
+            }
+            stats_.net_to_glass_ms = stats_.rtt_ms * 0.5 + (df.host_latency_tenth_ms * 0.1) + stats_.decode_ms;
             if (elapsed >= 1.0) {
                 stats_.presented_fps = static_cast<double>(fps_window_frames) / elapsed;
                 fps_window_start = now;

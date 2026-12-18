@@ -13,6 +13,7 @@
 #include "den/app/pages.h"
 #include "den/app/registry.h"
 #include "den/base/files.h"
+#include "den/library/hack_covers.h"
 
 namespace den::app {
 
@@ -118,10 +119,10 @@ public:
                 PickOptions options;
                 options.title = "Choose a cover";
                 options.files = true;
-                options.extensions = {"png", "jpg", "jpeg"};
+                options.extensions = {"png", "jpg", "jpeg", "webp"};
                 Pick(std::move(options), [id](const std::string& file) { UseCover(id, file); });
             },
-            "A PNG or JPEG on this device"));
+            "A PNG, JPEG or WebP on this device"));
         rows.push_back(ActionRow(
             "find_cover.reset", "Choose automatically",
             [id] {
@@ -180,6 +181,53 @@ std::vector<ui::RowSpec> CoverRows() {
         });
     online.description = "Looks for a hack's own cover by its name; off: the original game's box, tagged";
     rows.push_back(std::move(online));
+    ui::RowSpec collections = ValueRow(
+        "covers.hack_collections", "Hack cover collections",
+        [] {
+            const std::vector<std::string> list =
+                Svc().settings->Has("library.hack_covers.collections")
+                    ? Svc().settings->GetList("library.hack_covers.collections")
+                    : library::DefaultHackCollections();
+            if (list.empty()) {
+                return std::string("None");
+            }
+            std::string joined;
+            for (const std::string& repo : list) {
+                joined += (joined.empty() ? "" : ", ") + repo;
+            }
+            return joined;
+        },
+        [] {
+            ui::TextRequest request;
+            request.title = "Hack cover collections";
+            request.placeholder = "owner/repo, owner/repo";
+            request.max_length = 240;
+            request.allow_empty = true;
+            Svc().stage->AskText(std::move(request), [](const std::string& text) {
+                if (Trim(text).empty()) {
+                    Svc().settings->Remove("library.hack_covers.collections");
+                } else {
+                    std::vector<std::string> repos;
+                    std::size_t at = 0;
+                    while (at <= text.size()) {
+                        const std::size_t comma = text.find(',', at);
+                        std::string item = Trim(text.substr(at, comma - at));
+                        if (!item.empty()) {
+                            repos.push_back(std::move(item));
+                        }
+                        if (comma == std::string::npos) {
+                            break;
+                        }
+                        at = comma + 1;
+                    }
+                    Svc().settings->SetList("library.hack_covers.collections", repos);
+                }
+                Svc().library->Scan();
+                RebuildTop();
+            });
+        });
+    collections.description = "GitHub repositories (owner/repo, comma-separated). Clear to restore default";
+    rows.push_back(std::move(collections));
     rows.push_back(KeyRow("covers.retroachievements", "RetroAchievements web API key", RA_KEY,
                           "Optional: hacks with achievement sets. The key is on your account's settings page"));
     rows.push_back(KeyRow("covers.steamgriddb", "SteamGridDB API key", GRID_KEY,

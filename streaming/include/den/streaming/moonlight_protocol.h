@@ -66,6 +66,8 @@ struct ServerInfo {
     std::string optimal_summary;
     int max_fps = 120;
     bool auto_pair_lan = false;
+    std::string host_version;
+    int protocol_version = 0;
 };
 
 struct PairResponse {

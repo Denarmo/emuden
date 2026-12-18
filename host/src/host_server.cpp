@@ -41,6 +41,7 @@
 #include "den/platform/net.h"
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/reverse_bridge.h"
+#include "den/streaming/stream_session.h"
 
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
@@ -415,6 +416,8 @@ struct HostServer::Impl {
         std::unique_ptr<WinInputInjector> input;
         std::atomic<std::uint64_t> mouse_packets{0};
         std::atomic<std::uint64_t> gamepad_packets{0};
+        std::atomic<std::uint32_t> out_enc_seq{0};
+        std::atomic<std::uint16_t> out_reliable_seq{2};
     };
 
     std::mutex session_mutex;
@@ -640,7 +643,68 @@ struct HostServer::Impl {
             });
         }
 
-        sess->input = std::make_unique<WinInputInjector>();
+        sess->input = std::make_unique<WinInputInjector>(
+            [sess](std::uint16_t controller, std::uint16_t low_freq, std::uint16_t high_freq) {
+                if (!sess || !sess->active.load(std::memory_order_acquire)) {
+                    return;
+                }
+                sockaddr_in dst{};
+                std::uint16_t pid = 1;
+                std::uint8_t osid = 1;
+                SOCKET sock = INVALID_SOCKET;
+                {
+                    std::lock_guard peer_lock(sess->enet_peer_mutex);
+                    if (!sess->peer_connected || sess->enet_sock == INVALID_SOCKET) {
+                        return;
+                    }
+                    dst = sess->peer_addr;
+                    pid = sess->peer_id;
+                    osid = sess->out_session_id;
+                    sock = sess->enet_sock;
+                }
+                // Plaintext control payload: [type=0x0100][len=10][4B zero][ctrl][low][high]
+                std::array<std::uint8_t, 14> pt{};
+                pt[0] = 0x00u;
+                pt[1] = 0x01u;
+                pt[2] = 10u;
+                pt[3] = 0u;
+                pt[8] = static_cast<std::uint8_t>(controller & 0xFFu);
+                pt[9] = static_cast<std::uint8_t>((controller >> 8) & 0xFFu);
+                pt[10] = static_cast<std::uint8_t>(low_freq & 0xFFu);
+                pt[11] = static_cast<std::uint8_t>((low_freq >> 8) & 0xFFu);
+                pt[12] = static_cast<std::uint8_t>(high_freq & 0xFFu);
+                pt[13] = static_cast<std::uint8_t>((high_freq >> 8) & 0xFFu);
+                const std::uint32_t seq = sess->out_enc_seq.fetch_add(1, std::memory_order_relaxed);
+                std::array<std::uint8_t, 12> iv{};
+                iv[0] = static_cast<std::uint8_t>(seq & 0xFFu);
+                iv[1] = static_cast<std::uint8_t>((seq >> 8) & 0xFFu);
+                iv[2] = static_cast<std::uint8_t>((seq >> 16) & 0xFFu);
+                iv[3] = static_cast<std::uint8_t>((seq >> 24) & 0xFFu);
+                iv[10] = 'H';
+                iv[11] = 'C';
+                std::array<std::uint8_t, 16> tag{};
+                std::vector<std::uint8_t> ct;
+                if (!streaming::Aes128GcmEncrypt(sess->ri_key, iv, pt, tag, ct)) {
+                    return;
+                }
+                std::vector<std::uint8_t> enc;
+                enc.reserve(24 + ct.size());
+                const std::uint16_t pay_len = static_cast<std::uint16_t>(20 + ct.size());
+                enc.push_back(0x01u);
+                enc.push_back(0x00u);
+                enc.push_back(static_cast<std::uint8_t>(pay_len & 0xFFu));
+                enc.push_back(static_cast<std::uint8_t>((pay_len >> 8) & 0xFFu));
+                enc.push_back(static_cast<std::uint8_t>(seq & 0xFFu));
+                enc.push_back(static_cast<std::uint8_t>((seq >> 8) & 0xFFu));
+                enc.push_back(static_cast<std::uint8_t>((seq >> 16) & 0xFFu));
+                enc.push_back(static_cast<std::uint8_t>((seq >> 24) & 0xFFu));
+                enc.insert(enc.end(), tag.begin(), tag.end());
+                enc.insert(enc.end(), ct.begin(), ct.end());
+                const std::uint16_t rseq = sess->out_reliable_seq.fetch_add(1, std::memory_order_relaxed);
+                const auto dg = streaming::BuildEnetSendReliablePacket(pid, osid, 0, rseq, MonotonicMs16(), enc);
+                sendto(sock, reinterpret_cast<const char*>(dg.data()), static_cast<int>(dg.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+            });
         sess->input->Initialize();
 
         if (!sess->video) {
@@ -1256,6 +1320,20 @@ struct HostServer::Impl {
         const NetworkEndpoint net = NetworkSnapshot();
         const JsonValue root = JsonObject({
             {"running", JsonBool(!stop_requested.load())},
+            {"host_version", JsonString(
+#ifdef DEN_HOST_VERSION
+                DEN_HOST_VERSION
+#else
+                "0.1.0"
+#endif
+                )},
+            {"protocol_version", JsonNumber(
+#ifdef DEN_HOST_PROTOCOL_VERSION
+                DEN_HOST_PROTOCOL_VERSION
+#else
+                1
+#endif
+                )},
             {"worker_elevated", JsonBool(IsCurrentProcessElevated())},
             {"host_name", JsonString(config.host_name)},
             {"unique_id", JsonString(config.unique_id)},
@@ -1636,6 +1714,16 @@ Status HostServer::Start() {
             p.max_fps = impl_->config.target_fps_cap;
             p.auto_pair_lan =
                 impl_->config.auto_approve_lan_pin && IsSameLanOrPrivateIp(req.client_address, snet.ip_host);
+#ifdef DEN_HOST_VERSION
+            p.host_version = DEN_HOST_VERSION;
+#else
+            p.host_version = "0.1.0";
+#endif
+#ifdef DEN_HOST_PROTOCOL_VERSION
+            p.protocol_version = DEN_HOST_PROTOCOL_VERSION;
+#else
+            p.protocol_version = 1;
+#endif
             {
                 std::lock_guard lock(impl_->session_mutex);
                 if (impl_->session && impl_->session->active.load()) {

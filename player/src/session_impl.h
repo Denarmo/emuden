@@ -11,6 +11,7 @@
 #include <optional>
 
 #include "audio_out.h"
+#include "clip_recorder.h"
 #include "core/core.h"
 #include "den/player/session.h"
 #include "game_files.h"
@@ -95,6 +96,9 @@ public:
         return core_ ? content_path_ : std::filesystem::path();
     }
     Status SaveScreenshot(const std::filesystem::path& png) override;
+    Status StartClip() override;
+    Status StopClip(const std::filesystem::path& avi) override;
+    bool IsRecordingClip() const override;
     void SetTogether(TogetherRequest request) override;
     // session_pacing.cpp
     void SetBfi(const BfiRequest& request) override;
@@ -232,8 +236,16 @@ private:
     int frame_owner_ = -1;          // the screen whose DrawScreen counts the frames
     bool frame_other_seen_ = false;
 
-    // Input: the button map per pad family, with the user's remap.
+    // Input: the button map per pad family, plus cached per-port / per-pad overrides.
+    struct PortBinding {
+        bool valid = false;
+        input::PadFamily family = input::PadFamily::Xbox;
+        std::string guid;
+        ButtonMap map{};
+        float deadzone = DEFAULT_STICK_DEADZONE;
+    };
     std::array<ButtonMap, 4> button_maps_{};
+    std::array<PortBinding, MAX_PORTS> port_bindings_{};
     TouchState touch_{};
     RetroPad last_pad0_{};
     std::uint16_t held_buttons_ = 0; // port 1, for a shortcut
@@ -253,6 +265,7 @@ private:
     double waiting_since_ = -1;
     std::array<std::int16_t, 4> local_axes_{};
     std::uint16_t local_buttons_ = 0;
+    ClipRecorder clip_recorder_;
 };
 
 } // namespace den::player

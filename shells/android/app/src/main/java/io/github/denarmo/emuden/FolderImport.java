@@ -134,8 +134,12 @@ final class FolderImport extends Thread {
             failed++;
             return;
         }
-        if (cancelled || !part.renameTo(out)) {
+        if (cancelled) {
             part.delete();
+        } else if (!part.renameTo(out)) {
+            Log.w(TAG, "not renamed into place: " + out.getName());
+            part.delete();
+            failed++;
         } else {
             copied++;
         }

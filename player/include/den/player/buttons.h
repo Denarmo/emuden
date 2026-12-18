@@ -48,15 +48,34 @@ using ButtonMap = std::array<input::PadButton, GAME_BUTTONS>;
 /// Without a remap. `by_label`: on a console with Nintendo's layout a pad lettered the other
 /// way round (Xbox) presses the game button of the same letter.
 ButtonMap DefaultButtons(std::string_view system, input::PadFamily family, bool by_label);
+/// Scope for button remaps and deadzones: per-pad GUID overrides per-port, which overrides
+/// system-wide settings.
+struct ButtonScope {
+    std::string_view pad_id;
+    int port = -1;
+};
+
+inline constexpr float DEFAULT_STICK_DEADZONE = 0.12f;
+
 /// The default with the user's remap for `system` applied.
 ButtonMap LoadButtons(const store::Settings* settings, std::string_view system,
                       input::PadFamily family, bool by_label);
+/// The default with system, port, and pad-specific remaps applied in order.
+ButtonMap LoadButtonsScoped(const store::Settings* settings, std::string_view system,
+                            input::PadFamily family, bool by_label, const ButtonScope& scope);
 /// Remembers that `source` presses game button `button` on `system`.
 void SaveButton(store::Settings& settings, std::string_view system, int button,
                 input::PadButton source);
-/// Forgets every remap and shortcut of `system`.
+void SaveButtonScoped(store::Settings& settings, std::string_view system, int button,
+                      input::PadButton source, const ButtonScope& scope);
+/// Forgets every remap and shortcut of `system` (or of a specific scope).
 void ResetButtons(store::Settings& settings, std::string_view system);
+void ResetButtonsScoped(store::Settings& settings, std::string_view system, const ButtonScope& scope);
 bool HasRemap(const store::Settings& settings, std::string_view system);
+bool HasRemapScoped(const store::Settings& settings, std::string_view system, const ButtonScope& scope);
+/// Stick deadzone in 0..0.45 for `system` and `scope` (falls back port -> system -> 0.12).
+float LoadDeadzone(const store::Settings* settings, std::string_view system, const ButtonScope& scope = {});
+void SaveDeadzone(store::Settings& settings, std::string_view system, float deadzone, const ButtonScope& scope = {});
 
 /// What a pad button can do in a game besides pressing a game button.
 enum class Shortcut {
@@ -69,6 +88,8 @@ enum class Shortcut {
     SwapScreens,
     FrameRate,
     Microphone, // held: the core's microphone button (Session::MicrophoneButton)
+    Screenshot,
+    RecordClip,
     Count
 };
 inline constexpr int SHORTCUTS = static_cast<int>(Shortcut::Count);

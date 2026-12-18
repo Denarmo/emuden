@@ -23,7 +23,8 @@ bool NintendoLayout(std::string_view system);
 
 /// Buttons through `map`; triggers count as L2 and R2 when pulled; on consoles without a
 /// stick the left stick is the D-pad too.
-RetroPad MapPad(const input::PadState& pad, std::string_view system, const ButtonMap& map);
+RetroPad MapPad(const input::PadState& pad, std::string_view system, const ButtonMap& map,
+                float deadzone = DEFAULT_STICK_DEADZONE);
 /// With the default map (see DefaultButtons).
 RetroPad MapPad(const input::PadState& pad, std::string_view system, bool by_label);
 

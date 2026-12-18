@@ -21,56 +21,55 @@ std::string ExtensionOf(const fs::path& file) {
     return extension.empty() ? extension : extension.substr(1);
 }
 
-// The patch a zip or 7z archive holds, unpacked to `work_dir`.
-Result<fs::path> PatchInZip(const fs::path& archive, const fs::path& work_dir, const Job* cancel) {
+// All patch files a zip or 7z archive holds, unpacked to `work_dir` preserving subpaths.
+Result<std::vector<std::pair<fs::path, std::string>>> PatchesInZip(const fs::path& archive, const fs::path& work_dir,
+                                                                   const Job* cancel) {
     const auto members = ListArchive(archive);
     if (!members) {
         return Status::Fail("Cannot read " + PathToUtf8(archive.filename()));
     }
+    std::vector<const ZipEntry*> candidates;
     for (const ZipEntry& member : *members) {
         const fs::path inside = PathFromUtf8(member.name);
         if (!patching::IsPatchExtension(ExtensionOf(inside)) || !IsSafeRelativePath(member.name) ||
             !CanExtractArchiveEntry(member)) {
             continue;
         }
+        candidates.push_back(&member);
+    }
+    if (candidates.empty()) {
+        return Status::Fail("There is no patch file (IPS, UPS, BPS, APS, PPF, xdelta) in " +
+                            PathToUtf8(archive.filename()));
+    }
+    const bool keep_subdirs = candidates.size() > 1;
+    std::vector<std::pair<fs::path, std::string>> found;
+    for (const ZipEntry* member : candidates) {
+        const fs::path inside = PathFromUtf8(member->name);
+        const fs::path patch = keep_subdirs ? (work_dir / inside) : (work_dir / inside.filename());
         std::error_code ec;
-        fs::create_directories(work_dir, ec);
-        const fs::path patch = work_dir / inside.filename();
-        const Status unpacked = ExtractArchiveEntry(archive, member, patch, [cancel] {
+        fs::create_directories(patch.parent_path(), ec);
+        const Status unpacked = ExtractArchiveEntry(archive, *member, patch, [cancel] {
             return cancel != nullptr && cancel->CancelRequested();
         });
         if (!unpacked) {
             return unpacked;
         }
-        return patch;
+        found.emplace_back(patch, member->name);
     }
-    return Status::Fail("There is no patch file (IPS, UPS, BPS, APS, PPF, xdelta) in " +
-                        PathToUtf8(archive.filename()));
+    return found;
 }
 
-} // namespace
-
-Result<PatchFile> OpenPatchFile(Library& library, const fs::path& file, const fs::path& work_dir,
-                                const Job* cancel) {
-    PatchFile opened;
-    opened.patch = file;
-    if (const std::string extension = ExtensionOf(file); extension == "rar") {
-        return Status::Fail(PathToUtf8(file.filename()) +
-                            " is a rar archive, which EmuDEN does not open: unpack it and choose the "
-                            "patch file");
-    } else if (IsArchiveExtension(extension)) {
-        auto inside = PatchInZip(file, work_dir, cancel);
-        if (!inside) {
-            return inside.status();
-        }
-        opened.patch = inside.take();
-    }
-    auto info = patching::Inspect(opened.patch);
+Status InspectVariant(Library& library, PatchFile& opened, const fs::path& patch, const Job* cancel) {
+    auto info = patching::Inspect(patch);
     if (!info) {
         return info.status();
     }
+    opened.patch = patch;
     opened.info = info.take();
-    opened.title = Trim(PathToUtf8(opened.patch.stem()));
+    opened.title = Trim(PathToUtf8(patch.stem()));
+    opened.base.reset();
+    opened.choices.clear();
+    opened.missing.clear();
 
     if (opened.info.source_crc32) {
         // The patch names its game.
@@ -84,7 +83,7 @@ Result<PatchFile> OpenPatchFile(Library& library, const fs::path& file, const fs
                              " that is not in your library. Add your own copy of that game, then choose "
                              "the patch again.";
         }
-        return opened;
+        return {};
     }
     // It does not: the user chooses, among the games of the right size when the patch says it.
     for (Entry& entry : library.Entries()) {
@@ -106,7 +105,42 @@ Result<PatchFile> OpenPatchFile(Library& library, const fs::path& file, const fs
                                    " bytes, and none in your library has that size."
                              : "There is no game in your library to patch yet.";
     }
+    return {};
+}
+
+} // namespace
+
+Result<PatchFile> OpenPatchFile(Library& library, const fs::path& file, const fs::path& work_dir,
+                                const Job* cancel) {
+    PatchFile opened;
+    if (const std::string extension = ExtensionOf(file); extension == "rar") {
+        return Status::Fail(PathToUtf8(file.filename()) +
+                            " is a rar archive, which EmuDEN does not open: unpack it and choose the "
+                            "patch file");
+    } else if (IsArchiveExtension(extension)) {
+        auto inside = PatchesInZip(file, work_dir, cancel);
+        if (!inside) {
+            return inside.status();
+        }
+        for (const auto& [path, label] : *inside) {
+            opened.patches.push_back(path);
+            opened.patch_labels.push_back(label);
+        }
+    } else {
+        opened.patches.push_back(file);
+        opened.patch_labels.push_back(PathToUtf8(file.filename()));
+    }
+    if (const Status inspected = InspectVariant(library, opened, opened.patches.front(), cancel); !inspected) {
+        return inspected;
+    }
     return opened;
+}
+
+Status SelectPatchVariant(Library& library, PatchFile& opened, std::size_t index, const Job* cancel) {
+    if (index >= opened.patches.size()) {
+        return Status::Fail("That patch variant is not available.");
+    }
+    return InspectVariant(library, opened, opened.patches[index], cancel);
 }
 
 } // namespace den::library

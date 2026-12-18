@@ -12,6 +12,7 @@
 #include "den/gfx/images.h"
 #include "den/input/input.h"
 #include "den/ui/scroller.h"
+#include "den/ui/semantic.h"
 #include "den/ui/theme.h"
 
 namespace den::ui {
@@ -71,6 +72,9 @@ public:
     // Style: plain fields, set them and the next frame shows it.
     std::string id;    // for automation and lookups
     std::string label; // what the automation endpoint reports for the focused node
+    Role role = Role::Container;
+    std::string role_value;
+    std::string role_hint;
     Axis axis = Axis::Column;
     float gap = 0;
     float pad_left = 0, pad_top = 0, pad_right = 0, pad_bottom = 0;

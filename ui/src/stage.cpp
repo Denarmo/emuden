@@ -492,4 +492,62 @@ std::string Stage::StateJson() const {
     return WriteJson(JsonObject(std::move(members)));
 }
 
+namespace {
+AnnounceCallback& GlobalAnnounce() {
+    static AnnounceCallback cb;
+    return cb;
+}
+} // namespace
+
+void SetAnnounceCallback(AnnounceCallback cb) {
+    GlobalAnnounce() = std::move(cb);
+}
+
+void Announce(const std::string& text) {
+    if (auto& cb = GlobalAnnounce(); cb && !text.empty()) {
+        cb(text);
+    }
+}
+
+std::string Stage::SemanticTreeJson() const {
+    const auto to_json = [&](const auto& self, const Node& node) -> JsonValue {
+        std::vector<JsonValue> kids;
+        for (const auto& child : node.Children()) {
+            if (child && child->visible) {
+                kids.push_back(self(self, *child));
+            }
+        }
+        Role role = node.role;
+        if (role == Role::Container && node.focusable) {
+            role = Role::Button;
+        }
+        return JsonObject({
+            {"id", JsonString(node.id)},
+            {"role", JsonString(RoleName(role))},
+            {"label", JsonString(node.label)},
+            {"value", JsonString(node.role_value)},
+            {"hint", JsonString(node.role_hint)},
+            {"focused", JsonBool(node.focused)},
+            {"focusable", JsonBool(node.focusable)},
+            {"x", JsonNumber(static_cast<double>(node.rect.x))},
+            {"y", JsonNumber(static_cast<double>(node.rect.y))},
+            {"w", JsonNumber(static_cast<double>(node.rect.w))},
+            {"h", JsonNumber(static_cast<double>(node.rect.h))},
+            {"children", JsonArray(std::move(kids))},
+        });
+    };
+    const Page* page = Top();
+    JsonValue members = JsonObject({
+        {"route", JsonString(page ? page->Route() : "")},
+        {"root", page ? to_json(to_json, const_cast<Page*>(page)->Root()) : JsonObject()},
+    });
+    if (impl_->dialog) {
+        members.members.emplace_back("dialog", JsonObject({
+                                                   {"role", JsonString(RoleName(Role::Dialog))},
+                                                   {"title", JsonString(impl_->dialog->title)},
+                                               }));
+    }
+    return WriteJson(members);
+}
+
 } // namespace den::ui

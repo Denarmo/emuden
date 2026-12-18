@@ -230,6 +230,8 @@ std::string BuildServerInfoXml(const ServerInfoParams& p) {
         "  <EmuDENOptimalSummary>{}</EmuDENOptimalSummary>\n"
         "  <EmuDENMaxFps>{}</EmuDENMaxFps>\n"
         "  <EmuDENAutoPairLan>{}</EmuDENAutoPairLan>\n"
+        "  <EmuDENVersion>{}</EmuDENVersion>\n"
+        "  <EmuDENProtocolVersion>{}</EmuDENProtocolVersion>\n"
         "</root>\n",
         XmlEsc(p.hostname),
         XmlEsc(p.unique_id),
@@ -250,7 +252,9 @@ std::string BuildServerInfoXml(const ServerInfoParams& p) {
         XmlEsc(p.gpu_name),
         XmlEsc(p.optimal_summary),
         p.max_fps,
-        p.auto_pair_lan ? 1 : 0);
+        p.auto_pair_lan ? 1 : 0,
+        XmlEsc(p.host_version),
+        p.protocol_version);
 }
 
 std::map<std::string, std::string> ParseQueryString(std::string_view query) {

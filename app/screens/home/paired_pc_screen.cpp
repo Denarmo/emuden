@@ -267,6 +267,35 @@ streaming::StreamSettings ReadConsoleStreamSettings() {
     return cfg;
 }
 
+streaming::StreamSettings ReadConsoleStreamSettingsForHost(const std::string& host_id) {
+    streaming::StreamSettings cfg = ReadConsoleStreamSettings();
+    store::Settings* s = Svc().settings;
+    if (!s || host_id.empty()) {
+        return cfg;
+    }
+    const std::string prefix = "streaming.host." + host_id + ".";
+    if (s->Has(prefix + "preset")) {
+        const std::string preset = s->GetString(prefix + "preset");
+        if (preset == "ultra") {
+            cfg.auto_quality = false;
+            cfg.quality_preset = streaming::QualityPreset::UltraLan;
+            cfg.frame_pacing = streaming::FramePacingMode::Smooth;
+            cfg.bitrate_kbps = 60000;
+        } else if (preset == "low_latency") {
+            cfg.auto_quality = false;
+            cfg.quality_preset = streaming::QualityPreset::LowLatency;
+            cfg.frame_pacing = streaming::FramePacingMode::WarpLowLatency;
+            cfg.bitrate_kbps = 20000;
+        } else if (preset == "balanced") {
+            cfg.auto_quality = true;
+            cfg.quality_preset = streaming::QualityPreset::Balanced;
+            cfg.frame_pacing = streaming::FramePacingMode::Balanced;
+            cfg.bitrate_kbps = 0;
+        }
+    }
+    return cfg;
+}
+
 void ApplyRecommendedSettings(const streaming::ResolvedStreamProfile& profile) {
     store::Settings* s = Svc().settings;
     if (!s) {
@@ -489,6 +518,28 @@ void BuildPairedPcTabContent(
             [] { Svc().stage->Push("console", {{"system", "pcstream"}}); });
     add_btn("paired_pc.unpair." + host.id, Tr("artemis.unpair"),
             [host, on_unpaired] { UnpairSavedHost(host, on_unpaired); });
+
+    ui::Node* presets = parent->Add(ui::MakeShelf(8));
+    presets->id = "paired_pc.presets." + host.id;
+    presets->SetPadding(6, 2);
+    const std::string active_preset =
+        Svc().settings ? Svc().settings->GetString("streaming.host." + host.id + ".preset", "balanced")
+                       : "balanced";
+    auto add_preset = [&](const char* key, const char* label) {
+        const std::string text = (active_preset == key) ? (std::string("\xE2\x97\x8F ") + label) : label;
+        auto* btn = presets->Emplace<ui::Button>(text, [hid = host.id, k = std::string(key), lbl = std::string(label)] {
+            if (Svc().settings) {
+                Svc().settings->SetString("streaming.host." + hid + ".preset", k);
+            }
+            Svc().stage->Toast("Preset set to " + lbl + " for this PC.", 2.5f);
+            RebuildTop();
+        });
+        btn->id = std::format("paired_pc.preset.{}.{}", host.id, key);
+        btn->height = 34;
+    };
+    add_preset("ultra", "Ultra LAN");
+    add_preset("balanced", "Balanced");
+    add_preset("low_latency", "Low Latency");
 
     std::vector<streaming::RemoteApp> apps = host.apps;
     if (apps.empty()) {

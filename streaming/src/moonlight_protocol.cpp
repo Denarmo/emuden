@@ -737,6 +737,8 @@ Result<ServerInfo> ParseServerInfoXml(std::string_view xml) {
     info.optimal_summary = XmlTagText(xml, "EmuDENOptimalSummary");
     info.max_fps = std::clamp(ParseInt(XmlTagText(xml, "EmuDENMaxFps"), 120), 30, 240);
     info.auto_pair_lan = xml_bool(XmlTagText(xml, "EmuDENAutoPairLan"));
+    info.host_version = XmlTagText(xml, "EmuDENVersion");
+    info.protocol_version = ParseInt(XmlTagText(xml, "EmuDENProtocolVersion"), 0);
     if (info.is_emuden_host) {
         info.supports_apollo_virtual_display = info.supports_apollo_virtual_display || info.virtual_display_capable;
     }

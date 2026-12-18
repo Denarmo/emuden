@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "den/base/files.h"
+#include "den/base/hash.h"
 #include "den/base/json.h"
 #include "den/base/log.h"
 #include "den/library/library.h"
@@ -160,14 +161,30 @@ void EngineImpl::SaveConflicts() const {
     WriteFileAtomic(config_.data_dir / "sync" / "conflicts.json", WriteJson(list));
 }
 
-// The loser keeps the remote file's name with ".conflict-<device>-<yyyymmdd-hhmmss>".
-void EngineImpl::KeepLoser(const std::string& path, const fs::path& copy, const std::string& from,
+// The loser keeps the remote file's name with ".conflict-<device>-<yyyymmdd-hhmmss>" (plus -2, -3... on collision).
+bool EngineImpl::KeepLoser(const std::string& path, const fs::path& copy, const std::string& from,
                            const std::string& game_id) {
+    const std::string copy_hash = Sha256File(copy).value_or("");
+    {
+        std::lock_guard lock(mutex_);
+        if (!copy_hash.empty()) {
+            for (const Conflict& existing : conflicts_) {
+                if (existing.path == path && Sha256File(existing.file).value_or("") == copy_hash) {
+                    std::error_code rm_ec;
+                    fs::remove(copy, rm_ec);
+                    return false;
+                }
+            }
+        }
+    }
     const std::int64_t now = Now();
     const std::string device = SafeFileName(from.empty() ? "device" : from);
-    fs::path kept = config_.data_dir / "sync" / "conflicts" / PathFromUtf8(path);
-    kept += ".conflict-" + device + "-" + Stamp(now);
+    const std::string base_name = path + ".conflict-" + device + "-" + Stamp(now);
+    fs::path kept = config_.data_dir / "sync" / "conflicts" / PathFromUtf8(base_name);
     std::error_code ec;
+    for (int suffix = 2; fs::exists(kept, ec) && suffix < 1000; ++suffix) {
+        kept = config_.data_dir / "sync" / "conflicts" / PathFromUtf8(base_name + "-" + std::to_string(suffix));
+    }
     fs::create_directories(kept.parent_path(), ec);
     fs::rename(copy, kept, ec);
     if (ec) {
@@ -178,6 +195,7 @@ void EngineImpl::KeepLoser(const std::string& path, const fs::path& copy, const 
     conflicts_.push_back({path, kept, from, now, game_id});
     SaveConflicts();
     ++revision_;
+    return true;
 }
 
 std::vector<Conflict> EngineImpl::Conflicts() const {
@@ -185,14 +203,16 @@ std::vector<Conflict> EngineImpl::Conflicts() const {
     return conflicts_;
 }
 
-Status EngineImpl::UseConflict(std::size_t index) {
+Status EngineImpl::UseConflictFile(const fs::path& file) {
     Conflict conflict;
     {
         std::lock_guard lock(mutex_);
-        if (index >= conflicts_.size()) {
+        const auto found = std::find_if(conflicts_.begin(), conflicts_.end(),
+                                        [&](const Conflict& c) { return c.file == file; });
+        if (found == conflicts_.end()) {
             return Status::Fail("That conflict is gone.");
         }
-        conflict = conflicts_[index];
+        conflict = *found;
         if (!conflict.game_id.empty() && conflict.game_id == running_game_) {
             return Status::Fail("Close the game first.");
         }
@@ -230,6 +250,7 @@ Status EngineImpl::UseConflict(std::size_t index) {
         fs::copy_file(conflict.file, part, fs::copy_options::overwrite_existing, ec);
         fs::rename(part, target->file, ec);
         if (ec) {
+            fs::remove(part, ec);
             return Status::Fail("The file could not be replaced.");
         }
         SetFileTime(target->file, Now()); // newer than the remote one: it goes up next
@@ -237,9 +258,9 @@ Status EngineImpl::UseConflict(std::size_t index) {
     fs::remove(conflict.file, ec);
     {
         std::lock_guard lock(mutex_);
-        // By its file: the list may have changed while the run lock was awaited.
         std::erase_if(conflicts_, [&](const Conflict& c) { return c.file == conflict.file; });
         SaveConflicts();
+        ++revision_;
     }
     if (fs::is_regular_file(swap, ec)) {
         KeepLoser(conflict.path, swap, config_.device, conflict.game_id);
@@ -248,15 +269,41 @@ Status EngineImpl::UseConflict(std::size_t index) {
     return {};
 }
 
-void EngineImpl::DismissConflict(std::size_t index) {
+Status EngineImpl::UseConflict(std::size_t index) {
+    fs::path file;
+    {
+        std::lock_guard lock(mutex_);
+        if (index >= conflicts_.size()) {
+            return Status::Fail("That conflict is gone.");
+        }
+        file = conflicts_[index].file;
+    }
+    return UseConflictFile(file);
+}
+
+void EngineImpl::DismissConflictFile(const fs::path& file) {
     std::lock_guard lock(mutex_);
-    if (index < conflicts_.size()) {
+    const auto found = std::find_if(conflicts_.begin(), conflicts_.end(),
+                                    [&](const Conflict& c) { return c.file == file; });
+    if (found != conflicts_.end()) {
         std::error_code ec;
-        fs::remove(conflicts_[index].file, ec);
-        conflicts_.erase(conflicts_.begin() + static_cast<std::ptrdiff_t>(index));
+        fs::remove(found->file, ec);
+        conflicts_.erase(found);
         SaveConflicts();
         ++revision_;
     }
+}
+
+void EngineImpl::DismissConflict(std::size_t index) {
+    fs::path file;
+    {
+        std::lock_guard lock(mutex_);
+        if (index >= conflicts_.size()) {
+            return;
+        }
+        file = conflicts_[index].file;
+    }
+    DismissConflictFile(file);
 }
 
 SyncState EngineImpl::State() const {

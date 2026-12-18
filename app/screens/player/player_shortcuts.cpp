@@ -6,6 +6,8 @@
 // thing: giving it a shortcut takes it away from the game.
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <format>
 
 #include "den/app/strings.h"
@@ -24,8 +26,22 @@ using input::PadFamily;
 using player::Shortcut;
 
 constexpr float ROW_HEIGHT = 48;
+constexpr int MAX_PORTS = 4;
 constexpr float TRIGGER_PRESSED = 0.35f;
 constexpr int QUICK_SLOT = 0;
+
+std::string SafeCaptureName(std::string_view name) {
+    std::string out;
+    out.reserve(name.size());
+    for (char c : name) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == ' ') {
+            out.push_back(c);
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out.empty() ? "capture" : out;
+}
 
 // The game buttons a console has when its plugin names none.
 constexpr const char* DEFAULT_BUTTONS[] = {"a", "b", "x", "y", "l", "r", "start", "select"};
@@ -57,6 +73,10 @@ std::string ShortcutLabel(Shortcut shortcut) {
         return "Frame rate";
     case Shortcut::Microphone:
         return "Microphone (hold)";
+    case Shortcut::Screenshot:
+        return "Save screenshot";
+    case Shortcut::RecordClip:
+        return "Record clip";
     default:
         return {};
     }
@@ -124,8 +144,38 @@ std::vector<Shortcut> PlayerScreen::ShortcutsHere() const {
     if (Svc().player->MicrophoneButton() >= 0) {
         here.push_back(Shortcut::Microphone);
     }
+    here.push_back(Shortcut::Screenshot);
+    here.push_back(Shortcut::RecordClip);
     here.push_back(Shortcut::FrameRate);
     return here;
+}
+
+player::ButtonScope PlayerScreen::ActiveButtonScope() const {
+    if (button_scope_ >= 1 && button_scope_ <= MAX_PORTS) {
+        return {{}, button_scope_ - 1};
+    }
+    const int pad_idx = button_scope_ - (MAX_PORTS + 1);
+    if (pad_idx >= 0 && pad_idx < Svc().input->PadCount()) {
+        const input::PadState& pad = Svc().input->Pad(pad_idx);
+        if (!pad.guid.empty()) {
+            return {pad.guid, -1};
+        }
+    }
+    return {};
+}
+
+std::string PlayerScreen::ButtonScopeLabel() const {
+    if (button_scope_ >= 1 && button_scope_ <= MAX_PORTS) {
+        return TrF("Player {}", button_scope_);
+    }
+    const int pad_idx = button_scope_ - (MAX_PORTS + 1);
+    if (pad_idx >= 0 && pad_idx < Svc().input->PadCount()) {
+        const input::PadState& pad = Svc().input->Pad(pad_idx);
+        if (!pad.guid.empty()) {
+            return pad.name.empty() ? std::string("Controller") : pad.name;
+        }
+    }
+    return "All controllers";
 }
 
 std::string PlayerScreen::ControlText(PadButton control) const {
@@ -134,8 +184,9 @@ std::string PlayerScreen::ControlText(PadButton control) const {
             return ShortcutLabel(static_cast<Shortcut>(i));
         }
     }
-    const player::ButtonMap map = player::LoadButtons(Svc().settings, game_.system, PadFamilyShown(),
-                                                      Svc().settings->GetBool("player.pad_by_label", true));
+    const player::ButtonMap map = player::LoadButtonsScoped(
+        Svc().settings, game_.system, PadFamilyShown(),
+        Svc().settings->GetBool("player.pad_by_label", true), ActiveButtonScope());
     std::string text;
     const auto buttons = GameButtons(console_);
     const int mic = Svc().player->MicrophoneButton();
@@ -156,6 +207,57 @@ std::string PlayerScreen::ControlText(PadButton control) const {
 
 void PlayerScreen::BuildButtons(ui::Node* list) {
     const PadFamily family = PadFamilyShown();
+    const player::ButtonScope scope = ActiveButtonScope();
+    std::vector<std::string> scope_labels{"All controllers"};
+    std::vector<int> scope_values{0};
+    for (int port = 0; port < MAX_PORTS; ++port) {
+        scope_labels.push_back(TrF("Player {}", port + 1));
+        scope_values.push_back(port + 1);
+    }
+    for (int i = 0; i < Svc().input->PadCount(); ++i) {
+        const input::PadState& pad = Svc().input->Pad(i);
+        if (!pad.guid.empty()) {
+            scope_labels.push_back(pad.name.empty() ? TrF("Pad {}", i + 1) : pad.name);
+            scope_values.push_back(MAX_PORTS + 1 + i);
+        }
+    }
+    std::vector<ui::RowSpec> top_rows;
+    top_rows.push_back(ChoiceRow(
+        "buttons.scope", "Map for", scope_labels,
+        [this, scope_values] {
+            const auto it = std::find(scope_values.begin(), scope_values.end(), button_scope_);
+            return it == scope_values.end() ? 0 : static_cast<int>(it - scope_values.begin());
+        },
+        [this, scope_values](int index) {
+            if (index >= 0 && static_cast<std::size_t>(index) < scope_values.size()) {
+                button_scope_ = scope_values[static_cast<std::size_t>(index)];
+                Rebuild();
+            }
+        }));
+    static constexpr std::array<float, 8> DEADZONES = {0.0f, 0.05f, 0.10f, 0.12f, 0.15f, 0.20f, 0.25f, 0.30f};
+    const std::vector<std::string> dz_labels{"0%", "5%", "10%", "12%", "15%", "20%", "25%", "30%"};
+    top_rows.push_back(ChoiceRow(
+        "buttons.deadzone", "Stick deadzone", dz_labels,
+        [this, scope] {
+            const float current = player::LoadDeadzone(Svc().settings, game_.system, scope);
+            int best = 3;
+            float best_diff = 1.0f;
+            for (std::size_t i = 0; i < DEADZONES.size(); ++i) {
+                const float diff = std::fabs(DEADZONES[i] - current);
+                if (diff < best_diff) {
+                    best_diff = diff;
+                    best = static_cast<int>(i);
+                }
+            }
+            return best;
+        },
+        [this, scope](int index) {
+            if (index >= 0 && static_cast<std::size_t>(index) < DEADZONES.size()) {
+                player::SaveDeadzone(*Svc().settings, game_.system, DEADZONES[static_cast<std::size_t>(index)], scope);
+                Svc().player->ReloadButtons();
+            }
+        }));
+    AddRows(list, std::move(top_rows), ROW_HEIGHT);
     for (const PadButton control : CONTROLS) {
         if (PadButtonText(family, control).empty()) {
             continue; // a keyboard has no such key
@@ -168,9 +270,9 @@ void PlayerScreen::BuildButtons(ui::Node* list) {
         };
     }
     std::vector<ui::RowSpec> rows;
-    if (player::HasRemap(*Svc().settings, game_.system)) {
-        rows.push_back(ActionRow("buttons.reset", "Default buttons", [this] {
-            player::ResetButtons(*Svc().settings, game_.system);
+    if (player::HasRemapScoped(*Svc().settings, game_.system, scope)) {
+        rows.push_back(ActionRow("buttons.reset", "Default buttons", [this, scope] {
+            player::ResetButtonsScoped(*Svc().settings, game_.system, scope);
             Svc().player->ReloadButtons();
             LoadShortcutMap();
             Rebuild();
@@ -218,21 +320,24 @@ void PlayerScreen::BuildButtonPick(ui::Node* list) {
 
 void PlayerScreen::Assign(PadButton control, int game_button, Shortcut shortcut) {
     store::Settings& settings = *Svc().settings;
-    const player::ButtonMap map = player::LoadButtons(&settings, game_.system, PadFamilyShown(),
-                                                      settings.GetBool("player.pad_by_label", true));
+    const player::ButtonScope scope = ActiveButtonScope();
+    const player::ButtonMap map = player::LoadButtonsScoped(&settings, game_.system, PadFamilyShown(),
+                                                            settings.GetBool("player.pad_by_label", true), scope);
     // What the control did before goes.
     for (int i = 0; i < player::GAME_BUTTONS; ++i) {
         if (map[static_cast<std::size_t>(i)] == control && i != game_button) {
-            player::SaveButton(settings, game_.system, i, PadButton::Count);
+            player::SaveButtonScoped(settings, game_.system, i, PadButton::Count, scope);
         }
     }
-    for (int i = 0; i < player::SHORTCUTS; ++i) {
-        if (shortcuts_[static_cast<std::size_t>(i)] == control) {
-            player::SaveShortcut(settings, game_.system, static_cast<Shortcut>(i), PadButton::Count);
+    if (scope.pad_id.empty() && scope.port < 0) {
+        for (int i = 0; i < player::SHORTCUTS; ++i) {
+            if (shortcuts_[static_cast<std::size_t>(i)] == control) {
+                player::SaveShortcut(settings, game_.system, static_cast<Shortcut>(i), PadButton::Count);
+            }
         }
     }
     if (game_button >= 0) {
-        player::SaveButton(settings, game_.system, game_button, control);
+        player::SaveButtonScoped(settings, game_.system, game_button, control, scope);
     } else if (shortcut != Shortcut::Count) {
         player::SaveShortcut(settings, game_.system, shortcut, control);
     }
@@ -326,6 +431,32 @@ void PlayerScreen::RunShortcut(Shortcut shortcut) {
     case Shortcut::FrameRate:
         SetFpsMode((fps_mode_ + 1) % FPS_MODES);
         break;
+    case Shortcut::Screenshot: {
+        const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+        const std::filesystem::path png =
+            Svc().data_dir / "captures" / (SafeCaptureName(game_.name) + "-" + std::to_string(stamp) + ".png");
+        const Status saved = Svc().player->SaveScreenshot(png);
+        GetStage().Toast(saved ? "Screenshot saved" : (saved.error.empty() ? "Screenshot failed" : saved.error),
+                         3.0f);
+        break;
+    }
+    case Shortcut::RecordClip: {
+        if (Svc().player->IsRecordingClip()) {
+            const auto stamp = std::chrono::duration_cast<std::chrono::seconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
+            const std::filesystem::path avi =
+                Svc().data_dir / "captures" / (SafeCaptureName(game_.name) + "-" + std::to_string(stamp) + ".avi");
+            const Status saved = Svc().player->StopClip(avi);
+            GetStage().Toast(saved ? "Clip saved" : (saved.error.empty() ? "Clip save failed" : saved.error), 3.5f);
+        } else {
+            const Status started = Svc().player->StartClip();
+            GetStage().Toast(started ? "Recording clip..." : started.error, 2.5f);
+        }
+        break;
+    }
     default:
         break;
     }

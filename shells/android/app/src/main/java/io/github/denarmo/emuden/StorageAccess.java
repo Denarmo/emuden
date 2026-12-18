@@ -8,18 +8,21 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
+import android.provider.DocumentsContract;
 import android.provider.Settings;
 import android.system.Os;
 import android.util.Log;
 import android.widget.Toast;
 
 import java.io.File;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.Set;
 
@@ -33,6 +36,9 @@ final class StorageAccess {
     private static final String TAG = "EmuDEN";
     static final int REQUEST_FOLDER = 0x4401;
     private static final int REQUEST_LEGACY = 0x4402;
+    private static final String PREFS = "emuden_storage";
+    private static final String KEY_LINKED = "linked_folders";
+    private static final String EXTERNAL_DOC_AUTHORITY = "com.android.externalstorage.documents";
 
     private final Activity activity;
     private boolean sentToSettings;
@@ -102,8 +108,18 @@ final class StorageAccess {
             }
         }
         StorageAccess access = new StorageAccess(activity);
-        if (!access.allFiles() && access.hasImports()) {
+        if (access.hasImports()) {
             roots.add(access.importRoot().getAbsolutePath());
+        }
+        SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        Set<String> linked = prefs.getStringSet(KEY_LINKED, null);
+        if (linked != null) {
+            for (String path : linked) {
+                File dir = new File(path);
+                if (dir.isDirectory() && dir.canRead()) {
+                    roots.add(dir.getAbsolutePath());
+                }
+            }
         }
         return String.join("\n", roots);
     }
@@ -168,7 +184,68 @@ final class StorageAccess {
         } catch (Exception e) {
             Log.w(TAG, "the folder grant is for this run only", e);
         }
+        File direct = resolveTreePath(activity, tree);
+        if (direct != null && direct.isDirectory() && direct.canRead()) {
+            rememberLinkedFolder(direct);
+            Toast.makeText(activity, activity.getString(R.string.storage_linked, direct.getAbsolutePath()),
+                    Toast.LENGTH_LONG).show();
+            Log.i(TAG, "linked folder in place: " + direct);
+            return;
+        }
         new FolderImport(activity, tree, importRoot()).start();
+    }
+
+    private void rememberLinkedFolder(File dir) {
+        SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        Set<String> current = prefs.getStringSet(KEY_LINKED, null);
+        Set<String> updated = current == null ? new HashSet<>() : new HashSet<>(current);
+        updated.add(dir.getAbsolutePath());
+        prefs.edit().putStringSet(KEY_LINKED, updated).apply();
+    }
+
+    private static File resolveTreePath(Activity activity, Uri tree) {
+        if (!EXTERNAL_DOC_AUTHORITY.equals(tree.getAuthority())) {
+            return null;
+        }
+        String docId;
+        try {
+            docId = DocumentsContract.getTreeDocumentId(tree);
+        } catch (Exception e) {
+            return null;
+        }
+        if (docId == null || docId.isEmpty()) {
+            return null;
+        }
+        int colon = docId.indexOf(':');
+        String volumeId = colon >= 0 ? docId.substring(0, colon) : docId;
+        String relPath = colon >= 0 ? docId.substring(colon + 1) : "";
+        if (relPath.contains("..")) {
+            return null;
+        }
+        File base = null;
+        if ("primary".equalsIgnoreCase(volumeId)) {
+            base = Environment.getExternalStorageDirectory();
+        } else {
+            StorageManager sm = (StorageManager) activity.getSystemService(Context.STORAGE_SERVICE);
+            if (sm != null && Build.VERSION.SDK_INT >= 30) {
+                for (StorageVolume vol : sm.getStorageVolumes()) {
+                    if (volumeId.equalsIgnoreCase(vol.getUuid()) && vol.getDirectory() != null) {
+                        base = vol.getDirectory();
+                        break;
+                    }
+                }
+            }
+            if (base == null) {
+                File candidate = new File("/storage/" + volumeId);
+                if (candidate.isDirectory()) {
+                    base = candidate;
+                }
+            }
+        }
+        if (base == null) {
+            return null;
+        }
+        return relPath.isEmpty() ? base : new File(base, relPath);
     }
 
     private void show(String message, boolean offerAllFiles) {

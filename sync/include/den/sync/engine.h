@@ -59,6 +59,14 @@ struct SyncState {
     std::vector<std::string> errors;
 };
 
+/// Policy used when a file changed on both this device and the remote store during a run.
+enum class ConflictPolicy {
+    NewerWins,
+    KeepLocal,
+    KeepOnline,
+    AlwaysAsk,
+};
+
 /// A file that lost a conflict, kept under <data>/sync/conflicts.
 struct Conflict {
     std::string path;           // portable name
@@ -192,6 +200,12 @@ public:
     virtual void SetGamesFolder(const std::filesystem::path& folder) = 0;
     virtual int IntervalMinutes() const = 0; // 0: no timer
     virtual void SetIntervalMinutes(int minutes) = 0;
+    virtual ConflictPolicy GetConflictPolicy() const {
+        return ConflictPolicy::NewerWins;
+    }
+    virtual void SetConflictPolicy(ConflictPolicy policy) {
+        (void)policy;
+    }
     /// The folder store of a provider, empty when it uses its own remote.
     virtual std::filesystem::path Folder(const std::string& provider) const = 0;
     virtual Status CheckFolder(const std::filesystem::path& folder) const = 0;
@@ -212,6 +226,10 @@ public:
     /// The user's answer to the conflicts CheckGame found: the online copies (`use_online`) or
     /// this device's, which then go up when the game ends. The other is kept as a conflict copy.
     virtual Status ResolveGame(const std::string& game_id, bool use_online) = 0;
+    /// Keeps both copies (online and local saved under Conflicts) while leaving local active.
+    virtual Status KeepBothGame(const std::string& game_id) {
+        return ResolveGame(game_id, false);
+    }
     /// Blocking: one game's saves and states after it ended (SyncGame runs it on a job).
     virtual Status SyncGameOnce(const std::string& game_id, const std::atomic<bool>* cancel) = 0;
     /// The game check (`before`) or the upload after a game ended that goes on now.
@@ -229,7 +247,25 @@ public:
     virtual std::vector<Conflict> Conflicts() const = 0;
     /// "Use this one instead": the kept copy replaces the current file, which is kept instead.
     virtual Status UseConflict(std::size_t index) = 0;
+    virtual Status UseConflictFile(const std::filesystem::path& file) {
+        const auto list = Conflicts();
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (list[i].file == file) {
+                return UseConflict(i);
+            }
+        }
+        return Status::Fail("That conflict is gone.");
+    }
     virtual void DismissConflict(std::size_t index) = 0;
+    virtual void DismissConflictFile(const std::filesystem::path& file) {
+        const auto list = Conflicts();
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (list[i].file == file) {
+                DismissConflict(i);
+                return;
+            }
+        }
+    }
     virtual GameSync GameState(const std::string& game_id) const = 0;
 
     /// Lists the active provider's games (a job); RemoteGames() has them when it is done.

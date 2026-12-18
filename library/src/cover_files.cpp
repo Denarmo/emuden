@@ -79,9 +79,13 @@ Status WriteOwnCover(const fs::path& stem, const std::string& image_path, fs::pa
         extension = ".png";
     } else if (data && data->size() > 3 && (*data)[0] == 0xFF && (*data)[1] == 0xD8) {
         extension = ".jpg";
+    } else if (data && data->size() >= 12 && (*data)[0] == 'R' && (*data)[1] == 'I' && (*data)[2] == 'F' &&
+               (*data)[3] == 'F' && (*data)[8] == 'W' && (*data)[9] == 'E' && (*data)[10] == 'B' &&
+               (*data)[11] == 'P') {
+        extension = ".webp";
     }
     if (extension == nullptr) {
-        return Status::Fail("That is not a PNG or JPEG image");
+        return Status::Fail("That is not a PNG, JPEG or WebP image");
     }
     RemoveOwnCover(stem);
     file = stem;

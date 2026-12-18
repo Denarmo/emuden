@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <span>
 
 #include "audio_capture.h"
@@ -66,6 +67,10 @@ public:
     AudioRecording& Recording() {
         return recording_;
     }
+    /// Optional tap receiving every interleaved stereo 16-bit PCM chunk pushed by the core.
+    void SetClipTap(std::function<void(std::span<const std::int16_t>)> tap) {
+        clip_tap_ = std::move(tap);
+    }
 
 private:
     void Prime(double queued);
@@ -96,6 +101,7 @@ private:
     std::atomic<int> underruns_{0};
     std::atomic<std::uint64_t> starved_{0};
     AudioRecording recording_;
+    std::function<void(std::span<const std::int16_t>)> clip_tap_;
 };
 
 /// The playback rate for a queue of `queued` seconds against a target: 1.0 on target, at most

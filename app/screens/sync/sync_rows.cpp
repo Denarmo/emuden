@@ -161,6 +161,33 @@ std::vector<ui::RowSpec> SyncRows() {
             return count == 0 ? std::string("None") : std::to_string(count);
         },
         [] { Svc().stage->Push("sync.conflicts"); }));
+    rows.push_back(ChoiceRow(
+        "sync.conflict_policy", "When both changed",
+        {"Newer wins", "Keep this device", "Keep online", "Always ask"},
+        [] {
+            switch (SyncSvc()->GetConflictPolicy()) {
+            case sync::ConflictPolicy::KeepLocal:
+                return 1;
+            case sync::ConflictPolicy::KeepOnline:
+                return 2;
+            case sync::ConflictPolicy::AlwaysAsk:
+                return 3;
+            case sync::ConflictPolicy::NewerWins:
+            default:
+                return 0;
+            }
+        },
+        [](int index) {
+            sync::ConflictPolicy policy = sync::ConflictPolicy::NewerWins;
+            if (index == 1) {
+                policy = sync::ConflictPolicy::KeepLocal;
+            } else if (index == 2) {
+                policy = sync::ConflictPolicy::KeepOnline;
+            } else if (index == 3) {
+                policy = sync::ConflictPolicy::AlwaysAsk;
+            }
+            SyncSvc()->SetConflictPolicy(policy);
+        }));
     const std::vector<std::string> on = engine->Categories(active);
     for (const std::string& category : info->categories) {
         ui::RowSpec row = ToggleRow(

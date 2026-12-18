@@ -179,6 +179,8 @@ ecp::LaunchInfo LaunchFor(const LaunchRequest& request, std::string content, con
     launch.game_id = request.game_id;
     launch.title = request.title;
     launch.locale = request.locale;
+    launch.data_root = PathToUtf8(request.data_root);
+    launch.saves_root = PathToUtf8(request.saves_root);
     launch.fullscreen = request.fullscreen;
     launch.settings = request.settings;
     // EmuDEN's own way into its menu in a game: Start and Select together.

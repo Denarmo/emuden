@@ -247,6 +247,9 @@ void PlayerSession::ReloadButtons() {
         button_maps_[family] = LoadButtons(config_.settings, system_,
                                            static_cast<input::PadFamily>(family), pad_by_label_);
     }
+    for (PortBinding& binding : port_bindings_) {
+        binding.valid = false;
+    }
 }
 
 int PlayerSession::MicrophoneButton() const {
@@ -370,8 +373,16 @@ void PlayerSession::SetPad(int port, const input::PadState& pad) {
     if (!core_ || port < 0 || port >= static_cast<int>(MAX_PORTS)) {
         return;
     }
-    const auto family = std::min(static_cast<std::size_t>(pad.family), button_maps_.size() - 1);
-    RetroPad mapped = MapPad(pad, system_, button_maps_[family]);
+    PortBinding& binding = port_bindings_[static_cast<std::size_t>(port)];
+    if (!binding.valid || binding.family != pad.family || binding.guid != pad.guid) {
+        const ButtonScope scope{pad.guid, port};
+        binding.valid = true;
+        binding.family = pad.family;
+        binding.guid = pad.guid;
+        binding.map = LoadButtonsScoped(config_.settings, system_, pad.family, pad_by_label_, scope);
+        binding.deadzone = LoadDeadzone(config_.settings, system_, scope);
+    }
+    RetroPad mapped = MapPad(pad, system_, binding.map, binding.deadzone);
     if (port == 0) {
         last_pad0_ = mapped;
         PushPort0Input(mapped);
@@ -512,6 +523,13 @@ void PlayerSession::RunForward(int frames, bool sound_on_all) {
         core_->RunFrame();
         ++snapshot_.frames;
         ++fps_frames_;
+        if (clip_recorder_.Active()) {
+            unsigned cw = 0, ch = 0;
+            std::vector<std::uint8_t> rgba;
+            if (core_->ReadPicture(&cw, &ch, &rgba) && cw > 0 && ch > 0) {
+                clip_recorder_.PushFrame(static_cast<int>(cw), static_cast<int>(ch), rgba.data());
+            }
+        }
         CaptureRewind();
         if (core_->TakeMemoryMoved()) {
             Notify(FrameEvent::MemoryMoved);

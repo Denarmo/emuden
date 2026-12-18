@@ -24,19 +24,35 @@ std::optional<TextMap> ParseTexts(std::string_view json) {
 }
 
 int CountFields(std::string_view text) {
-    int fields = 0;
+    int auto_fields = 0;
+    int max_positional = -1;
     for (std::size_t i = 0; i < text.size(); ++i) {
         if (text[i] == '{') {
             if (i + 1 < text.size() && text[i + 1] == '{') {
                 ++i;
                 continue;
             }
-            // "{}" or "{:spec}"; an argument index ("{0}") would not do for a pack.
             const std::size_t close = text.find('}', i);
-            if (close == std::string_view::npos || (close > i + 1 && text[i + 1] != ':')) {
+            if (close == std::string_view::npos) {
                 return -1;
             }
-            ++fields;
+            const std::string_view inner = text.substr(i + 1, close - i - 1);
+            const std::size_t colon = inner.find(':');
+            const std::string_view index_part = colon == std::string_view::npos ? inner : inner.substr(0, colon);
+            if (index_part.empty()) {
+                ++auto_fields;
+            } else {
+                int idx = 0;
+                for (char c : index_part) {
+                    if (c < '0' || c > '9') {
+                        return -1;
+                    }
+                    idx = idx * 10 + (c - '0');
+                }
+                if (idx > max_positional) {
+                    max_positional = idx;
+                }
+            }
             i = close;
         } else if (text[i] == '}') {
             if (i + 1 < text.size() && text[i + 1] == '}') {
@@ -46,7 +62,10 @@ int CountFields(std::string_view text) {
             }
         }
     }
-    return fields;
+    if (auto_fields > 0 && max_positional >= 0) {
+        return -1;
+    }
+    return max_positional >= 0 ? (max_positional + 1) : auto_fields;
 }
 
 void StringTable::SetBase(TextMap texts) {

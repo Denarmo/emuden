@@ -99,6 +99,8 @@ void Automation::Pump() {
                 state->members.emplace_back("theme", JsonString(svc.theme->name));
                 reply = OneLine(WriteJson(*state));
             }
+        } else if (command == "a11y") {
+            reply = OneLine(svc.stage->SemanticTreeJson());
         } else if (command == "key") {
             std::string name;
             in >> name;

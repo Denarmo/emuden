@@ -148,6 +148,15 @@ public:
     Result<AudioCapture> SaveAudioCapture(const std::filesystem::path& wav) override {
         return active_->SaveAudioCapture(wav);
     }
+    Status StartClip() override {
+        return active_->StartClip();
+    }
+    Status StopClip(const std::filesystem::path& avi) override {
+        return active_->StopClip(avi);
+    }
+    bool IsRecordingClip() const override {
+        return active_->IsRecordingClip();
+    }
     Snapshot GetSnapshot() const override {
         return active_->GetSnapshot();
     }

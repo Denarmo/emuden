@@ -58,6 +58,7 @@ struct PadState {
     bool connected = false;
     PadFamily family = PadFamily::Xbox;
     std::string name;
+    std::string guid; // SDL gamepad GUID hex string when available (empty for keyboard/unknown)
     std::uint32_t buttons = 0; // bit per PadButton
     float lx = 0, ly = 0, rx = 0, ry = 0; // -1..1, down and right positive
     float lt = 0, rt = 0;                 // 0..1
@@ -184,6 +185,8 @@ public:
     /// Makes the pad at `index` the pad of `player` (0 = player 1); the pad that was there
     /// takes its place.
     void SetPlayer(int index, int player);
+    /// Rumbles the pad at `index` (`low_freq`/`high_freq` in 0..1). False when unsupported.
+    bool RumblePad(int index, float low_freq, float high_freq, std::uint32_t duration_ms);
     /// The keyboard as a pad: arrows, Z/X/A/S as south/east/west/north, Q/W shoulders,
     /// Enter start, right Shift select.
     PadState KeyboardPad() const;

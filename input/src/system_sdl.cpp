@@ -191,6 +191,9 @@ struct System::Impl {
         pad.state.family = FamilyOf(handle);
         const char* name = SDL_GetGamepadName(handle);
         pad.state.name = name ? name : "Controller";
+        char guid_buf[64]{};
+        SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid_buf, sizeof(guid_buf));
+        pad.state.guid = guid_buf;
         pads.push_back(std::move(pad));
     }
 
@@ -530,6 +533,19 @@ void System::SetPlayer(int index, int player) {
         return;
     }
     std::swap(impl_->pads[static_cast<std::size_t>(index)], impl_->pads[static_cast<std::size_t>(player)]);
+}
+
+bool System::RumblePad(int index, float low_freq, float high_freq, std::uint32_t duration_ms) {
+    if (index < 0 || index >= PadCount()) {
+        return false;
+    }
+    SDL_Gamepad* handle = impl_->pads[static_cast<std::size_t>(index)].handle;
+    if (!handle) {
+        return false;
+    }
+    const auto low = static_cast<Uint16>(std::clamp(low_freq, 0.0f, 1.0f) * 65535.0f);
+    const auto high = static_cast<Uint16>(std::clamp(high_freq, 0.0f, 1.0f) * 65535.0f);
+    return SDL_RumbleGamepad(handle, low, high, duration_ms);
 }
 
 PadState System::KeyboardPad() const {

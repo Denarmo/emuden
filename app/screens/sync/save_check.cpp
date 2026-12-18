@@ -203,8 +203,9 @@ public:
         note->pad_bottom = 6;
         ui::Node* list = panel->Add(ui::MakeBox(ui::Axis::Column, 6));
         AddRows(list,
-                {ActionRow("sync.online", "Use the online save", [this] { Choose(true); }),
-                 ActionRow("sync.local", "Keep this device's save", [this] { Choose(false); })},
+                {ActionRow("sync.online", "Use the online save", [this] { Choose(true, false); }),
+                 ActionRow("sync.local", "Keep this device's save", [this] { Choose(false, false); }),
+                 ActionRow("sync.both", "Keep both copies", [this] { Choose(false, true); })},
                 ROW_HEIGHT);
         if (!Svc().input->TouchOnly()) {
             auto* hints = panel->Emplace<HintLine>(
@@ -232,16 +233,18 @@ private:
         done_ = true;
     }
 
-    void Choose(bool online) {
+    void Choose(bool online, bool keep_both) {
         if (!choosing_) {
             return;
         }
         choosing_ = false;
         resolving_ = true;
-        job_ = Svc().jobs->Run("choose save", [engine = &engine_, check = check_, id = game_.id, online](Job&) {
-            check->resolved = engine->ResolveGame(id, online);
-            return Status();
-        });
+        job_ = Svc().jobs->Run("choose save",
+                               [engine = &engine_, check = check_, id = game_.id, online, keep_both](Job&) {
+                                   check->resolved = keep_both ? engine->KeepBothGame(id)
+                                                               : engine->ResolveGame(id, online);
+                                   return Status();
+                               });
         rebuild_ = true;
     }
 

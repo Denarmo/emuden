@@ -266,10 +266,21 @@ bool Run::Apply(const std::string& path, const fs::path& temp, const RemoteFile&
     return true;
 }
 
-// Both sides changed: the newer file wins, the other one is kept as a conflict copy.
+// Both sides changed: apply the configured conflict policy and keep the losing copy.
 void Run::Resolve(const LocalItem& local, const RemoteFile& remote, const fs::path& temp) {
     std::error_code ec;
-    if (local.modified >= remote.modified) {
+    const ConflictPolicy policy = engine_.GetConflictPolicy();
+    if (policy == ConflictPolicy::AlwaysAsk) {
+        const fs::path loser = Temp(local.path);
+        fs::copy_file(temp, loser, fs::copy_options::overwrite_existing, ec);
+        if (engine_.KeepLoser(local.path, loser, engine_.OtherDevice(), local.game_id)) {
+            Change([](SyncState& s) { ++s.conflicts; });
+        }
+        return;
+    }
+    const bool keep_local = policy == ConflictPolicy::KeepLocal ||
+                            (policy == ConflictPolicy::NewerWins && local.modified >= remote.modified);
+    if (keep_local) {
         const fs::path loser = Temp(local.path);
         fs::copy_file(temp, loser, fs::copy_options::overwrite_existing, ec);
         engine_.KeepLoser(local.path, loser, engine_.OtherDevice(), local.game_id);

@@ -62,6 +62,8 @@ public:
     void SetGamesFolder(const std::filesystem::path& folder) override;
     int IntervalMinutes() const override;
     void SetIntervalMinutes(int minutes) override;
+    ConflictPolicy GetConflictPolicy() const override;
+    void SetConflictPolicy(ConflictPolicy policy) override;
     std::filesystem::path Folder(const std::string& provider) const override;
     Status CheckFolder(const std::filesystem::path& folder) const override;
     Status UseFolder(const std::string& provider, const std::filesystem::path& folder) override;
@@ -71,6 +73,7 @@ public:
     bool SyncsSaves() const override;
     GameCheck CheckGame(const std::string& game_id, CheckGate& gate, double seconds) override;
     Status ResolveGame(const std::string& game_id, bool use_online) override;
+    Status KeepBothGame(const std::string& game_id) override;
     Status SyncGameOnce(const std::string& game_id, const std::atomic<bool>* cancel) override;
     GameTransfer GameProgress(bool before) const override;
     int GameUploadsPending() const override {
@@ -82,7 +85,9 @@ public:
     SyncState State() const override;
     std::vector<Conflict> Conflicts() const override;
     Status UseConflict(std::size_t index) override;
+    Status UseConflictFile(const std::filesystem::path& file) override;
     void DismissConflict(std::size_t index) override;
+    void DismissConflictFile(const std::filesystem::path& file) override;
     GameSync GameState(const std::string& game_id) const override;
 
     JobPtr RefreshRemoteGames() override;
@@ -163,7 +168,8 @@ public:
         touched_.insert(path);
     }
     /// Keeps a conflict's losing copy: `copy` is moved under <data>/sync/conflicts.
-    void KeepLoser(const std::string& path, const std::filesystem::path& copy, const std::string& from,
+    /// Returns false if an identical conflict copy for `path` already existed.
+    bool KeepLoser(const std::string& path, const std::filesystem::path& copy, const std::string& from,
                    const std::string& game_id);
 
 private:

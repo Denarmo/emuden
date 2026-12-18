@@ -42,4 +42,22 @@ Status PlayerSession::SaveScreenshot(const std::filesystem::path& png) {
     return gfx::SavePng(png, static_cast<int>(width), static_cast<int>(height), rgba.data());
 }
 
+Status PlayerSession::StartClip() {
+    if (!core_) {
+        return Status::Fail("No game is running.");
+    }
+    clip_recorder_.Start(av_.fps, static_cast<int>(av_.sample_rate));
+    audio_.SetClipTap([this](std::span<const std::int16_t> pcm) { clip_recorder_.PushAudio(pcm); });
+    return {};
+}
+
+Status PlayerSession::StopClip(const std::filesystem::path& avi) {
+    audio_.SetClipTap({});
+    return clip_recorder_.StopAndWrite(avi);
+}
+
+bool PlayerSession::IsRecordingClip() const {
+    return clip_recorder_.Active();
+}
+
 } // namespace den::player

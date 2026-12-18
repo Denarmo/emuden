@@ -158,6 +158,9 @@ void AudioOut::Close() {
 
 void AudioOut::Push(std::span<const std::int16_t> samples) {
     pushed_ += samples.size() / 2;
+    if (clip_tap_ && !samples.empty()) {
+        clip_tap_(samples);
+    }
     if (!stream_ || samples.empty()) {
         dropped_ += samples.size() / 2;
         return;

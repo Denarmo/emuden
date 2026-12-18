@@ -53,6 +53,9 @@ const char* ImageExtension(std::string_view data) {
     if (data.size() >= 3 && data.starts_with("\xFF\xD8\xFF")) {
         return ".jpg";
     }
+    if (data.size() >= 12 && data.starts_with("RIFF") && data.substr(8, 4) == "WEBP") {
+        return ".webp";
+    }
     return nullptr;
 }
 
@@ -68,7 +71,7 @@ void Touch(const fs::path& file) {
 }
 
 fs::path FindCached(const fs::path& file_stem) {
-    for (const char* extension : {".png", ".jpg"}) {
+    for (const char* extension : {".png", ".jpg", ".webp"}) {
         fs::path file = file_stem;
         file += extension;
         if (IsRegularFile(file)) {

@@ -56,16 +56,19 @@ public:
             return;
         }
         std::vector<ui::RowSpec> rows;
+        conflict_files_.clear();
         for (std::size_t i = 0; i < conflicts.size(); ++i) {
             const sync::Conflict& conflict = conflicts[i];
+            conflict_files_.push_back(conflict.file);
             std::string name = conflict.path;
             if (const auto game = conflict.game_id.empty() ? std::nullopt : Svc().library->Find(conflict.game_id)) {
                 name = game->name + ": " + conflict.path.substr(conflict.path.rfind('/') + 1);
             }
-            ui::RowSpec row = ActionRow(std::format("sync.conflict.{}", i), name, [i, name] {
+            const std::filesystem::path file = conflict.file;
+            ui::RowSpec row = ActionRow(std::format("sync.conflict.{}", i), name, [file, name] {
                 Svc().stage->Confirm("Use this one instead?",
                                      TrF("The kept copy of {} replaces the current one, which is kept here in its place.", name),
-                                     "Use this one", [i] {
+                                     "Use this one", [file] {
                                          // It waits for a sync in progress, so not on the main thread.
                                          if (SyncSvc()->State().running) {
                                              Svc().stage->Toast("It is swapped once the sync in progress ends.",
@@ -73,7 +76,7 @@ public:
                                          }
                                          Svc().jobs->Run(
                                              "Use the kept copy",
-                                             [i](Job&) { return SyncSvc()->UseConflict(i); },
+                                             [file](Job&) { return SyncSvc()->UseConflictFile(file); },
                                              [](Job& job) {
                                                  const bool ok = job.State() == JobState::Done;
                                                  Svc().stage->Toast(ok ? "Done. It syncs next." : job.Error(), 4.0f);
@@ -103,9 +106,13 @@ public:
             return false;
         }
         const std::size_t index = std::stoul(Focus()->id.substr(14));
+        if (index >= conflict_files_.size()) {
+            return false;
+        }
+        const std::filesystem::path file = conflict_files_[index];
         Svc().stage->Confirm("Delete the kept copy?", "The current file stays as it is.", "Delete",
-                             [index] {
-                                 SyncSvc()->DismissConflict(index);
+                             [file] {
+                                 SyncSvc()->DismissConflictFile(file);
                                  RebuildTop();
                              });
         return true;
@@ -118,6 +125,7 @@ public:
 
 private:
     std::uint64_t revision_ = 0;
+    std::vector<std::filesystem::path> conflict_files_;
 };
 
 std::string GameKey(const sync::RemoteGame& game) {

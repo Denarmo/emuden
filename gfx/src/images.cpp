@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+
+#include <webp/decode.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_HDR
@@ -28,6 +31,23 @@
 namespace den::gfx {
 
 Result<ImageData> DecodeImage(const void* data, std::size_t size) {
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    if (bytes && size >= 12 && std::memcmp(bytes, "RIFF", 4) == 0 && std::memcmp(bytes + 8, "WEBP", 4) == 0) {
+        int w = 0, h = 0;
+        std::uint8_t* webp = WebPDecodeRGBA(bytes, size, &w, &h);
+        if (!webp || w <= 0 || h <= 0) {
+            if (webp) {
+                WebPFree(webp);
+            }
+            return Status::Fail("not a valid WebP image");
+        }
+        ImageData image;
+        image.width = w;
+        image.height = h;
+        image.rgba.assign(webp, webp + static_cast<std::size_t>(w) * h * 4);
+        WebPFree(webp);
+        return image;
+    }
     int w = 0, h = 0, channels = 0;
     stbi_uc* pixels = stbi_load_from_memory(static_cast<const stbi_uc*>(data), static_cast<int>(size),
                                             &w, &h, &channels, 4);

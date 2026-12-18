@@ -155,7 +155,11 @@ private:
     void BuildButtonPick(ui::Node* list);
     std::vector<player::Shortcut> ShortcutsHere() const;
     std::string ControlText(input::PadButton control) const;
+    player::ButtonScope ActiveButtonScope() const;
+    std::string ButtonScopeLabel() const;
     void Assign(input::PadButton control, int game_button, player::Shortcut shortcut);
+    void RememberPlayers();
+    void RestorePlayers();
     void LoadShortcutMap();
     void FeedShortcuts(input::PadState* pads, int count);
     void RunShortcut(player::Shortcut shortcut);
@@ -222,6 +226,7 @@ private:
     int picture_scope_ = 1;          // "Apply to": a PictureScope
     bool options_for_game_ = false;  // "Apply to": this game, or every game of the console
     input::PadButton pick_ = input::PadButton::Count; // the control whose choices are shown
+    int button_scope_ = 0; // 0 = all controllers, 1..MAX_PORTS = port N, >MAX_PORTS = connected pad GUID
     player::ShortcutMap shortcuts_{};
     std::uint32_t shortcut_down_ = 0; // the shortcut buttons held last frame
 };

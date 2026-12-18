@@ -208,6 +208,16 @@ void PlayerScreen::BuildMain(ui::Node* list) {
         rows.push_back(ActionRow("menu.swap", "Swap screens", [this] { SwapDisplays(); }));
     }
     if (snapshot.can_picture) {
+        rows.push_back(ActionRow("menu.screenshot", "Save screenshot", [this] {
+            RunShortcut(player::Shortcut::Screenshot);
+        }));
+        rows.push_back(ValueRow(
+            "menu.clip", "Video clip",
+            [] { return Svc().player->IsRecordingClip() ? std::string("Recording (stop)") : std::string("Start"); },
+            [this] {
+                RunShortcut(player::Shortcut::RecordClip);
+                Rebuild();
+            }));
         rows.push_back(ValueRow(
             "menu.picture", "Picture", [this] { return PictureName(picture_, game_.system); },
             [this] { Show(View::Picture, "picture." + picture_); }));

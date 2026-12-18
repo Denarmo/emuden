@@ -173,6 +173,8 @@ public:
 
     /// Route, focused node, dialog and toasts as JSON (the automation endpoint's "state").
     std::string StateJson() const;
+    /// JSON semantic accessibility tree for the active page (automation, screen readers).
+    std::string SemanticTreeJson() const;
     /// Back on the first page.
     std::function<void()> on_back_at_root;
 

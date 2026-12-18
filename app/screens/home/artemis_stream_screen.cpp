@@ -44,6 +44,7 @@ namespace artemis {
 std::filesystem::path StreamingDir();
 streaming::ClientCapabilities LocalClientCaps();
 streaming::StreamSettings ReadConsoleStreamSettings();
+streaming::StreamSettings ReadConsoleStreamSettingsForHost(const std::string& host_id);
 std::optional<streaming::HostProfile> FindPairedHost(const std::string& host_id);
 } // namespace artemis
 
@@ -243,7 +244,12 @@ public:
         rows.push_back(ToggleRow(
             "artemis_stream.perf_hud", "Performance HUD",
             [this] { return show_perf_hud_; },
-            [this](bool on) { show_perf_hud_ = on; }));
+            [this](bool on) {
+                show_perf_hud_ = on;
+                if (Svc().settings) {
+                    Svc().settings->SetBool("console.pcstream.show_perf_hud", on);
+                }
+            }));
 
         rows.push_back(ActionRow(
             "artemis_stream.disconnect", "Quit Stream & Remove Virtual Display",
@@ -471,8 +477,11 @@ private:
         }
         host_name_ = host->name;
 
-        const streaming::StreamSettings cfg_settings = artemis::ReadConsoleStreamSettings();
+        const streaming::StreamSettings cfg_settings = artemis::ReadConsoleStreamSettingsForHost(host_id);
         touch_router_.SetMode(cfg_settings.trackpad_mode);
+        if (Svc().settings) {
+            show_perf_hud_ = Svc().settings->GetBool("console.pcstream.show_perf_hud", false);
+        }
         if (Svc().input) {
             Svc().input->SetNavFromPads(false);
         }
@@ -485,6 +494,13 @@ private:
         cfg.streaming_dir = artemis::StreamingDir();
         cfg.client_caps = artemis::LocalClientCaps();
         cfg.settings = cfg_settings;
+        cfg.on_rumble = [](std::uint16_t ctrl, std::uint16_t low_freq, std::uint16_t high_freq) {
+            if (Svc().input) {
+                Svc().input->RumblePad(static_cast<int>(ctrl),
+                                       static_cast<float>(low_freq) / 65535.0f,
+                                       static_cast<float>(high_freq) / 65535.0f, 250);
+            }
+        };
         if (Svc().window && cfg.client_caps.display_refresh_hz > 0) {
             pal::RequestMainRefresh(*Svc().window, static_cast<float>(cfg.client_caps.display_refresh_hz));
         }
@@ -864,26 +880,46 @@ private:
 
     void DrawPerfHud(ui::Context& ctx, const gfx::Rect& area) const {
         const auto stats = session_.Stats();
+        hud_rtt_hist_[hud_hist_at_ % hud_rtt_hist_.size()] = static_cast<float>(stats.net_to_glass_ms);
+        ++hud_hist_at_;
         const Services::SafePadding safe = SafeMargins();
+        const std::string backend = stats.decoder_backend.empty() ? std::string("?") : stats.decoder_backend;
         const std::string line1 = std::format(
-            "{} {}x{} @ {:.0f} fps  |  {:.1f} Mbps",
-            streaming::ToString(stats.codec), stats.width, stats.height,
+            "{} ({}) {}x{} @ {:.0f} fps  |  {:.1f} Mbps",
+            streaming::ToString(stats.codec), backend, stats.width, stats.height,
             stats.presented_fps > 0.0 ? stats.presented_fps : static_cast<double>(stats.target_fps),
             stats.bitrate_kbps / 1000.0);
         const std::string line2 = std::format(
-            "RTT {:.1f} ms  |  Dec {:.1f} ms  |  FEC {}% (rec {})",
-            stats.rtt_ms, stats.decode_ms, stats.fec_percentage, stats.packets_recovered_fec);
+            "RTT {:.1f} ms  |  Dec {:.1f} ms  |  N2G {:.1f} ms  |  Loss {:.1f}%  |  Drop {}  |  FEC {}% ({})",
+            stats.rtt_ms, stats.decode_ms, stats.net_to_glass_ms, stats.packet_loss_pct,
+            stats.frames_dropped, stats.fec_percentage, stats.packets_recovered_fec);
 
         const float sz = ctx.theme->text_small;
         const float w = std::max(ctx.Text().Measure(line1, sz, gfx::FONT_BOLD),
                                  ctx.Text().Measure(line2, sz, gfx::FONT_REGULAR)) +
                         24.0f;
-        const gfx::Rect box{area.x + safe.left + 12.0f, area.y + safe.top + 12.0f, w, sz * 2.0f + 22.0f};
-        ctx.canvas->FillRect(box, gfx::Color{12, 16, 24, 185}, 8.0f);
+        const float spark_h = 20.0f;
+        const gfx::Rect box{area.x + safe.left + 12.0f, area.y + safe.top + 12.0f, w,
+                            sz * 2.0f + spark_h + 28.0f};
+        ctx.canvas->FillRect(box, gfx::Color{12, 16, 24, 195}, 8.0f);
         ctx.canvas->DrawText(line1, box.x + 12.0f, box.y + 8.0f, sz, gfx::Color::Rgb(0x6FF7D0),
                              gfx::FONT_BOLD);
         ctx.canvas->DrawText(line2, box.x + 12.0f, box.y + 12.0f + sz, sz,
                              gfx::Color::Rgb(0xE0E6F0), gfx::FONT_REGULAR);
+        const float bar_x = box.x + 12.0f;
+        const float bar_y = box.y + 18.0f + sz * 2.0f;
+        const float bar_w = std::max(1.0f, (w - 24.0f) / static_cast<float>(hud_rtt_hist_.size()));
+        for (std::size_t i = 0; i < hud_rtt_hist_.size(); ++i) {
+            const float val = hud_rtt_hist_[(hud_hist_at_ + i) % hud_rtt_hist_.size()];
+            const float frac = std::clamp(val / 50.0f, 0.05f, 1.0f);
+            const float bh = frac * spark_h;
+            const gfx::Color col = val > 33.0f ? gfx::Color::Rgb(0xFF6B6B)
+                                 : val > 18.0f ? gfx::Color::Rgb(0xFFD166)
+                                               : gfx::Color::Rgb(0x6FF7D0);
+            ctx.canvas->FillRect({bar_x + static_cast<float>(i) * bar_w, bar_y + (spark_h - bh),
+                                  std::max(1.0f, bar_w - 1.0f), bh},
+                                 col, 0.0f);
+        }
     }
 
     struct TouchFinger {
@@ -901,6 +937,8 @@ private:
     bool started_ = false;
     bool menu_open_ = false;
     bool show_perf_hud_ = false;
+    mutable std::array<float, 60> hud_rtt_hist_{};
+    mutable std::size_t hud_hist_at_ = 0;
     bool had_stream_ = false;
     bool has_first_frame_ = false;
     bool leaving_ = false;

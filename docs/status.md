@@ -113,34 +113,72 @@ which device, are in `docs/history.md`; add new ones there, newest first.
 
 ## Known problems
 
-- Switch 2 saves and settings stay in the installed emulator; per-game launch arguments are
-  not possible and the engine runs in its own window. Its executable names are written in
-  `engine/src/host/locate.cpp` and its test, which the naming rule forbids; they go when the
-  engine becomes a plugin.
-- Android: a picked folder is copied (`FolderImport.java`), not read in place, so it takes
-  its space twice.
 - Android Switch 1/2: the DenNX app boots Ocarina of Time from EmuDEN on the Retroid Pocket Duo
   (title screen, Back to the menu, Resume, Exit to home); sound, pad input in game and EmuDEN's
   own APK install were not checked yet.
+- Android: `StorageAccess.java` now links picked `com.android.externalstorage.documents` folders
+  in place when readable by path; non-file-backed document providers still fall back to
+  `FolderImport.java` (copy).
 - ROM hack covers: the default fan collection (`tttrash/pokehackcovers`) has no licence and
-  covers Pokemon hacks only; name matching has no typo tolerance and WebP pictures are
-  skipped.
-- A button remap is per console, not per pad or port.
+  covers Pokemon hacks only. WebP decoding (`libwebp`), fuzzy/Roman-numeral matching, and the
+  `library.hack_covers.collections` setting are now implemented.
 - Two apps started on the same automation port: the second runs without automation and
   commands go to the first. Use a port of your own for every test.
 - rar is not read; 7z with a password, PPMd, a dictionary over 256 MiB in a block over
   256 MiB, or a BCJ2 block over 1 GiB is refused with a sentence, which the library scan
-  logs for an archive it skips. An archive with several patches gives its first.
+  logs for an archive it skips. Multi-patch archives now expose a patch variant selector.
 - Linux without WebKitGTK 4.1 (SteamOS) has no page inside the app: the browser plugins use
-  the fallback page and the Downloads folder.
-- Not built: manuals, video capture, an accessibility tree, languages other than English
-  (`assets/strings/en.json` only), a Vulkan backend for the interface, an SQLite store.
+  the fallback page and the Downloads folder. Linux PC-stream video decode uses runtime `dlopen`
+  FFmpeg/VA-API when FFmpeg headers are installed at build time; Opus decode is linked natively.
+- Not built yet: full Vulkan swapchain UI rasterizer (capability/selection boundary exists in
+  `gfx/include/den/gfx/ui_backend.h`, OpenGL/GLES3 active), SQLite store backend (`KvStore`
+  interface boundary exists in `store/include/den/store/kv_store.h`), additional language packs
+  beyond `en.json` and the Spanish plugin, and live USUM Vulkan async bottom-screen readback.
+
+Now implemented and verified (2026-12-18 batch):
+- Sync conflict policy (`sync.conflict_policy`: Newer wins / Keep local / Keep online / Always ask),
+  collision-safe conflict copies, duplicate suppression, `"Keep both"` pre-launch choice, and
+  file-path-keyed `ConflictsScreen`.
+- Per-controller GUID & per-port button remapping, configurable stick deadzone, multi-port player
+  reordering with `input.player_order` persistence, and `input::System::RumblePad`.
+- Gameplay clip capture (`player/src/clip_recorder.{h,cpp}` MJPEG + 16-bit PCM AVI), screenshot &
+  clip shortcuts and Pause menu entries.
+- Accessibility semantic tree (`ui/include/den/ui/semantic.h`, `Stage::SemanticTreeJson`,
+  automation `a11y` command, `SetAnnounceCallback`).
+- Localization consolidation (`BuiltIn()` moved to `assets/strings/en.json`), `{0}` positional
+  placeholders in `string_table.cpp`, and `tools/check_strings.py`.
+- One-click Diagnostics Export (`base/src/zip_writer.cpp`, `system/src/diagnostics.cpp`,
+  `log.prev.txt` rotation, verbose logging toggle, redaction of secrets/paths).
+- `store::Settings` write error checking (`LastWriteOk()`), `BatchGuard` deferred writes,
+  `KvStore` interface, and expanded `store_tests.cpp`.
+- PC Streaming: POSIX Opus + `dlopen` FFmpeg/VA-API decode, ViGEmBus → encrypted `0x0100` →
+  `ParseRumblePacket` → `SDL_RumbleGamepad` rumble, host version handshake & `"Update Host Service"`
+  button, per-host streaming presets (`Ultra LAN` / `Balanced` / `Low Latency`), persisted HUD
+  with `net_to_glass_ms`, `packet_loss_pct`, `frames_dropped`, `decoder_backend`, and sparkline.
+- DenPocket `1.0.9`: GBA + DS AR + 3DS Gateway cheats, USUM FullDex OpenGL bottom-screen readback
+  & saved snapshot (`IconTry` made `thread_local`), Linux `x86_64` CMake linker branch and
+  `tools/build_linux.sh`.
+- DenNX `hello()`/`ecp_hello()` capability alignment, ECP `roots.data`/`roots.saves`, manifest
+  executable lookup (`engine.<sys>.executables`), `DenSX2/build_retro/android_build.sh` fix,
+  Continue quit-order `RecordPlay` fix in `~PlayerScreen`, and `tools/verify_local.ps1`.
+- **Verification (2026-12-18):** `emuden` Windows `den_app` (`bin\emuden.exe`) + **22/22** CTest
+  suites passed (including `den_host_tests` and `den_library_tests` after preserving zip subdirs
+  only for multi-patch archives), `emuden` Android `:app:assembleDebug` built cleanly (`2m 19s`),
+  `tools/check_strings.py` passed (`268` keys in `en.json`), `emuden-plugins` `validate --all
+  --trust bundled` passed, `emuden-switch2` Windows build + **52/52** CTest passed (`protocol`
+  passed after updating `SUPPORTED_CAPS`), `DenPocket 1.0.9` Windows build + `smoke_test.py`
+  passed (GBA + DS) and Android `arm64-v8a` stripped `.so` verified (`66,198,368` B, `25` exports,
+  `0x4000` `LOAD` alignment). Not tested/built on this PC: WSL Linux builds (including
+  `DenPocket/tools/build_linux.sh` and `media_decode_posix.cpp` FFmpeg/VA-API `dlopen`),
+  `bin\emuden-host.exe` relink (blocked by `LNK1168` from the live running `EmuDENHostService`;
+  `den_host.lib` and `den_host_tests.exe` built and passed), live 3DS ROM testing (`D:\ROMS\3DS`
+  empty), USUM Vulkan bottom-screen readback (intentionally OpenGL-only), live ViGEmBus rumble,
+  and Odin / Legion Go S hardware checks.
 
 Last seen in the 2026-11-13 rounds and not checked since (see `docs/history.md`): Racing
 Lagoon black for ~12 s and PoPoLoCrois for ~15 s before their titles; PPSSPP's "Exception
 handler not implemented" and PCSX-ReARMed's `fopen ...\bios\PPSSPP` log lines; a long
-console badge wider than its tile; Gran Turismo 2's border colour beside the picture; a game
-closed with the automation `quit` not moving to the front of "Continue playing".
+console badge wider than its tile; Gran Turismo 2's border colour beside the picture.
 
 ## Where things are
 

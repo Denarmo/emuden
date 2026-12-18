@@ -55,6 +55,8 @@ struct LaunchInfo {
     std::string game_id;
     std::string title;
     std::string locale = "en";
+    std::string data_root;
+    std::string saves_root;
     bool fullscreen = true;
     std::vector<std::pair<std::string, std::string>> settings; // by key, as text
     std::vector<std::string> menu_chord;

@@ -265,6 +265,11 @@ bool IsDeviceOnlySetting(const std::string& key) {
     if (key.ends_with(".emuden_renderer")) {
         return true;
     }
+    // Per-controller and per-port button remaps and deadzones belong to this device's hardware.
+    if (key.starts_with("player.buttons.") &&
+        (key.find(".pad.") != std::string::npos || key.find(".port.") != std::string::npos)) {
+        return true;
+    }
     for (const char* prefix : DEVICE_ONLY) {
         if (key.starts_with(prefix)) {
             return true;

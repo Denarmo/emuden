@@ -12,8 +12,11 @@ namespace den::log {
 
 enum class Level { Debug, Info, Warning, Error };
 
-/// Lines go to stderr and, once set, to this file too (truncated when opened).
+/// Lines go to stderr and, once set, to this file too (rotates existing file to log.prev.txt).
 void SetFile(const std::filesystem::path& file);
+std::filesystem::path CurrentFile();
+void SetMinimumLevel(Level level);
+Level MinimumLevel();
 void Write(Level level, std::string_view tag, std::string_view text);
 
 template <typename... Args>

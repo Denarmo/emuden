@@ -157,6 +157,46 @@ void EngineImpl::SetIntervalMinutes(int minutes) {
     Touch();
 }
 
+ConflictPolicy EngineImpl::GetConflictPolicy() const {
+    if (config_.settings == nullptr) {
+        return ConflictPolicy::NewerWins;
+    }
+    const std::string value = config_.settings->GetString("sync.conflict_policy");
+    if (value == "local") {
+        return ConflictPolicy::KeepLocal;
+    }
+    if (value == "online") {
+        return ConflictPolicy::KeepOnline;
+    }
+    if (value == "ask") {
+        return ConflictPolicy::AlwaysAsk;
+    }
+    return ConflictPolicy::NewerWins;
+}
+
+void EngineImpl::SetConflictPolicy(ConflictPolicy policy) {
+    if (config_.settings == nullptr) {
+        return;
+    }
+    const char* value = "newer";
+    switch (policy) {
+    case ConflictPolicy::KeepLocal:
+        value = "local";
+        break;
+    case ConflictPolicy::KeepOnline:
+        value = "online";
+        break;
+    case ConflictPolicy::AlwaysAsk:
+        value = "ask";
+        break;
+    case ConflictPolicy::NewerWins:
+        value = "newer";
+        break;
+    }
+    config_.settings->SetString("sync.conflict_policy", value);
+    Touch();
+}
+
 fs::path EngineImpl::Folder(const std::string& provider) const {
     const std::string folder = config_.settings ? config_.settings->GetString(Key("folder", provider)) : std::string();
     return folder.empty() ? fs::path() : PathFromUtf8(folder);

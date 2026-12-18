@@ -6,6 +6,7 @@
 
 #include "den/base/files.h"
 #include "den/base/json.h"
+#include "den/base/log.h"
 #include "den/store/settings.h"
 
 namespace den::store {
@@ -15,6 +16,9 @@ struct Settings::Impl {
     mutable std::mutex mutex;
     JsonValue root = JsonObject();
     std::map<std::string, JsonValue> defaults;
+    int batch_depth = 0;
+    bool dirty = false;
+    bool last_write_ok = true;
 
     // The value in effect: the stored one, else the default.
     const JsonValue* Find(const std::string& key) const {
@@ -39,9 +43,17 @@ struct Settings::Impl {
     }
 
     void Save() {
+        if (batch_depth > 0) {
+            dirty = true;
+            return;
+        }
         std::error_code ec;
         std::filesystem::create_directories(file.parent_path(), ec);
-        WriteFileAtomic(file, WriteJson(root));
+        last_write_ok = WriteFileAtomic(file, WriteJson(root));
+        if (!last_write_ok) {
+            log::Error("store", "failed to write settings file {}", PathToUtf8(file));
+        }
+        dirty = false;
     }
 };
 
@@ -153,6 +165,31 @@ void Settings::Remove(const std::string& key) {
     std::lock_guard lock(impl_->mutex);
     std::erase_if(impl_->root.members, [&](const auto& member) { return member.first == key; });
     impl_->Save();
+}
+
+bool Settings::LastWriteOk() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->last_write_ok;
+}
+
+void Settings::BeginBatch() {
+    std::lock_guard lock(impl_->mutex);
+    ++impl_->batch_depth;
+}
+
+void Settings::EndBatch() {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->batch_depth > 0 && --impl_->batch_depth == 0 && impl_->dirty) {
+        impl_->Save();
+    }
+}
+
+Settings::BatchGuard::BatchGuard(Settings& settings) : settings_(settings) {
+    settings_.BeginBatch();
+}
+
+Settings::BatchGuard::~BatchGuard() {
+    settings_.EndBatch();
 }
 
 } // namespace den::store

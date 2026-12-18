@@ -76,6 +76,9 @@ struct LaunchRequest {
     /// it with no page of its own. The host still books its play time.
     bool controlled = false;
     std::string locale = "en";
+    /// Optional roots sent under ECP launch `roots` (`data`, `saves`) for level 2 engines.
+    std::filesystem::path data_root;
+    std::filesystem::path saves_root;
     /// Sent before the launch when the engine has `configure`.
     std::optional<EngineSetup> setup;
 };

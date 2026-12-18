@@ -12,6 +12,7 @@
 #include "den/app/app.h"
 #include "den/app/pages.h"
 #include "den/app/registry.h"
+#include "den/gfx/ui_backend.h"
 #include "theme_choice.h"
 
 namespace den::app {
@@ -84,6 +85,22 @@ void ApplyTextScale() {
 std::vector<ui::RowSpec> DisplayRows() {
     std::vector<ui::RowSpec> rows;
     rows.push_back(ThemeRow());
+    rows.push_back(ChoiceRow(
+        "display.ui_backend", "UI renderer", {"OpenGL", "Vulkan (planned)"},
+        [] {
+            return gfx::ParseUiBackend(Svc().settings->GetString("display.ui_backend", "opengl")) ==
+                           gfx::UiBackend::Vulkan
+                       ? 1
+                       : 0;
+        },
+        [](int index) {
+            const char* wanted = index == 1 ? "vulkan" : "opengl";
+            Svc().settings->SetString("display.ui_backend", wanted);
+            const gfx::UiBackendStatus st = gfx::ResolveUiBackend(wanted);
+            if (!st.note.empty()) {
+                Svc().stage->Toast(st.note, 4.0f);
+            }
+        }));
 
     rows.push_back(ChoiceRow(
         TEXT_SCALE_KEY, "Text size", {"Small", "Normal", "Large", "Extra large"},

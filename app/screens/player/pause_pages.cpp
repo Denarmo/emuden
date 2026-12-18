@@ -160,8 +160,44 @@ void PlayerScreen::BuildOptions(ui::Node* list) {
     }
 }
 
+void PlayerScreen::RememberPlayers() {
+    if (!Svc().settings || !Svc().input) {
+        return;
+    }
+    std::vector<std::string> order;
+    const int count = Svc().input->PadCount();
+    for (int i = 0; i < count; ++i) {
+        const std::string& guid = Svc().input->Pad(i).guid;
+        if (!guid.empty()) {
+            order.push_back(guid);
+        }
+    }
+    Svc().settings->SetList("input.player_order", order);
+}
+
+void PlayerScreen::RestorePlayers() {
+    if (!Svc().settings || !Svc().input) {
+        return;
+    }
+    const std::vector<std::string> order = Svc().settings->GetList("input.player_order");
+    int placed = 0;
+    for (const std::string& wanted : order) {
+        const int count = Svc().input->PadCount();
+        for (int i = placed; i < count; ++i) {
+            if (Svc().input->Pad(i).guid == wanted) {
+                if (i != placed) {
+                    Svc().input->SetPlayer(i, placed);
+                }
+                ++placed;
+                break;
+            }
+        }
+    }
+}
+
 void PlayerScreen::BuildPlayers(ui::Node* list) {
     const input::System& input = *Svc().input;
+    const int connected = input.PadCount();
     std::vector<ui::RowSpec> rows;
     for (int port = 0; port < MAX_PORTS; ++port) {
         const input::PadState& pad = input.Pad(port);
@@ -170,16 +206,24 @@ void PlayerScreen::BuildPlayers(ui::Node* list) {
         if (port == 0) {
             who = who.empty() ? "Keyboard" : who + " + keyboard";
         }
-        // Choosing a pad's row makes it player 1; the pad that was player 1 takes its place.
+        // Choosing a pad's row moves it one port earlier (or swaps with player 1 when already port 2).
         rows.push_back(ValueRow(std::format("players.{}", port + 1), TrF("Player {}", port + 1),
-                                [who] { return who; }, [this, port] {
+                                [who] { return who; }, [this, port, connected] {
                                     if (port > 0 && Svc().input->Pad(port).connected) {
-                                        Svc().input->SetPlayer(port, 0);
-                                        Show(View::Players, "players.1");
+                                        const int target = port - 1;
+                                        Svc().input->SetPlayer(port, target);
+                                        RememberPlayers();
+                                        Svc().player->ReloadButtons();
+                                        Show(View::Players, std::format("players.{}", target + 1));
+                                    } else if (port == 0 && connected > 1) {
+                                        Svc().input->SetPlayer(0, 1);
+                                        RememberPlayers();
+                                        Svc().player->ReloadButtons();
+                                        Show(View::Players, "players.2");
                                     }
                                 }));
     }
-    ui::RowSpec note = ValueRow("players.note", "Pads join in the order they connect; choose one to make it player 1",
+    ui::RowSpec note = ValueRow("players.note", "Choose a connected pad to move it up one player slot",
                                 [] { return std::string(); });
     rows.push_back(std::move(note));
     AddRows(list, std::move(rows), ROW_HEIGHT);
