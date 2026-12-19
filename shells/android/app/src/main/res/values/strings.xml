@@ -12,5 +12,5 @@
     <string name="storage_linked">Linked %1$s directly without copying. Add it as a game folder.</string>
     <string name="import_title">Copying games</string>
     <string name="import_done">Copied %1$d files to %2$s. Add that folder as a game folder.</string>
-    <string name="import_failed">Couldn't copy %1$d files.</string>
+    <string name="import_failed">Couldn\'t copy %1$d files.</string>
 </resources>
