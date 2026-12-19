@@ -31,7 +31,7 @@ std::vector<ui::RowSpec> ReleaseRows(bool with_notes) {
         [] { DownloadAndInstall(); });
     install.description = state.target.method == pal::self_update::Method::ReleasePage
                               ? state.target.reason
-                              : "Verifies SHA-256 checksums before installing";
+                              : "";
     rows.push_back(std::move(install));
     return rows;
 }
@@ -57,7 +57,7 @@ std::vector<ui::RowSpec> UpdateRows() {
     ui::RowSpec automatic = ToggleRow(
         "update.auto", "Check automatically", [] { return system::Store().Get(AUTO_CHECK_KEY); },
         [](bool on) { system::Store().Set(AUTO_CHECK_KEY, on); });
-    automatic.description = "Once a day. Checks GitHub's public release list without sending personal data";
+    automatic.description = "Daily check on GitHub releases";
     rows.push_back(std::move(automatic));
 
     ui::RowSpec beta = ToggleRow(
@@ -67,7 +67,7 @@ std::vector<ui::RowSpec> UpdateRows() {
             Updates().checked_at = 0; // the other list: ask again
             CheckForUpdates(false);
         });
-    beta.description = "Also offer pre-releases, which may have more bugs";
+    beta.description = "Include pre-releases";
     rows.push_back(std::move(beta));
     return rows;
 }

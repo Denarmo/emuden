@@ -21,8 +21,7 @@ std::vector<ui::RowSpec> SystemRows() {
     std::vector<ui::RowSpec> rows;
     rows.push_back(ValueRow("system.version", "Version", [] { return system::Describe(); }));
     ui::RowSpec data = ValueRow("system.data", "Data folder", [] { return PathToUtf8(Svc().data_dir); });
-    data.description = pal::IsPortable() ? "Portable: the \"user\" folder next to the program"
-                                         : "Saves, states, covers and settings";
+    data.description = pal::IsPortable() ? "Portable user folder" : "";
     rows.push_back(std::move(data));
 
     if (pal::GetCaps().child_processes) {
@@ -37,7 +36,6 @@ std::vector<ui::RowSpec> SystemRows() {
                     return install ? PathToUtf8(install->executable) : std::string("Not found");
                 },
                 [id = console.id] { ChooseEnginePath(id); });
-            engine.description = "Pick the engine executable";
             rows.push_back(std::move(engine));
         }
     }
@@ -68,7 +66,7 @@ std::vector<ui::RowSpec> SystemRows() {
                         4.0f);
                 });
         },
-        "Saves logs and redacted settings as a zip (no ROMs, saves, keys, or tokens)"));
+        "Logs and redacted settings (.zip)"));
 
     rows.push_back(ActionRow("system.quit", "Close EmuDEN", [] {
         Svc().stage->Confirm("Close EmuDEN?", "Quits the app and returns to the OS.", "Close",

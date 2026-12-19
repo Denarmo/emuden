@@ -117,8 +117,7 @@ std::vector<ui::RowSpec> CollectionRows() {
             request.title = "New collection";
             request.placeholder = "Name";
             Svc().stage->AskText(std::move(request), Create);
-        },
-        "Collections are shelves of your own on the home screen"));
+        }));
     return rows;
 }
 

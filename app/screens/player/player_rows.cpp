@@ -29,9 +29,8 @@ ui::RowSpec Switch(const char* key, const char* label, bool fallback, const char
 
 std::vector<ui::RowSpec> GameplayRows() {
     std::vector<ui::RowSpec> rows;
-    rows.push_back(Switch("player.resume", "Continue where I left off", true,
-                          "A game opens at the moment it was closed"));
-    rows.push_back(Switch("player.rewind", "Rewind", true, "Keeps the last moments of play to go back to"));
+    rows.push_back(Switch("player.resume", "Continue where I left off", true, ""));
+    rows.push_back(Switch("player.rewind", "Rewind", true, ""));
     rows.push_back(ChoiceRow(
         "player.fast_forward_speed", "Fast-forward speed", {"2x", "3x", "4x", "8x"},
         [] {
@@ -54,7 +53,7 @@ std::vector<ui::RowSpec> GameplayRows() {
 
 std::vector<ui::RowSpec> VideoRows() {
     std::vector<ui::RowSpec> rows;
-    rows.push_back(Switch("player.smooth", "Smooth picture", true, "Off shows sharp pixels"));
+    rows.push_back(Switch("player.smooth", "Smooth picture", true, "Off keeps pixels sharp"));
     {
         const std::vector<std::string> ids = PictureIds();
         std::vector<std::string> names;
@@ -71,7 +70,7 @@ std::vector<ui::RowSpec> VideoRows() {
             [ids](int index) {
                 Svc().settings->SetString(PICTURE_KEY.name(), ids[static_cast<std::size_t>(index)]);
             });
-        picture.description = "Auto picks per-console defaults. Override per console or game in the pause menu";
+        picture.description = "Auto uses console defaults";
         rows.push_back(std::move(picture));
     }
     for (ui::RowSpec& row : DualScreenSettingRows()) {
@@ -79,25 +78,23 @@ std::vector<ui::RowSpec> VideoRows() {
     }
     {
         ui::RowSpec bfi = Switch(BFI_KEY.name().c_str(), BFI_LABEL, false,
-                                 "Sharper motion at 120 Hz and up (device-only, causes flicker)");
+                                 "120 Hz+ only; flickers");
         rows.push_back(std::move(bfi));
         ui::RowSpec strength = ChoiceRow(
             BFI_STRENGTH_KEY.name(), "Black frames", {"Every refresh", "Half (brighter)"},
             [] { return Svc().settings->GetString(BFI_STRENGTH_KEY.name(), "full") == "half" ? 1 : 0; },
             [](int index) { Svc().settings->SetString(BFI_STRENGTH_KEY.name(), index == 1 ? "half" : "full"); });
-        strength.description = "At 180 Hz and up, sets how many refreshes between frames are black";
+        strength.description = "180 Hz+ only";
         rows.push_back(std::move(strength));
     }
-    rows.push_back(Switch("player.overlay_on_second_screen", "Pause menu on the second screen", true,
-                          "Opens the menu beside the game on dual-screen devices"));
-    rows.push_back(Switch("player.swap_displays", "Game on the second screen", false,
-                          "Swaps the game and quick settings on dual-screen devices"));
+    rows.push_back(Switch("player.overlay_on_second_screen", "Pause menu on the second screen", true, ""));
+    rows.push_back(Switch("player.swap_displays", "Game on the second screen", false, ""));
     return rows;
 }
 
 std::vector<ui::RowSpec> ButtonLabelRows() {
     return {Switch("player.pad_by_label", "Buttons by their label", true,
-                   "Matches A to A on every controller. Turn off to map by position")};
+                   "Off maps by button position")};
 }
 
 } // namespace

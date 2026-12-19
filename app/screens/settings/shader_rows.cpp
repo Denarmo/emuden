@@ -76,10 +76,9 @@ std::vector<ui::RowSpec> ShaderRows() {
     std::vector<ui::RowSpec> rows;
     ui::RowSpec github = ValueRow(
         "shaders.github", "Import from GitHub", [] { return JobText(g_import, ""); }, ImportFromGithub);
-    github.description = "A repository of RetroArch shaders (.slangp or .glslp), by its link";
+    github.description = "RetroArch shader repo (.slangp or .glslp)";
     rows.push_back(std::move(github));
-    rows.push_back(ActionRow("shaders.folder", "Import a folder", ImportFromFolder,
-                             "RetroArch shaders already on this device"));
+    rows.push_back(ActionRow("shaders.folder", "Import a folder", ImportFromFolder));
 
     std::vector<fs::path> folders;
     std::error_code error;

@@ -94,18 +94,16 @@ std::vector<ui::RowSpec> ControllerRows() {
         rows.push_back(std::move(row));
     }
     if (count == 0) {
-        rows.push_back(ValueRow("pad.none", "No controller connected",
-                                [] { return std::string("Connect one at any time"); }));
+        rows.push_back(ValueRow("pad.none", "No controller connected", [] { return std::string(); }));
     }
     ui::RowSpec keyboard = ValueRow("pad.keyboard", "Keyboard", [] { return std::string("Player 1"); });
     keyboard.description = "Arrows, Z X A S, Q W, Enter, right Shift";
     rows.push_back(std::move(keyboard));
-    rows.push_back(ActionRow("pad.test", "Test buttons", [] { Svc().stage->Push("controller_test"); },
-                             "Shows what each controller presses"));
+    rows.push_back(ActionRow("pad.test", "Test buttons", [] { Svc().stage->Push("controller_test"); }));
     ui::RowSpec active = ValueRow(
         "pad.active", "Button hints", [] { return LayoutText(Svc().input->ActiveFamily()); },
         [] { Svc().stage->Push("controller_glyphs"); });
-    active.description = "Follow the device used last. Select to see every symbol";
+    active.description = "Open to view symbols";
     rows.push_back(std::move(active));
     return rows;
 }

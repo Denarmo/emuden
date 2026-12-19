@@ -112,7 +112,6 @@ std::vector<ui::RowSpec> DisplayRows() {
                 return best + 1;
             },
             [](int index) { system::SetUiScale(index <= 0 ? 0.0f : UI_SCALES[index - 1]); });
-        size.description = "Text, tiles, and buttons";
         rows.push_back(std::move(size));
     }
     rows.push_back(ChoiceRow(
@@ -150,7 +149,7 @@ std::vector<ui::RowSpec> DisplayRows() {
         ui::RowSpec fullscreen = ToggleRow(
             "window.fullscreen", "Full screen", [] { return Svc().window->Fullscreen(); },
             [](bool on) { SetFullscreen(on); });
-        fullscreen.description = "F11 switches too";
+        fullscreen.description = "F11 toggles";
         rows.push_back(std::move(fullscreen));
     } else {
         rows.push_back(ChoiceRow(
@@ -169,7 +168,7 @@ std::vector<ui::RowSpec> AudioRows() {
         [] { return static_cast<float>(Svc().settings->GetNumber(VOLUME_KEY, 1.0)) * 100.0f; },
         [](float percent) { Svc().settings->SetNumber(VOLUME_KEY, percent / 100.0); },
         [](float percent) { return std::format("{}%", static_cast<int>(percent + 0.5f)); });
-    volume.description = "How loud games play inside EmuDEN; used from the next game started";
+    volume.description = "Applies to the next game launched";
     return {volume};
 }
 

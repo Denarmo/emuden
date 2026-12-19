@@ -86,7 +86,6 @@ const std::vector<std::string>& LayoutNames() {
 ui::RowSpec ModeRow() {
     ui::RowSpec row = ChoiceRow(
         "screens.mode", "Displays", ModeNames(), [] { return Mode(); }, [](int index) { SetMode(index); });
-    row.description = "Where the two screens of a game go on a device with two displays";
     return row;
 }
 
@@ -94,7 +93,6 @@ ui::RowSpec LayoutRow(const gfx::Rect& room) {
     ui::RowSpec row = ChoiceRow(
         "screens.layout", "On one display", LayoutNames(),
         [room] { return static_cast<int>(LayoutFor(room)); }, [](int index) { SetLayout(index); });
-    row.description = "How the two screens of a game share one display";
     return row;
 }
 

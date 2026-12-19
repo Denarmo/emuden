@@ -86,7 +86,7 @@ public:
         : route_(std::move(route)), text_(std::move(text)), bottom_(bottom) {
         focusable = true;
         label = text_;
-        height = bottom_ ? 54.0f : 58.0f;
+        height = bottom_ ? 42.0f : 56.0f;
         if (bottom_) {
             grow = 1.0f;
         }
@@ -100,14 +100,15 @@ protected:
         if (lit || !bottom_) {
             ctx.canvas->FillRect(rect, lit ? theme.panel_strong : theme.panel, theme.radius);
         }
-        const gfx::Rect box{rect.CenterX() - 12, rect.y + (bottom_ ? 6.0f : 8.0f), 24, 24};
+        const gfx::Rect box{rect.CenterX() - 10, rect.y + (bottom_ ? 4.0f : 8.0f), bottom_ ? 20.0f : 24.0f,
+                            bottom_ ? 20.0f : 24.0f};
         if (!DrawRailIcon(*ctx.canvas, route_, box.x, box.y, theme.fg) && !text_.empty()) {
             // An entry a feature added without a picture: its initial in a ring.
             ctx.canvas->StrokeRect(box.Inset(1), theme.fg, 2, 11);
             ui::DrawTextIn(ctx, box, text_.substr(0, 1), theme.text_small, gfx::FONT_BOLD, theme.fg, ui::Align::Center);
         }
-        ui::DrawTextIn(ctx, gfx::Rect{rect.x + 2, rect.y + (bottom_ ? 32.0f : 35.0f), rect.w - 4, 16},
-                       ui::Translate(text_), bottom_ ? 11 : 12, lit ? gfx::FONT_BOLD : gfx::FONT_REGULAR,
+        ui::DrawTextIn(ctx, gfx::Rect{rect.x + 2, rect.y + (bottom_ ? 25.0f : 35.0f), rect.w - 4, 15},
+                       ui::Translate(text_), bottom_ ? 10 : 12, lit ? gfx::FONT_BOLD : gfx::FONT_REGULAR,
                        theme.fg, ui::Align::Center);
     }
 
@@ -124,16 +125,16 @@ public:
         label = "Back";
         focusable = true;
         chrome = true; // the content gets the first focus
-        width = height = 48;
+        width = height = 34;
     }
 
 protected:
     void DrawContent(ui::Context& ctx) override {
         const ui::Theme& theme = *ctx.theme;
         ctx.canvas->FillRect(rect, focused ? theme.panel_strong : theme.panel, theme.radius);
-        const float cx = rect.CenterX() - 2, cy = rect.CenterY();
-        ui::DrawLine(*ctx.canvas, cx + 5, cy - 9, cx - 4, cy, 3, theme.fg);
-        ui::DrawLine(*ctx.canvas, cx - 4, cy, cx + 5, cy + 9, 3, theme.fg);
+        const float cx = rect.CenterX() - 1, cy = rect.CenterY();
+        ui::DrawLine(*ctx.canvas, cx + 4, cy - 7, cx - 3, cy, 2.5f, theme.fg);
+        ui::DrawLine(*ctx.canvas, cx - 3, cy, cx + 4, cy + 7, 2.5f, theme.fg);
     }
 };
 
@@ -221,15 +222,14 @@ ui::Node* BuildRailFrame(ui::Page& page, const std::string& title) {
 
     ui::Node* content = nullptr;
     auto add_content = [&] {
-        content = root.Add(ui::MakeBox(ui::Axis::Column, 16));
+        content = root.Add(ui::MakeBox(ui::Axis::Column, 10));
         content->id = "content";
         content->grow = 1;
         content->pad_left = theme.margin + (bottom ? safe.left : 0.0f);
         content->pad_right = bottom ? (theme.margin + safe.right) : 0.0f;
-        content->pad_top = std::max(slim || bottom ? 20.0f : 28.0f, safe.top + 8.0f);
+        content->pad_top = std::max(10.0f, safe.top + 4.0f);
         if (!title.empty()) {
-            content->Emplace<ui::Label>(title, slim || bottom ? theme.text_title - 4 : theme.text_title,
-                                        gfx::FONT_BOLD);
+            content->Emplace<ui::Label>(title, theme.text_heading, gfx::FONT_BOLD);
         }
     };
 
@@ -291,16 +291,15 @@ ui::Node* BuildRailFrame(ui::Page& page, const std::string& title) {
 ui::Node* BuildPlainFrame(ui::Page& page, const std::string& title) {
     const ui::Theme& theme = *Svc().theme;
     const Services::SafePadding safe = SafeMargins();
-    const bool narrow = SlimRail(PageWidth()) || BottomRail(PageWidth(), PageHeight());
     ui::Node& root = page.Root();
     root.axis = ui::Axis::Column;
-    root.gap = 16;
+    root.gap = 10;
     root.pad_left = theme.margin + safe.left;
     root.pad_right = theme.margin + safe.right;
-    root.pad_top = std::max(28.0f, safe.top + 8.0f);
-    root.pad_bottom = std::max(28.0f, safe.bottom + 8.0f);
+    root.pad_top = std::max(10.0f, safe.top + 4.0f);
+    root.pad_bottom = std::max(8.0f, safe.bottom + 2.0f);
     if (!title.empty()) {
-        root.Emplace<ui::Label>(title, narrow ? theme.text_title - 4 : theme.text_title, gfx::FONT_BOLD);
+        root.Emplace<ui::Label>(title, theme.text_heading, gfx::FONT_BOLD);
     }
     return &root;
 }
@@ -308,15 +307,14 @@ ui::Node* BuildPlainFrame(ui::Page& page, const std::string& title) {
 ui::Node* BuildLevelFrame(ui::Page& page, const std::string& title) {
     const ui::Theme& theme = *Svc().theme;
     const Services::SafePadding safe = SafeMargins();
-    const bool narrow = SlimRail(PageWidth()) || BottomRail(PageWidth(), PageHeight());
     ui::Node& root = page.Root();
     root.axis = ui::Axis::Column;
-    root.gap = 16;
+    root.gap = 8;
     root.pad_left = theme.margin + safe.left;
     root.pad_right = theme.margin + safe.right;
-    root.pad_top = std::max(narrow ? 20.0f : 28.0f, safe.top + 8.0f);
-    root.pad_bottom = std::max(narrow ? 20.0f : 28.0f, safe.bottom + 8.0f);
-    ui::Node* header = root.Add(ui::MakeBox(ui::Axis::Row, 12));
+    root.pad_top = std::max(10.0f, safe.top + 4.0f);
+    root.pad_bottom = std::max(8.0f, safe.bottom + 2.0f);
+    ui::Node* header = root.Add(ui::MakeBox(ui::Axis::Row, 10));
     header->align = ui::Align::Center;
     auto* back = header->Emplace<BackButton>();
     back->on_activate = [&page] {
@@ -324,7 +322,7 @@ ui::Node* BuildLevelFrame(ui::Page& page, const std::string& title) {
             page.GetStage().Pop();
         }
     };
-    header->Emplace<ui::Label>(title, narrow ? theme.text_title - 4 : theme.text_title, gfx::FONT_BOLD);
+    header->Emplace<ui::Label>(title, theme.text_heading, gfx::FONT_BOLD);
     return &root;
 }
 

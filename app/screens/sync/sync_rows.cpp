@@ -39,18 +39,18 @@ const char* CategoryLabel(const std::string& category) {
 
 const char* CategoryHelp(const std::string& category) {
     if (category == sync::STATES) {
-        return "Save states, screenshots, and resume states";
+        return "Includes screenshots and resume state";
     }
     if (category == sync::CONFIG) {
-        return "App settings, per-game settings, and play time (display, folders, and controllers stay local)";
+        return "Excludes display, folders, and controllers";
     }
     if (category == sync::GAMES) {
-        return "Online copy of your games. Each uploads once and downloads on demand";
+        return "Upload once, download on demand";
     }
     if (category == sync::BIOS) {
-        return "Only files in EmuDEN's BIOS folder";
+        return "";
     }
-    return "Battery saves";
+    return "";
 }
 
 std::string StatusText() {
@@ -148,8 +148,7 @@ std::vector<ui::RowSpec> SyncRows() {
         return rows;
     }
     rows.push_back(ActionRow(
-        "sync.setup", TrF("Set up {}", info->name), [id = info->id] { Svc().stage->Push("plugin.view", {{"id", id}}); },
-        "Sign in, choose the server or the folder"));
+        "sync.setup", TrF("Set up {}", info->name), [id = info->id] { Svc().stage->Push("plugin.view", {{"id", id}}); }));
     ui::RowSpec status = ValueRow("sync.now", "Sync now", StatusText, [] { SyncSvc()->SyncNow(); });
     status.description = StatusHelp();
     status.live_description = StatusHelp;
@@ -204,12 +203,11 @@ std::vector<ui::RowSpec> SyncRows() {
         rows.push_back(std::move(row));
     }
     if (std::find(on.begin(), on.end(), sync::GAMES) != on.end()) {
-        rows.push_back(ActionRow("sync.games", "Games", [] { Svc().stage->Push("sync.games"); },
-                                 "Browse and download games uploaded from your devices"));
+        rows.push_back(ActionRow("sync.games", "Games", [] { Svc().stage->Push("sync.games"); }));
         ui::RowSpec upload = ToggleRow(
             "sync.upload_games", "Upload my games", [] { return SyncSvc()->UploadGames(); },
             [](bool value) { SyncSvc()->SetUploadGames(value); });
-        upload.description = "Uploads each game once after saves sync, when nothing is running";
+        upload.description = "Uploads when idle after saves sync";
         rows.push_back(std::move(upload));
         rows.push_back(ValueRow(
             "sync.games_folder", "Downloaded games go to", [] { return PathToUtf8(SyncSvc()->GamesFolder()); },
@@ -236,7 +234,7 @@ std::vector<ui::RowSpec> SyncRows() {
     ui::RowSpec timer = ToggleRow(
         "sync.timer", "Every 15 minutes", [] { return SyncSvc()->IntervalMinutes() > 0; },
         [](bool value) { SyncSvc()->SetIntervalMinutes(value ? 15 : 0); });
-    timer.description = "Also when the app starts and when a game ends";
+    timer.description = "Also on launch and game exit";
     rows.push_back(std::move(timer));
     return rows;
 }

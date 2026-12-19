@@ -195,7 +195,7 @@ std::vector<ui::RowSpec> LanguageRows() {
                 InstallFeaturePlugin(entry.plugin, true); // applies once it is installed
             }
         });
-    row.description = "More languages are available from plugin sources. Multilingual games follow this setting.";
+    row.description = "Also sets language in supported games";
     std::vector<ui::RowSpec> rows;
     rows.push_back(std::move(row));
     return rows;

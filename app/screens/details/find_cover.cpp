@@ -179,7 +179,7 @@ std::vector<ui::RowSpec> CoverRows() {
                 Svc().library->Scan();
             }
         });
-    online.description = "Looks for a hack's own cover by its name; off: the original game's box, tagged";
+    online.description = "Off uses the base game's cover with a tag";
     rows.push_back(std::move(online));
     ui::RowSpec collections = ValueRow(
         "covers.hack_collections", "Hack cover collections",
@@ -226,12 +226,12 @@ std::vector<ui::RowSpec> CoverRows() {
                 RebuildTop();
             });
         });
-    collections.description = "GitHub repositories (owner/repo, comma-separated). Clear to restore default";
+    collections.description = "owner/repo list; clear for default";
     rows.push_back(std::move(collections));
     rows.push_back(KeyRow("covers.retroachievements", "RetroAchievements web API key", RA_KEY,
-                          "Optional: hacks with achievement sets. The key is on your account's settings page"));
+                          "Optional, for hack sets"));
     rows.push_back(KeyRow("covers.steamgriddb", "SteamGridDB API key", GRID_KEY,
-                          "Optional: fan-made covers. The key is on your account's preferences page"));
+                          "Optional, for fan covers"));
     return rows;
 }
 

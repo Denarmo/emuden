@@ -64,7 +64,7 @@ bool AddKeyboardRow(std::vector<ui::RowSpec>& rows) {
     ui::RowSpec row = ChoiceRow(
         "system.keyboard", "Keyboard", {"System", "EmuDEN"}, [] { return PreferSystem() ? 0 : 1; },
         [](int index) { Svc().settings->SetString(KEYBOARD_KEY, index == 0 ? "system" : "emuden"); });
-    row.description = "System uses the OS keyboard. EmuDEN uses the built-in controller keyboard";
+    row.description = "OS keyboard or built-in pad keyboard";
     rows.push_back(std::move(row));
     return true;
 }

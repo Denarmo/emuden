@@ -232,7 +232,7 @@ DEN_REGISTER_SCREEN("patch_game", PatchGameScreen);
 DEN_REGISTER_SETTINGS_GROUP(20, "Library", "Folders, browsing, collections, covers, and patches",
                             50, "ROM hacks", [] {
     return std::vector<ui::RowSpec>{ActionRow("patch.choose", "Patch a game", ChoosePatch,
-                                              "Choose a patch file (IPS, UPS, BPS, APS, PPF, xdelta or a zip) for a game you own")};
+                                              "IPS, UPS, BPS, APS, PPF, xdelta, or zip")};
 });
 
 } // namespace den::app

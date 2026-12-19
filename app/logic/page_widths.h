@@ -16,10 +16,10 @@ inline constexpr float SLIM_RAIL_WIDTH = 84;
 /// below, its rows alone.
 inline constexpr float SETTINGS_SIDE_BY_SIDE_MIN = 720;
 /// The sections column beside the rows, and the gap between them.
-inline constexpr float SETTINGS_SECTIONS_WIDTH = 248;
-inline constexpr float SETTINGS_PANE_GAP = 24;
+inline constexpr float SETTINGS_SECTIONS_WIDTH = 180;
+inline constexpr float SETTINGS_PANE_GAP = 16;
 
-inline constexpr float BOTTOM_RAIL_HEIGHT = 62;
+inline constexpr float BOTTOM_RAIL_HEIGHT = 48;
 
 inline constexpr bool SlimRail(float page_width) {
     return page_width > 0 && page_width < FULL_RAIL_MIN_PAGE;

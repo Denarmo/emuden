@@ -226,8 +226,7 @@ private:
             if (console.update_available) {
                 rows.push_back(ActionRow("console.update", "Update", [console] { Start(console, "updated"); }));
             }
-            rows.push_back(ActionRow("console.repair", "Repair", [console] { Start(console, "repaired"); },
-                                     "Redownloads and verifies the core"));
+            rows.push_back(ActionRow("console.repair", "Repair", [console] { Start(console, "repaired"); }));
             rows.push_back(ActionRow("console.remove", "Remove", [console] {
                 Svc().stage->Confirm(TrF("Remove {}?", console.name),
                                      "Deletes this core. Games, saves, and states stay.", "Remove", [console] {
@@ -260,7 +259,6 @@ private:
                     Svc().plugins->SelectCore(system, cores[static_cast<std::size_t>(index)].id);
                     RebuildTop();
                 });
-            row.description = "Which core plays this console's games";
             rows.push_back(std::move(row));
         } else if (chosen) {
             rows.push_back(ValueRow("console.core", "Core", [text = name(*chosen)] { return text; }));
@@ -269,7 +267,7 @@ private:
         if (chosen) {
             for (const std::string& file : chosen->missing_bios) {
                 ui::RowSpec bios = ValueRow("console.bios." + file, file, [] { return std::string("Missing"); });
-                bios.description = "Put this BIOS file into the BIOS folder";
+                bios.description = "Missing from BIOS folder";
                 rows.push_back(std::move(bios));
             }
             if (!chosen->system_dir.empty()) {
@@ -283,7 +281,7 @@ private:
                     rows.push_back(ActionRow(
                         "console.bios_import", "Add BIOS files",
                         [console, dir = chosen->system_dir] { ImportBios(console, dir); },
-                        "Copies this console's BIOS files from a folder you choose"));
+                        "Copy from a folder"));
                 }
             }
         }
@@ -316,8 +314,7 @@ private:
                 rows.push_back(ActionRow("console.update", "Update", [console] { Start(console, "updated"); }));
             }
             if (!is_android_app) {
-                rows.push_back(ActionRow("console.repair", "Repair", [console] { Start(console, "repaired"); },
-                                         "Redownloads and verifies the core"));
+                rows.push_back(ActionRow("console.repair", "Repair", [console] { Start(console, "repaired"); }));
                 rows.push_back(ActionRow("console.remove", "Remove", [console] {
                     Svc().stage->Confirm(TrF("Remove {}?", console.name),
                                          "Deletes this core. Games, saves, and states stay.", "Remove", [console] {
@@ -379,8 +376,7 @@ private:
                 [system] {
                     Svc().settings->Remove(engine::PathKey(system));
                     RebuildTop();
-                },
-                "Forgets the chosen path and searches again"));
+                }));
         }
         ui::RowSpec screen = ChoiceRow(
             "console.engine_screen", "Screen", {"Same as EmuDEN", "Full screen", "Window"},
@@ -392,7 +388,7 @@ private:
                 system::Store().Set(ENGINE_SCREEN_KEY, std::string(index == 1 ? "fullscreen" : index == 2 ? "window" : "app"),
                                     system::Scope::Console(system));
             });
-        screen.description = "How games open. Override per game in its settings";
+        screen.description = "Override per game";
         rows.push_back(std::move(screen));
         rows.push_back(ValueRow("console.engine_args", "Launch options", [system] {
             const std::vector<std::string> args = Svc().settings->GetList(engine::ArgsKey(system));

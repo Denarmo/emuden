@@ -69,8 +69,7 @@ std::vector<ui::RowSpec> LibraryRows() {
         }
         rows.push_back(std::move(row));
     }
-    rows.push_back(ActionRow("library.add", "Add a game folder", AddFolder,
-                             "Scans subfolders too"));
+    rows.push_back(ActionRow("library.add", "Add a game folder", AddFolder));
     rows.push_back(ValueRow(
         "library.rescan", "Rescan library",
         [] {
@@ -79,7 +78,7 @@ std::vector<ui::RowSpec> LibraryRows() {
         Rescan));
     rows.push_back(ActionRow("library.tidy", "Tidy up library",
                              [] { Svc().stage->Push("library.tidy"); },
-                             "Cleans names, files, and leftovers (previews changes first)"));
+                             "Previews changes first"));
     if (library::tidy::CanUndo(Svc().data_dir)) {
         rows.push_back(ActionRow("library.tidy_undo", "Undo the last tidy-up",
                                  [] { Svc().stage->Push("library.tidy", {{"undo", "1"}}); }));

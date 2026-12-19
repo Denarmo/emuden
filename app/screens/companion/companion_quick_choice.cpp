@@ -138,7 +138,6 @@ ui::RowSpec QuickLayoutRow() {
                 InstallFeaturePlugin(entry.plugin, true);
             }
         });
-    row.description = "How the second screen lays out its quick settings while a game plays";
     return row;
 }
 

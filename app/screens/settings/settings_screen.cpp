@@ -170,6 +170,8 @@ private:
                 auto* button = list->Emplace<ui::Button>(sections[i].title);
                 button->id = "section." + sections[i].title;
                 button->centered = false;
+                button->height = 40;
+                button->SetPadding(12, 0);
                 button->selected = i == current_;
                 button->on_focus = [this, i] {
                     if (current_ != i && focus_after_build_.empty()) {
@@ -181,17 +183,13 @@ private:
             }
             rows_parent = panes;
         }
-        ui::Node* rows = rows_parent->Add(ui::MakeList(8));
+        ui::Node* rows = rows_parent->Add(ui::MakeList(6));
         rows->id = "settings.rows";
-        rows->pad_bottom = 24;
-        if (side_by_side_) {
-            auto* title = rows->Emplace<ui::Label>(active.title, Svc().theme->text_heading, gfx::FONT_BOLD);
-            title->pad_bottom = active.subtitle.empty() ? 6.0f : 2.0f;
-        }
-        if (!active.subtitle.empty()) {
+        rows->pad_bottom = 16;
+        if (!side_by_side_ && !active.subtitle.empty()) {
             auto* sub = rows->Emplace<ui::Label>(active.subtitle, Svc().theme->text_small);
             sub->tone = ui::Tone::Dim;
-            sub->pad_bottom = 8;
+            sub->pad_bottom = 6;
         }
         bool added_any = false;
         for (const SettingsGroup& group : active.groups) {
@@ -204,8 +202,8 @@ private:
             }
             if (!group.title.empty()) {
                 auto heading = ui::MakeHeading(group.title);
-                heading->pad_top = added_any ? 16.0f : 4.0f;
-                heading->pad_bottom = 4.0f;
+                heading->pad_top = added_any ? 12.0f : 0.0f;
+                heading->pad_bottom = 2.0f;
                 rows->Add(std::move(heading));
             }
             AddRows(rows, std::move(group_rows));

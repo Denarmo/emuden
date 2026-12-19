@@ -131,17 +131,14 @@ std::vector<ui::RowSpec> InterfaceRows() {
                 InstallFeaturePlugin(entry.plugin, true);
             }
         });
-    choice.description = "Home layout. Additional layouts come from plugin sources";
     ui::RowSpec animation = ToggleRow(
         std::string(LAUNCH_ANIMATION_KEY), "Launch animation",
         [] { return Svc().settings->GetBool(LAUNCH_ANIMATION_KEY, true); },
         [](bool on) { Svc().settings->SetBool(LAUNCH_ANIMATION_KEY, on); });
-    animation.description = "Drops the cartridge or disc into its slot before launching the game";
     ui::RowSpec sound = ToggleRow(
         std::string(LAUNCH_SOUND_KEY), "Launch sound",
         [] { return Svc().settings->GetBool(LAUNCH_SOUND_KEY, true); },
         [](bool on) { Svc().settings->SetBool(LAUNCH_SOUND_KEY, on); });
-    sound.description = "A short chime with the EmuDEN logo";
     std::vector<ui::RowSpec> rows = {std::move(choice), QuickLayoutRow(), std::move(animation), std::move(sound)};
     for (const plugins::FeaturePlugin& plugin : found) {
         ui::RowSpec row = ValueRow(

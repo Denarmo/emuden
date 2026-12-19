@@ -105,8 +105,7 @@ std::vector<ui::RowSpec> DeviceRows() {
                                                                     : std::string("Already at the device defaults"));
                                      RebuildTop();
                                  });
-        },
-        "What EmuDEN chose for this device"));
+        }));
     return rows;
 }
 

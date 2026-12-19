@@ -90,8 +90,7 @@ ui::RowSpec CompanionRestRow() {
     ui::RowSpec row = ToggleRow(
         COMPANION_REST_KEY, "Dim when not in use", [] { return Enabled(); },
         [](bool on) { Svc().settings->SetBool(COMPANION_REST_KEY, on); });
-    row.description = "Fades quick settings to the EmuDEN logo after 10 seconds idle while playing "
-                      "on the main screen. Tap to wake";
+    row.description = "Fades to the EmuDEN logo after 10 s idle";
     return row;
 }
 

@@ -18,7 +18,7 @@ namespace den::ui {
 namespace {
 
 using input::Nav;
-constexpr float HINT_BAR_HEIGHT = 48;
+constexpr float HINT_BAR_HEIGHT = 32;
 
 } // namespace
 
@@ -130,7 +130,7 @@ struct Stage::Impl {
         const float y = canvas.Height() - HINT_BAR_HEIGHT;
         float x = canvas.Width() - theme.margin;
         std::vector<Hint> hints = page.Hints();
-        const float glyph_h = 26;
+        const float glyph_h = 20;
         // Right of the side panels (the rail); on a narrow page the hints between the first
         // and the last go first, then the spacing shrinks.
         float left = theme.margin;
@@ -155,7 +155,7 @@ struct Stage::Impl {
         }
         for (auto it = hints.rbegin(); it != hints.rend(); ++it) {
             x -= HintWidth(ctx, ctx.family, it->nav, Translate(it->text), glyph_h);
-            DrawHint(ctx, ctx.family, it->nav, Translate(it->text), x, y + 11, glyph_h, theme.fg);
+            DrawHint(ctx, ctx.family, it->nav, Translate(it->text), x, y + 6, glyph_h, theme.fg);
             x -= spacing;
         }
     }
