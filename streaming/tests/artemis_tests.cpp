@@ -125,6 +125,17 @@ TEST_CASE("network quality: selects optimal initial profiles across LAN, Wi-Fi, 
     CHECK(wifi.frame_pacing == FramePacingMode::WarpLowLatency);
     CHECK_FALSE(wifi.hdr);
 
+    // 2a. Clean low-jitter Wi-Fi LAN (6.5 ms RTT, 0.3 ms jitter, 0% loss) avoids the old 35 Mbps bottleneck.
+    const NetworkMetrics clean_wifi_m = ComputeMetricsFromSamples({6.5, 6.8, 6.4, 6.7, 6.6}, 0, 0.04, true);
+    CHECK(clean_wifi_m.estimated_mbps >= 140.0);
+    const ResolvedStreamProfile clean_wifi = SelectOptimalProfile(clean_wifi_m, caps, auto_settings);
+    CHECK(clean_wifi.tier == NetworkTier::GoodWifi);
+    CHECK(clean_wifi.width == 1920);
+    CHECK(clean_wifi.height == 1080);
+    CHECK(clean_wifi.fps == 120);
+    CHECK(clean_wifi.bitrate_kbps >= 60000);
+    CHECK(clean_wifi.frame_pacing == FramePacingMode::WarpLowLatency);
+
     // 2b. 144 Hz display follows panel refresh on LAN while WAN caps at 60 FPS and Cellular at 30 FPS.
     ClientCapabilities caps144 = caps;
     caps144.display_refresh_hz = 144;

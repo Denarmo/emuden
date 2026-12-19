@@ -74,16 +74,17 @@ uniform sampler2D u_tex_v;
 uniform int u_is_nv12;
 out vec4 o_color;
 void main() {
-    float y = (texture(u_tex_y, v_uv).r - 0.062745) * 1.164384;
+    float y = texture(u_tex_y, v_uv).r;
     vec2 uv;
     if (u_is_nv12 != 0) {
         uv = texture(u_tex_uv, v_uv).rg - vec2(0.501961);
     } else {
         uv = vec2(texture(u_tex_u, v_uv).r, texture(u_tex_v, v_uv).r) - vec2(0.501961);
     }
-    float r = y + 1.792741 * uv.y;
-    float g = y - 0.213249 * uv.x - 0.532909 * uv.y;
-    float b = y + 2.112402 * uv.x;
+    // BT.709 full-range (0..255), matching BuildArtemisSdp color_range=1 and emuden-host.
+    float r = y + 1.574800 * uv.y;
+    float g = y - 0.187324 * uv.x - 0.468124 * uv.y;
+    float b = y + 1.855600 * uv.x;
     o_color = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
 }
 )";

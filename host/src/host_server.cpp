@@ -747,6 +747,7 @@ struct HostServer::Impl {
             vp.fps = sess->fps;
             vp.codec = sess->codec;
             vp.bitrate_kbps = sess->bitrate_kbps;
+            vp.quality_vs_speed = optimal.quality_vs_speed;
             vp.fec_percentage = sess->fec_percentage;
             vp.packet_size = sdp.packet_size;
             vp.hdr = sess->hdr;
@@ -1381,7 +1382,12 @@ struct HostServer::Impl {
             {"active_app", JsonString(active_app)},
             {"active_client", JsonString(active_client)},
             {"encoded_fps", JsonNumber(enc_fps)},
+            {"unique_fps", JsonNumber(vstats.unique_fps)},
             {"frames_encoded", JsonNumber(static_cast<double>(vstats.frames_encoded))},
+            {"unique_frames_captured", JsonNumber(static_cast<double>(vstats.unique_frames_captured))},
+            {"duplicate_frames_encoded", JsonNumber(static_cast<double>(vstats.duplicate_frames_encoded))},
+            {"accumulated_frames_dropped", JsonNumber(static_cast<double>(vstats.accumulated_frames_dropped))},
+            {"sender_queue_dropped", JsonNumber(static_cast<double>(vstats.sender_queue_dropped))},
             {"packets_sent", JsonNumber(static_cast<double>(vstats.packets_sent))},
             {"active_codec", JsonString(vstats.active_codec)},
             {"client_video_ping", JsonBool(vstats.client_ping_received)},

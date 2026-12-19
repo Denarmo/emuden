@@ -279,8 +279,8 @@ streaming::StreamSettings ReadConsoleStreamSettingsForHost(const std::string& ho
         if (preset == "ultra") {
             cfg.auto_quality = false;
             cfg.quality_preset = streaming::QualityPreset::UltraLan;
-            cfg.frame_pacing = streaming::FramePacingMode::Smooth;
-            cfg.bitrate_kbps = 60000;
+            cfg.frame_pacing = streaming::FramePacingMode::WarpLowLatency;
+            cfg.bitrate_kbps = 0;
         } else if (preset == "low_latency") {
             cfg.auto_quality = false;
             cfg.quality_preset = streaming::QualityPreset::LowLatency;

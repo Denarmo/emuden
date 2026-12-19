@@ -76,11 +76,13 @@ Codec PickBestCodec(Codec requested, const ClientCapabilities& caps, NetworkTier
 }
 
 double CodecEfficiencyFactor(Codec codec) {
+    // Low-latency 0 B-frame HW encoders gain less compression efficiency than offline encodes;
+    // avoid cutting bitrate too aggressively or fine text and foliage soften.
     switch (codec) {
     case Codec::Av1:
-        return 0.78;
+        return 0.90;
     case Codec::Hevc:
-        return 0.88;
+        return 0.95;
     case Codec::H264:
     case Codec::Auto:
         return 1.0;
@@ -178,10 +180,12 @@ NetworkMetrics ComputeMetricsFromSamples(const std::vector<double>& rtt_samples_
     } else if (is_lan) {
         if (m.min_rtt_ms <= 3.0 && m.jitter_ms <= 1.5 && m.packet_loss_pct <= 0.1) {
             m.estimated_mbps = 250.0;
+        } else if (m.min_rtt_ms <= 10.0 && m.jitter_ms <= 3.0 && m.packet_loss_pct <= 0.5) {
+            m.estimated_mbps = 150.0;
         } else if (m.min_rtt_ms <= 10.0 && m.packet_loss_pct <= 0.5) {
             m.estimated_mbps = 85.0;
         } else {
-            m.estimated_mbps = 30.0;
+            m.estimated_mbps = 35.0;
         }
     } else {
         // TCP Mathis-style BDP heuristic for WAN links when no bulk probe server is available.
@@ -335,18 +339,18 @@ ResolvedStreamProfile SelectOptimalProfile(const NetworkMetrics& metrics,
     case NetworkTier::UltraLan:
         auto_res = {std::max(640, caps.display_width), std::max(360, caps.display_height)};
         auto_fps = panel_hz;
-        base_bitrate = (auto_res.height >= 2160 || auto_fps >= 120) ? 90000 : 65000;
-        min_bitrate = 20000;
-        max_bitrate = 140000;
+        base_bitrate = (auto_res.height >= 2160 || auto_fps >= 120) ? 105000 : 75000;
+        min_bitrate = 25000;
+        max_bitrate = 150000;
         fec = 10;
         auto_pacing = FramePacingMode::WarpLowLatency;
         break;
     case NetworkTier::GoodWifi:
         auto_res = FitToHeight(1440, caps);
         auto_fps = panel_hz;
-        base_bitrate = auto_fps >= 90 ? 45000 : 35000;
-        min_bitrate = 12000;
-        max_bitrate = 80000;
+        base_bitrate = auto_fps >= 90 ? 75000 : 50000;
+        min_bitrate = 15000;
+        max_bitrate = 110000;
         fec = 15;
         auto_pacing = FramePacingMode::WarpLowLatency;
         break;

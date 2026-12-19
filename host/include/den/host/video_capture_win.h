@@ -22,6 +22,7 @@ struct VideoStreamParams {
     int fps = 60;
     streaming::Codec codec = streaming::Codec::Hevc;
     int bitrate_kbps = 50000;
+    int quality_vs_speed = 65;
     int fec_percentage = 15;
     int packet_size = 1392;
     bool hdr = false;
@@ -75,7 +76,12 @@ struct ObservedCursorSnapshot {
 
 struct VideoPipelineStats {
     double encoded_fps = 0.0;
+    double unique_fps = 0.0;
     std::uint64_t frames_encoded = 0;
+    std::uint64_t unique_frames_captured = 0;
+    std::uint64_t duplicate_frames_encoded = 0;
+    std::uint64_t accumulated_frames_dropped = 0;
+    std::uint64_t sender_queue_dropped = 0;
     std::uint64_t packets_sent = 0;
     std::string active_codec;
     bool client_ping_received = false;
