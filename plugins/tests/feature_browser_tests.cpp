@@ -140,8 +140,8 @@ TEST_CASE("browse.any and downloads.setup are explained and kept for official pl
     const std::vector<PermissionLine> lines = PermissionLines(manifest.value().access);
     REQUIRE(lines.size() == 2);
     CHECK(lines[0].text ==
-          "Show any website inside EmuDEN and keep what you download there in EmuDEN's Downloads folder");
-    CHECK(lines[1].text == "Add the games and patches you download to your library");
+          "Opens any site inside EmuDEN and saves downloads to EmuDEN's Downloads folder");
+    CHECK(lines[1].text == "Adds downloaded games and patches to your library");
     CHECK(CheckTrust(manifest.value(), FeaturePlugin::Trust::Official, {}).ok);
     FeatureManifest other = manifest.value();
     other.id = "someone.browser";

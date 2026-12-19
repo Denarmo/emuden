@@ -147,8 +147,8 @@ TEST_CASE("a sync provider's manifest names its categories once each") {
     const auto lines = PermissionLines(manifest->access, manifest->sync_categories);
     bool user = false, local = false;
     for (const PermissionLine& line : lines) {
-        user = user || line.text == "Connect to the server you enter";
-        local = local || line.text == "Connect to apps on this device";
+        user = user || line.text == "Connects to the server you enter";
+        local = local || line.text == "Connects to apps on this device";
     }
     CHECK(user);
     CHECK(local);

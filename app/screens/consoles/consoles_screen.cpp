@@ -111,7 +111,7 @@ std::vector<ui::RowSpec> ConsolesRows() {
         "settings.consoles", "Consoles",
         [] { return std::format("{} of {} ready", ReadyCount(), Svc().plugins->Consoles().size()); },
         [] { Svc().stage->Push("consoles"); });
-    row.description = "Install, repair or remove what plays each console's games";
+    row.description = "Install, repair, or remove console cores";
     return {row, ActionRow("settings.install_file", Tr("install_file.row"), InstallConsoleFromFile,
                            Tr("install_file.row_help"))};
 }

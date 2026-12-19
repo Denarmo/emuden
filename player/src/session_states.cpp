@@ -134,7 +134,7 @@ Status PlayerSession::ReadStateFile(const fs::path& file) {
         payload = state_scratch_;
     }
     if (!core_->LoadState(payload)) {
-        return Status::Fail("The save state does not fit this version of the core.");
+        return Status::Fail("This save state doesn't match the current core version.");
     }
     if (rewind_) {
         rewind_->Clear();
@@ -205,13 +205,13 @@ Status PlayerSession::LoadState(int slot) {
         return Status::Fail("There is no such slot.");
     }
     if (hardcore_) {
-        return Status::Fail("Hardcore mode is on: states cannot be loaded.");
+        return Status::Fail("Save states can't be loaded in hardcore mode.");
     }
     if (!allowed_.save_states) {
         return Status::Fail("This console has no save states.");
     }
     if (together_.party) {
-        return Status::Fail("Not while playing together: it would leave the other device behind.");
+        return Status::Fail("Save states are disabled during multiplayer.");
     }
     pending_resume_ = false;
     const Status loaded = ReadStateFile(paths_.State(slot));

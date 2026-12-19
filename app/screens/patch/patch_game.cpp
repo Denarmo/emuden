@@ -106,7 +106,7 @@ public:
         if (file.base) {
             rows.push_back(ValueRow("patch.base", "Game", [game = file.base->entry.name] { return game; }));
             rows.push_back(ActionRow("patch.install", "Install", [this, id = file.base->entry.id] { Install(id); },
-                                     "A patched copy is added to your library. Your game is not changed."));
+                                     "Adds a patched copy to your library. The original file stays untouched."));
             AddRows(list, std::move(rows));
             return;
         }
@@ -117,7 +117,7 @@ public:
             return;
         }
         AddRows(list, std::move(rows));
-        AddText(list, "This patch does not say which game it is for. Choose the game:", ui::Tone::Dim);
+        AddText(list, "This patch doesn't specify a game. Pick one:", ui::Tone::Dim);
         std::vector<ui::RowSpec> games;
         int index = 0;
         for (const library::Entry& game : file.choices) {

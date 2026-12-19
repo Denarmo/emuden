@@ -179,7 +179,7 @@ void Finish(const update::Release& release) {
         state.restart_pending = true;
         Svc().stage->Confirm(
             TrF("Restart to update to {}?", version),
-            "EmuDEN closes, puts the new version in place and starts again. Your games, saves and settings stay.",
+            "EmuDEN will close, install the update, and restart. Your games, saves, and settings stay.",
             "Restart now",
             [version] {
                 const update::PortableLayout layout = update::LayoutFor(Updates().target.location);

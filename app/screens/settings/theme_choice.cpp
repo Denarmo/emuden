@@ -184,7 +184,7 @@ ui::RowSpec ThemeRow() {
                 InstallFeaturePlugin(entry.plugin, true);
             }
         });
-    row.description = "More themes come from plugin sources, like Home interfaces";
+    row.description = "Additional themes come from plugin sources";
     return row;
 }
 

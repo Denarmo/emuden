@@ -21,8 +21,8 @@ public:
         Root().gap = 10;
         Root().justify = ui::Align::Center;
         Root().Emplace<ui::Label>("Apps", svc.theme->text_title, gfx::FONT_BOLD);
-        for (const char* line : {"Choose an app on the other screen.",
-                                 "While a game runs, the quick settings here open one beside it."}) {
+        for (const char* line : {"Pick an app on the other screen.",
+                                 "Quick settings open here beside the game while playing."}) {
             Root().Emplace<ui::Label>(line)->tone = ui::Tone::Dim;
         }
     }

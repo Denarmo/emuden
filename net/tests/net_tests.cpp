@@ -131,7 +131,7 @@ TEST_CASE("a guest joins a host with the same game and is refused with another",
             refused.value()->Update(now);
         },
         [&] { return refused.value()->GetState() == Party::State::Ended; }));
-    CHECK(refused.value()->EndReason().find("another version") != std::string::npos);
+    CHECK(refused.value()->EndReason().find("Different version") != std::string::npos);
     CHECK(host.value()->GetState() == Party::State::Hosting);
 
     auto guest = Party::Join(address, Game("Guest"));

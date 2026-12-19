@@ -38,7 +38,7 @@ std::vector<ui::RowSpec> SystemRows() {
                     return install ? PathToUtf8(install->executable) : std::string("Not found");
                 },
                 [id = console.id] { ChooseEnginePath(id); });
-            engine.description = "Choose the engine's program";
+            engine.description = "Pick the engine executable";
             rows.push_back(std::move(engine));
         }
     }
@@ -72,7 +72,7 @@ std::vector<ui::RowSpec> SystemRows() {
         "Saves logs and redacted settings as a zip (no ROMs, saves, keys, or tokens)"));
 
     rows.push_back(ActionRow("system.quit", "Close EmuDEN", [] {
-        Svc().stage->Confirm("Close EmuDEN?", "The app closes and returns to the system.", "Close",
+        Svc().stage->Confirm("Close EmuDEN?", "Quits the app and returns to the OS.", "Close",
                              [] { Svc().quit = true; });
     }));
     return rows;

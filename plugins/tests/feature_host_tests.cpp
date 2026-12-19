@@ -171,7 +171,7 @@ TEST_CASE("a feature manifest is read and its permissions are explained") {
     const std::vector<PermissionLine> lines = PermissionLines(m.access);
     REQUIRE(lines.size() == 6);
     CHECK(lines[0].text == "Open pages of www.hackdex.app in your browser");
-    CHECK(lines[3].text == "See which games of these consoles you have: gb, gbc, gba, nds");
+    CHECK(lines[3].text == "Reads your game list for: gb, gbc, gba, nds");
     CHECK(CheckTrust(m, FeaturePlugin::Trust::Official, {}).ok);
     CHECK_FALSE(IsFeatureManifest(R"({"id":"emuden.gba","kind":"console"})"));
 }

@@ -188,13 +188,13 @@ void ShowEvent(const Event& event) {
         Svc().stage->Toast("RetroAchievements: " + event.text, 5.0f);
         break;
     case EventKind::Disconnected:
-        Svc().stage->Toast("RetroAchievements cannot be reached; unlocks are sent when it is back", 5.0f);
+        Svc().stage->Toast("Can't reach RetroAchievements. Unlocks will sync when it's back.", 5.0f);
         break;
     case EventKind::Reconnected:
-        Svc().stage->Toast("RetroAchievements is back: the waiting unlocks were sent");
+        Svc().stage->Toast("RetroAchievements is back. Sent queued unlocks.");
         break;
     case EventKind::ResetWanted:
-        Svc().stage->Toast("Hardcore is on: the game starts again", 4.0f);
+        Svc().stage->Toast("Hardcore mode is on. Restarting the game.", 4.0f);
         break;
     }
 }

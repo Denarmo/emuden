@@ -59,11 +59,11 @@ std::string Mismatch(const GameInfo& host, const GameInfo& guest) {
         return "The host plays a game of another console.";
     }
     if (host.mode != guest.mode || host.core != guest.core) {
-        return "The host plays with " + host.core + " and this device with " + guest.core +
-               ". Update EmuDEN and the console on both.";
+        return "The host is using " + host.core + ", and this device is using " + guest.core +
+               ". Update EmuDEN and the console plugin on both.";
     }
     if (host.mode == Mode::Lockstep && host.rom_hash != guest.rom_hash) {
-        return "The host has another version of this game. Both need the same game file.";
+        return "Different version of this game on the host. Both devices need the same ROM.";
     }
     return {};
 }
@@ -97,7 +97,7 @@ Result<std::unique_ptr<Party>> Party::Host(GameInfo info, std::uint16_t port, st
     beacon.id = RandomId();
     auto announcer = Announcer::Start(std::move(beacon), discovery_port);
     if (!announcer) {
-        return Status::Fail("This device cannot show itself on the network: " + announcer.error());
+        return Status::Fail("Couldn't advertise this device on the network: " + announcer.error());
     }
     party->announcer_ = announcer.take();
     log::Info("net", "hosting {} on port {}", party->local_.title, party->listener_->Port());
@@ -186,7 +186,7 @@ void Party::Accept(double now) {
     Reader reader(message->body);
     GameInfo guest;
     if (message->type != HELLO || !Get(reader, guest)) {
-        pending_->Close("This device runs another version of EmuDEN. Update both.");
+        pending_->Close("This device is on another version of EmuDEN. Update both.");
         pending_.reset();
         return;
     }
@@ -218,7 +218,7 @@ void Party::Handle(const Message& message) {
         if (!host_ && state_ == State::Connecting) {
             GameInfo host;
             if (!Get(reader, host)) {
-                return Dropped("The host runs another version of EmuDEN. Update both.");
+                return Dropped("The host is on another version of EmuDEN. Update both.");
             }
             peer_ = std::move(host);
             state_ = State::Joined;

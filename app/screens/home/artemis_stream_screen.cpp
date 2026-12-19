@@ -252,14 +252,14 @@ public:
             }));
 
         rows.push_back(ActionRow(
-            "artemis_stream.disconnect", "Quit Stream & Remove Virtual Display",
+            "artemis_stream.disconnect", "Quit stream",
             [this] { DisconnectAndLeave(); },
-            "Ends the stream and triggers Apollo /cancel to restore physical monitors"));
+            "Stops the stream and restores your PC's monitors"));
 
         AddRows(list, std::move(rows));
 
         auto* note = panel->Emplace<ui::Label>(
-            "Monitor isolation: run tools/configure_apollo_virtual_display.ps1 on PC",
+            "For Apollo monitor switching, run tools/configure_apollo_virtual_display.ps1 on your PC",
             theme.text_small);
         note->tone = ui::Tone::Dim;
         note->pad_top = 4;

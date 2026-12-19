@@ -99,26 +99,26 @@ public:
         AddFact(list, "Version", plugin.version);
         if (careful) {
             auto* warning = list->Emplace<Paragraph>(
-                TrF("EmuDEN did not check this plugin. {} it only if you trust {}.", allow ? "Run" : "Install",
-                            plugin.publisher.empty() ? std::string("where it comes from") : plugin.publisher),
+                TrF("EmuDEN hasn't reviewed this plugin. {} it only if you trust {}.", allow ? "Run" : "Install",
+                            plugin.publisher.empty() ? std::string("its publisher") : plugin.publisher),
                 TextWidth());
             warning->boxed = true;
             warning->font = gfx::FONT_BOLD;
         }
         if (update && !plugin.new_permissions.empty()) {
-            AddHeading(list, "New with this update, it will be able to");
+            AddHeading(list, "New permissions requested");
             AddPermissions(list, plugin.new_permissions, "consent.new");
-            AddHeading(list, "It already can");
+            AddHeading(list, "Already allowed");
         } else {
-            AddHeading(list, "It will be able to");
+            AddHeading(list, "Permissions");
         }
         AddPermissions(list, plugin.permissions, "consent.has");
         if (plugin.permissions.empty() && plugin.new_permissions.empty()) {
-            list->Emplace<ui::Label>("Nothing beyond showing its own pages.")->tone = ui::Tone::Dim;
+            list->Emplace<ui::Label>("Only displays its own pages.")->tone = ui::Tone::Dim;
         }
         auto* never = list->Emplace<Paragraph>(
-            "No plugin can read your saves or game files, reach other sites than the ones named here, "
-            "or run programs.",
+            "Plugins can't read your saves or game files, contact unlisted sites, "
+            "or run executables.",
             TextWidth());
         never->tone = ui::Tone::Dim;
         never->size = Svc().theme->text_small;
@@ -222,13 +222,13 @@ public:
                 Svc().stage->Toast("Reloaded");
             }));
         }
-        rows.push_back(ToggleRow("manage.delete_data", "When removing, also delete its data",
+        rows.push_back(ToggleRow("manage.delete_data", "Delete plugin data when removing",
                                  [this] { return delete_data_; }, [this](bool on) { delete_data_ = on; }));
-        rows.push_back(ToggleRow("manage.delete_hacks", "When removing, also remove the hacks it installed",
+        rows.push_back(ToggleRow("manage.delete_hacks", "Remove installed hacks when removing",
                                  [this] { return delete_hacks_; }, [this](bool on) { delete_hacks_ = on; }));
         const bool mods = plugin.applied_mods > 0;
         if (mods) {
-            rows.push_back(ToggleRow("manage.undo_mods", "When removing, also undo what it set up in your games",
+            rows.push_back(ToggleRow("manage.undo_mods", "Undo changes made to games when removing",
                                      [this] { return undo_mods_; }, [this](bool on) { undo_mods_ = on; }));
         }
         rows.push_back(ValueRow(
@@ -237,12 +237,12 @@ public:
                 if (FeaturePluginJob(id)) {
                     return;
                 }
-                std::string message = delete_data_ ? "The plugin and its data are deleted." : "Its data is kept.";
-                message += delete_hacks_ ? " The hacks it installed are removed from the library."
-                                         : " The hacks it installed stay in your library.";
+                std::string message = delete_data_ ? "Deletes this plugin and its data." : "Keeps its data.";
+                message += delete_hacks_ ? " Removes the hacks it installed."
+                                         : " Leaves installed hacks in your library.";
                 if (mods) {
-                    message += undo_mods_ ? " What it set up in your games is undone."
-                                          : " What it set up in your games stays; installing it again can undo it.";
+                    message += undo_mods_ ? " Undoes its changes to your games."
+                                          : " Leaves its game changes in place. Reinstall it later to undo them.";
                 }
                 GetStage().Confirm(TrF("Remove {}?", name), message, "Remove", [this, id, mods, name] {
                     TrackFeaturePluginJob(id, name, "was removed",

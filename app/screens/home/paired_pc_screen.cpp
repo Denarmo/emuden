@@ -389,8 +389,8 @@ void StartNetworkProbeForHost(const streaming::HostProfile& host, bool apply_set
                                 metrics_out->min_rtt_ms, profile_out->summary),
                     4.0f);
             } else {
-                Svc().stage->Toast("Host did not reply to probe; applied safe " +
-                                       streaming::TierLabel(profile_out->tier) + " profile.",
+                Svc().stage->Toast("Host didn't reply to the probe. Using " +
+                                       streaming::TierLabel(profile_out->tier) + ".",
                                    3.5f);
             }
             RebuildTop();
@@ -440,7 +440,7 @@ void RefreshPairedHostApps(const streaming::HostProfile& host) {
 void UnpairSavedHost(const streaming::HostProfile& host, std::function<void()> on_done) {
     Svc().stage->Confirm(
         "Unpair " + host.name + "?",
-        "Unpairs this PC and removes its tab from EmuDEN. You can pair it again later from PC Streaming.",
+        "Removes this PC's tab from EmuDEN. You can pair it again anytime in PC Streaming.",
         "Unpair",
         [host, on_done = std::move(on_done)] {
             const std::filesystem::path dir = StreamingDir();

@@ -121,24 +121,24 @@ public:
                 Svc().library->RetryCovers();
                 Svc().library->Scan();
             }
-            list->Emplace<ui::Label>(TrF("All {} games have clean names already. Games without box art "
-                                                 "look for it again.",
+            list->Emplace<ui::Label>(TrF("All {} games already have clean names. Missing box art "
+                                                 "will retry in the background.",
                                                  plan_.games));
             rows.push_back(ActionRow("tidy.close", "Close", [this] { GetStage().Pop(); }));
             AddRows(list, std::move(rows));
             return;
         }
-        list->Emplace<ui::Label>(std::format("{} a clean name, {} a clean name shown (the file stays), {} go.",
-                                             Count(renames, "file gets", "files get"),
-                                             Count(names, "game gets", "games get"),
-                                             Count(junk, "leftover file or empty folder", "leftover files and empty folders")));
+        list->Emplace<ui::Label>(std::format("Renames {}, cleans {} display name{} (file stays), deletes {}.",
+                                             Count(renames, "file", "files"),
+                                             names, names == 1 ? "" : "s",
+                                             Count(junk, "leftover or empty folder", "leftovers and empty folders")));
         if (hacks > 0) {
-            list->Emplace<ui::Label>(std::format("{} with the game {} made from (the files stay where they are).",
-                                                 Count(hacks, "hack goes", "hacks go"), hacks == 1 ? "it was" : "they were"));
+            list->Emplace<ui::Label>(std::format("Groups {} with {} base game (files stay in place).",
+                                                 Count(hacks, "hack", "hacks"), hacks == 1 ? "its" : "their"));
         }
-        list->Emplace<ui::Label>("Saves, states, play time and game settings go with the new names. Games without "
-                                 "box art look for it again; a hack finds the box of the game it was made from by "
-                                 "its header and gets the HACK sticker.")
+        list->Emplace<ui::Label>("Saves, states, play time, and per-game settings follow the new names. Missing "
+                                 "covers retry automatically; hacks fall back to their base game's cover with a "
+                                 "HACK tag.")
             ->tone = ui::Tone::Dim;
         rows.push_back(ActionRow("tidy.go", "Tidy up", [this] { Apply(); }));
         rows.push_back(ActionRow("tidy.cancel", "Cancel", [this] { GetStage().Pop(); }));

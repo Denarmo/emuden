@@ -593,7 +593,7 @@ std::vector<ui::RowSpec> TouchSettingRows() {
                               : std::format("{} built-in", all.size());
         },
         [] { Svc().stage->Push("touch_skins"); });
-    skins.description = "Choose per-console skins, import .deltaskin files, or browse online providers";
+    skins.description = "Per-console skins, .deltaskin imports, and online skin sites";
     rows.push_back(std::move(skins));
     return rows;
 }

@@ -185,7 +185,7 @@ void PlayerScreen::BuildMain(ui::Node* list) {
                                          GetStage().Confirm(WIDESCREEN_TITLE, WIDESCREEN_TEXT, "Start again",
                                                             [this, on] { SetWidescreen(on); });
                                      });
-        wide.description = WidescreenRestarts() ? "For this game; it starts again from the beginning"
+        wide.description = WidescreenRestarts() ? "For this game (restarts from the beginning)"
                                                 : "For this game";
         rows.push_back(std::move(wide));
     }
@@ -252,7 +252,7 @@ void PlayerScreen::BuildMain(ui::Node* list) {
     rows.clear();
     if (snapshot.can_reset) {
         rows.push_back(ActionRow("menu.reset", "Reset", [this] {
-            GetStage().Confirm("Reset the game?", "The game starts again. Progress that is not saved is lost.",
+            GetStage().Confirm("Reset the game?", "Restarts the game. Unsaved progress will be lost.",
                                "Reset", [this] {
                                    Svc().player->Reset();
                                    CloseMenu();

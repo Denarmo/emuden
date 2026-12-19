@@ -114,7 +114,7 @@ void Fallback::Update(ui::Stage& stage) {
     const std::string folder = PathToUtf8(file.path.parent_path());
     stage.Confirm(
         TrF("Install {}?", file.name),
-        TrF("It appeared in {} after this page was opened. EmuDEN takes a copy; your download stays where it is.",
+        TrF("Found in {} after opening this page. EmuDEN copies the file and leaves your download in place.",
                     folder),
         "Install",
         [shared = shared_, file, host = host_, dir = folder_.empty() ? InboxDir() : folder_] {
@@ -161,15 +161,15 @@ void Fallback::Draw(ui::Context& ctx, const gfx::Rect& area, bool selected) {
     if (!reason_.empty()) {
         paragraph(reason_, theme.text_dim);
     }
-    paragraph("Browse the site in your own browser and press its download button there.", theme.fg);
+    paragraph("Browse the site in your browser and download the file there.", theme.fg);
     if (watch_) {
-        paragraph(TrF("EmuDEN watches {} and offers to install the {} files that arrive after now. "
-                              "Files that were already there are left alone, and ROM images are never taken.",
+        paragraph(TrF("EmuDEN watches {} and offers to install new {} files. "
+                              "Older files are ignored, and ROM images are skipped.",
                               Watching(), List(wanted_)),
                   theme.fg);
     } else {
-        paragraph("EmuDEN found no Downloads folder to watch on this device, so a file downloaded there "
-                  "cannot be picked up from this page.",
+        paragraph("No Downloads folder found to watch on this device, so downloads can't "
+                  "be imported from this page.",
                   theme.fg);
     }
 

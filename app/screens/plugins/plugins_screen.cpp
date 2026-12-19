@@ -83,8 +83,8 @@ public:
         const float room = RailContentWidth(width_ > 0 ? width_ : 1280.0f, PageHeight(), svc.theme->margin);
         if (!host) {
             auto* text = content->Emplace<Paragraph>(
-                "Plugins add features to EmuDEN, such as installing ROM hacks on your own games. "
-                "This version cannot run them yet.",
+                "Plugins add features like installing ROM hacks. "
+                "This build can't run them yet.",
                 std::min(room, 720.0f));
             text->tone = ui::Tone::Dim;
             return;
@@ -152,8 +152,8 @@ public:
             rows.push_back(std::move(row));
         }
         if (rows.empty()) {
-            list->Emplace<ui::Label>(installed.empty() ? "Your plugin sources offer nothing yet."
-                                                       : "Everything your sources offer is installed.")
+            list->Emplace<ui::Label>(installed.empty() ? "Nothing available from your sources yet."
+                                                       : "All plugins from your sources are installed.")
                 ->tone = ui::Tone::Dim;
         }
         AddRows(list, std::move(rows));
@@ -179,7 +179,7 @@ public:
         ui::RowSpec sources = ValueRow(
             "plugins.sources", "Plugin sources", [] { return std::format("{}", Svc().plugins->Sources().size()); },
             [] { Svc().stage->Push("settings", {{"section", "Plugins"}}); });
-        sources.description = "Where plugins come from: EmuDEN's own source and the ones you added";
+        sources.description = "EmuDEN's official source plus any sources you added";
         rows.push_back(std::move(sources));
         AddRows(list, std::move(rows));
     }

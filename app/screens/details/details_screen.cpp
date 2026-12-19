@@ -312,9 +312,9 @@ public:
                 const std::string filename = PathToUtf8(PathFromUtf8(game.path).filename());
                 const std::string detail =
                     game.size_bytes > 0
-                        ? std::format("Permanently delete \"{}\" ({}, {}) from this device? Your saves and play time stay safe.",
+                        ? std::format("Permanently delete \"{}\" ({}, {}) from this device? Saves and play time stay.",
                                       game.name, filename, SizeText(game.size_bytes))
-                        : std::format("Permanently delete \"{}\" ({}) from this device? Your saves and play time stay safe.",
+                        : std::format("Permanently delete \"{}\" ({}) from this device? Saves and play time stay.",
                                       game.name, filename);
                 const std::weak_ptr<bool> alive = alive_;
                 Svc().stage->Confirm("Delete from device?", detail, "Delete", [alive, game] {

@@ -246,7 +246,7 @@ void PlayerSession::TakeStateFromPeer() {
     }
     if (!core_->LoadState(payload)) {
         log::Error("player", "the host's state does not load");
-        party.Leave("The host's game does not load here. Both need the same core.");
+        party.Leave("Couldn't load the host's game. Both devices need the same core.");
         return;
     }
     audio_.Clear();

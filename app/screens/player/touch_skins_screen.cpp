@@ -35,11 +35,11 @@ struct SkinProvider {
 
 constexpr SkinProvider kSkinProviders[] = {
     {"deltastyles", "DeltaStyles", "https://deltastyles.com",
-     "Large community gallery of portrait & landscape .deltaskin themes"},
+     "Community gallery of portrait and landscape .deltaskin themes"},
     {"skins4delta", "Skins4Delta", "https://skins4delta.com",
-     "Curated catalog of retro handheld and console .deltaskin skins"},
+     "Catalog of retro handheld and console .deltaskin skins"},
     {"delta_github", "Delta Skins Directory", "https://delta-skins.github.io",
-     "Open-source GitHub directory of .deltaskin downloads"},
+     "Open-source GitHub list of .deltaskin downloads"},
 };
 
 std::string SystemDisplayName(std::string_view system_id) {
@@ -302,7 +302,7 @@ private:
         provider_rows.push_back(ActionRow(
             "skin.provider.custom", "Browse custom skin provider URL\xE2\x80\xA6",
             [preferred_system] { OpenCustomProviderPrompt(preferred_system); },
-            "Open any web address to download and auto-install .deltaskin skins"));
+            "Open any site to download and install .deltaskin skins"));
         AddRows(list, std::move(provider_rows));
     }
 };

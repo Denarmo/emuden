@@ -57,7 +57,7 @@ std::vector<ui::RowSpec> PlayerRows() {
             [ids](int index) {
                 Svc().settings->SetString(PICTURE_KEY.name(), ids[static_cast<std::size_t>(index)]);
             });
-        picture.description = "Auto gives every console its own; a console or a game can have another in the pause menu";
+        picture.description = "Auto picks per-console defaults. Override per console or game in the pause menu";
         rows.push_back(std::move(picture));
     }
     for (ui::RowSpec& row : DualScreenSettingRows()) {
@@ -65,22 +65,21 @@ std::vector<ui::RowSpec> PlayerRows() {
     }
     {
         ui::RowSpec bfi = Switch(BFI_KEY.name().c_str(), BFI_LABEL, false,
-                                 "Sharper motion at 120 Hz and above, on this device only; a console or a game "
-                                 "can have its own in its settings. It flickers");
+                                 "Sharper motion at 120 Hz and up (device-only, causes flicker)");
         rows.push_back(std::move(bfi));
         ui::RowSpec strength = ChoiceRow(
-            BFI_STRENGTH_KEY.name(), "Black frames", {"Every refresh between", "Half of them, brighter"},
+            BFI_STRENGTH_KEY.name(), "Black frames", {"Every refresh", "Half (brighter)"},
             [] { return Svc().settings->GetString(BFI_STRENGTH_KEY.name(), "full") == "half" ? 1 : 0; },
             [](int index) { Svc().settings->SetString(BFI_STRENGTH_KEY.name(), index == 1 ? "half" : "full"); });
-        strength.description = "At 180 Hz and above, how many refreshes between the game's frames are black";
+        strength.description = "At 180 Hz and up, sets how many refreshes between frames are black";
         rows.push_back(std::move(strength));
     }
     rows.push_back(Switch("player.overlay_on_second_screen", "Pause menu on the second screen", true,
-                          "With two displays the menu opens beside the game, not over it"));
+                          "Opens the menu beside the game on dual-screen devices"));
     rows.push_back(Switch("player.swap_displays", "Game on the second screen", false,
-                          "With two displays the game and the quick settings change places"));
+                          "Swaps the game and quick settings on dual-screen devices"));
     rows.push_back(Switch("player.pad_by_label", "Buttons by their label", true,
-                          "A is A on every pad; off uses the place of the button"));
+                          "Matches A to A on every controller. Turn off to map by position"));
     rows.push_back(ChoiceRow(
         "player.fps_overlay", "Frame rate", {"Off", "On", "With a graph"},
         [] {

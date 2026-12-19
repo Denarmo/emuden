@@ -131,13 +131,12 @@ std::vector<ui::RowSpec> InterfaceRows() {
                 InstallFeaturePlugin(entry.plugin, true);
             }
         });
-    choice.description = "How the first screen shows your games. Interfaces come from plugin sources, like consoles";
+    choice.description = "Home layout. Additional layouts come from plugin sources";
     ui::RowSpec animation = ToggleRow(
         std::string(LAUNCH_ANIMATION_KEY), "Launch animation",
         [] { return Svc().settings->GetBool(LAUNCH_ANIMATION_KEY, true); },
         [](bool on) { Svc().settings->SetBool(LAUNCH_ANIMATION_KEY, on); });
-    animation.description = "The game's cartridge or disc drops into its slot, then the EmuDEN logo shows while "
-                            "the game starts";
+    animation.description = "Drops the cartridge or disc into its slot before launching the game";
     ui::RowSpec sound = ToggleRow(
         std::string(LAUNCH_SOUND_KEY), "Launch sound",
         [] { return Svc().settings->GetBool(LAUNCH_SOUND_KEY, true); },

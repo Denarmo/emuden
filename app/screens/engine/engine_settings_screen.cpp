@@ -146,10 +146,10 @@ public:
                 }
             }
         }
-        std::string title = console ? console->name + " — Engine Settings" : "Engine Settings";
+        std::string title = console ? console->name + ": Engine Settings" : "Engine Settings";
         if (explicit_core) {
             const std::string cname = explicit_core->name.empty() ? explicit_core->id : explicit_core->name;
-            title = cname + " — Engine Settings";
+            title = cname + ": Engine Settings";
         }
         ui::Node* content = BuildLevelFrame(*this, title);
         ui::Node* list = content->Add(ui::MakeList(8));
@@ -189,7 +189,7 @@ private:
 
         if (schema.empty()) {
             list->Emplace<ui::Label>(
-                    "No engine settings are cached yet. Open a game once so the engine can report its settings.")
+                    "No engine settings yet. Open a game once so the engine can list them.")
                 ->tone = ui::Tone::Dim;
             return;
         }
@@ -221,7 +221,7 @@ private:
             "engine_settings.reset", "Reset engine settings",
             [core_id, name = console.name] {
                 Svc().stage->Confirm("Reset engine settings?",
-                                     "Restores all engine settings for " + name + " back to their defaults.",
+                                     "Resets all engine settings for " + name + " to defaults.",
                                      "Reset", [core_id] {
                                          player::ClearAllEngineOptions(*Svc().settings, core_id);
                                          Svc().stage->Toast("Engine settings reset to defaults");
@@ -236,7 +236,7 @@ private:
         const std::vector<KnownOption> options = KnownOptionsFor(core);
         if (options.empty()) {
             list->Emplace<ui::Label>(
-                    "No core options are cached yet. Open a game once so the core can report its options.")
+                    "No core options yet. Open a game once so the core can list them.")
                 ->tone = ui::Tone::Dim;
             return;
         }
@@ -307,7 +307,7 @@ private:
             "engine_settings.reset", "Reset core options",
             [core, core_options_name, scope, options] {
                 Svc().stage->Confirm("Reset core options?",
-                                     "Restores all core options for this console back to their defaults.", "Reset",
+                                     "Resets all core options for this console to defaults.", "Reset",
                                      [core, core_options_name, scope, options] {
                                          for (const KnownOption& option : options) {
                                              Svc().settings->Remove(GlobalOptionKey(core_options_name, option.key));

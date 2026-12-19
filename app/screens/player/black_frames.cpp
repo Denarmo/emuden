@@ -46,7 +46,7 @@ ui::RowSpec BfiConsoleRow(const std::string& system) {
         "console.bfi", BFI_LABEL,
         [system] { return system::Store().Get(BFI_KEY, system::Scope::Console(system)); },
         [system](bool on) { system::Store().Set(BFI_KEY, on, system::Scope::Console(system)); });
-    row.description = "On this device only. Needs a display at a whole multiple of the game's rate, such as 120 Hz";
+    row.description = "Device-only. Needs a refresh rate multiple of the game's FPS (such as 120 Hz)";
     return row;
 }
 

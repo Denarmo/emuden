@@ -227,10 +227,10 @@ private:
                 rows.push_back(ActionRow("console.update", "Update", [console] { Start(console, "updated"); }));
             }
             rows.push_back(ActionRow("console.repair", "Repair", [console] { Start(console, "repaired"); },
-                                     "Downloads and checks the core again"));
+                                     "Redownloads and verifies the core"));
             rows.push_back(ActionRow("console.remove", "Remove", [console] {
                 Svc().stage->Confirm(TrF("Remove {}?", console.name),
-                                     "Its core is deleted. Games, saves and states stay.", "Remove", [console] {
+                                     "Deletes this core. Games, saves, and states stay.", "Remove", [console] {
                                          TrackConsoleJob(console.id, console.name, "removed",
                                                          Svc().plugins->Remove(console.id));
                                      });
@@ -317,10 +317,10 @@ private:
             }
             if (!is_android_app) {
                 rows.push_back(ActionRow("console.repair", "Repair", [console] { Start(console, "repaired"); },
-                                         "Downloads and checks the core again"));
+                                         "Redownloads and verifies the core"));
                 rows.push_back(ActionRow("console.remove", "Remove", [console] {
                     Svc().stage->Confirm(TrF("Remove {}?", console.name),
-                                         "Its core is deleted. Games, saves and states stay.", "Remove", [console] {
+                                         "Deletes this core. Games, saves, and states stay.", "Remove", [console] {
                                              TrackConsoleJob(console.id, console.name, "removed",
                                                              Svc().plugins->Remove(console.id));
                                          });
@@ -351,8 +351,8 @@ private:
                 return found && found->installed ? (found->name.empty() ? found->id : found->name)
                                                  : std::string("Not installed");
             });
-            row.description = "These games run in " + (app->name.empty() ? app->id : app->name) +
-                              ", an app of its own that EmuDEN starts";
+            row.description = "Runs in " + (app->name.empty() ? app->id : app->name) +
+                              ", an external app started by EmuDEN";
             rows.push_back(std::move(row));
             append_extensions();
             if (!console.source.empty()) {
@@ -370,7 +370,7 @@ private:
             [system] { ChooseEnginePath(system); });
         const std::string reason = Svc().engine->UnavailableReason(system);
         engine.description = Svc().engine->Available(system) || reason.empty()
-                                 ? "These games run in their own engine, outside EmuDEN"
+                                 ? "Runs in an external engine outside EmuDEN"
                                  : reason;
         rows.push_back(std::move(engine));
         if (!Svc().settings->GetString(engine::PathKey(system)).empty()) {
@@ -380,7 +380,7 @@ private:
                     Svc().settings->Remove(engine::PathKey(system));
                     RebuildTop();
                 },
-                "Forgets the chosen program and looks in the usual places again"));
+                "Forgets the chosen path and searches again"));
         }
         ui::RowSpec screen = ChoiceRow(
             "console.engine_screen", "Screen", {"Same as EmuDEN", "Full screen", "Window"},
@@ -392,7 +392,7 @@ private:
                 system::Store().Set(ENGINE_SCREEN_KEY, std::string(index == 1 ? "fullscreen" : index == 2 ? "window" : "app"),
                                     system::Scope::Console(system));
             });
-        screen.description = "How these games open; a game can have its own choice on its settings page";
+        screen.description = "How games open. Override per game in its settings";
         rows.push_back(std::move(screen));
         rows.push_back(ValueRow("console.engine_args", "Launch options", [system] {
             const std::vector<std::string> args = Svc().settings->GetList(engine::ArgsKey(system));
@@ -406,8 +406,8 @@ private:
         if (!console.engine_download) {
             ui::RowSpec note = ValueRow("console.engine_note", "About the engine",
                                         [] { return std::string("Installed emulator"); });
-            note.description = "Until the engine plugin exists, EmuDEN starts the emulator installed on this device, "
-                               "and saves and settings stay in that emulator";
+            note.description = "Launches the emulator installed on this device. "
+                               "Saves and settings stay in that emulator";
             rows.push_back(std::move(note));
             RemoveRow(console, rows);
         }
@@ -445,7 +445,7 @@ private:
                     return count == 1 ? std::string("1 customized") : std::format("{} customized", count);
                 },
                 [system] { Svc().stage->Push("engine_settings", {{"system", system}}); });
-            row.description = "Change engine settings (resolution, FSR, HDR and more) before opening a game";
+            row.description = "Resolution, FSR, HDR, and other engine options";
             rows.push_back(std::move(row));
             return;
         }
@@ -457,7 +457,7 @@ private:
                     "console.engine_settings", "Engine Settings",
                     [total] { return total == 1 ? std::string("1 option") : std::format("{} options", total); },
                     [system] { Svc().stage->Push("engine_settings", {{"system", system}}); });
-                row.description = "Change core options for this console before opening a game";
+                row.description = "Core options for this console";
                 rows.push_back(std::move(row));
             }
         }
@@ -480,7 +480,7 @@ private:
                 [system, cid = other.id] {
                     Svc().stage->Push("engine_settings", {{"system", system}, {"core", cid}});
                 });
-            row.description = "Configure " + cname + " options before opening a game";
+            row.description = cname + " options";
             rows.push_back(std::move(row));
         }
     }
@@ -488,8 +488,8 @@ private:
     static void RemoveRow(const plugins::Console& console, std::vector<ui::RowSpec>& rows) {
         rows.push_back(ActionRow("console.remove", "Remove", [console] {
             Svc().stage->Confirm(TrF("Remove {}?", console.name),
-                                 "Its plugin is removed; install it from a file to have it again. Games, saves "
-                                 "and the engine program stay.",
+                                 "Removes this plugin. Reinstall from a file to bring it back. Games, saves, "
+                                 "and the engine stay.",
                                  "Remove", [console] {
                                      TrackConsoleJob(console.id, console.name, "removed",
                                                      Svc().plugins->Remove(console.id));

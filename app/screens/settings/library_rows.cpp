@@ -53,7 +53,7 @@ std::vector<ui::RowSpec> LibraryRows() {
             std::format("library.folder.{}", index++), folder.path, [] { return std::string("Remove"); },
             [path = folder.path] {
                 Svc().stage->Confirm("Remove this folder?",
-                                     path + " leaves the library. Its files stay where they are.",
+                                     "Removes " + path + " from your library. The files stay on disk.",
                                      "Remove", [path] {
                                          if (const Status removed = Svc().library->RemoveFolder(path); !removed) {
                                              Svc().stage->Toast(removed.error);
@@ -70,16 +70,16 @@ std::vector<ui::RowSpec> LibraryRows() {
         rows.push_back(std::move(row));
     }
     rows.push_back(ActionRow("library.add", "Add a game folder", AddFolder,
-                             "Folders are searched with their subfolders"));
+                             "Scans subfolders too"));
     rows.push_back(ValueRow(
-        "library.rescan", "Search for games again",
+        "library.rescan", "Rescan library",
         [] {
             return JobText(g_scan, std::format("{} games", Svc().library->Entries().size()));
         },
         Rescan));
-    rows.push_back(ActionRow("library.tidy", "Tidy up the library",
+    rows.push_back(ActionRow("library.tidy", "Tidy up library",
                              [] { Svc().stage->Push("library.tidy"); },
-                             "Clean game names, files and leftovers; shows the changes first"));
+                             "Cleans names, files, and leftovers (previews changes first)"));
     if (library::tidy::CanUndo(Svc().data_dir)) {
         rows.push_back(ActionRow("library.tidy_undo", "Undo the last tidy-up",
                                  [] { Svc().stage->Push("library.tidy", {{"undo", "1"}}); }));

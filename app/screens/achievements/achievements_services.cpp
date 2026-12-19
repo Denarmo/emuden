@@ -45,8 +45,8 @@ plugins::AchievementGame ToGame(const achievements::GameProgress& from, const li
     game.hardcore = from.hardcore;
     game.mastered = from.mastered;
     if (from.id == 0) {
-        game.note = "RetroAchievements does not know this version of the game. Achievements are made for "
-                    "particular dumps: another version of the game may have them.";
+        game.note = "RetroAchievements doesn't recognize this ROM. Achievements match specific "
+                    "dumps, so another version of the game may have them.";
     } else if (from.total == 0) {
         game.note = "This game has no achievements yet.";
     }

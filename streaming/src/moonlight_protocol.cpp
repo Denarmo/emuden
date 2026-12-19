@@ -1318,8 +1318,8 @@ Result<PairResult> PairWithHost(const HostProfile& host,
 
     // Stage 1: getservercert (auto-approved on local network for EmuDEN Host, or 60-second PIN prompt
     // on Apollo/Sunshine Web UI).
-    report(1, info->auto_pair_lan ? "Auto-pairing on local network (no PIN required)..."
-                                  : "Waiting for PIN entry in Apollo / Sunshine Web UI...");
+    report(1, info->auto_pair_lan ? "Pairing on local network (no PIN required)..."
+                                  : "Waiting for PIN in Apollo or Sunshine...");
     auto salt = pal::artemis::RandomBytes(16);
     if (!salt || salt->size() != 16) {
         return Status::Fail("Could not generate pairing salt.");
@@ -1333,7 +1333,7 @@ Result<PairResult> PairWithHost(const HostProfile& host,
     const pal::HttpResponse s1_http = transport.http_get(stage1_url, 60);
     if (!s1_http.ok()) {
         if (LooksLikeTimeout(s1_http.error)) {
-            return fail_and_unpair("Pairing timed out — enter the PIN in Apollo/Sunshine Web UI within 60 seconds.");
+            return fail_and_unpair("Pairing timed out. Enter the PIN in Apollo or Sunshine within 60 seconds.");
         }
         return fail_and_unpair("Host refused connection during Stage 1 (" +
                                (s1_http.error.empty() ? std::format("HTTP {}", s1_http.status) : s1_http.error) +
@@ -1404,7 +1404,7 @@ Result<PairResult> PairWithHost(const HostProfile& host,
     }
     auto dec_challenge_resp = pal::artemis::Aes128EcbDecrypt(aes_key, *enc_challenge_resp);
     if (!dec_challenge_resp || dec_challenge_resp->size() < hash_len + 16) {
-        return fail_and_unpair("Wrong PIN — could not decrypt host challenge response.");
+        return fail_and_unpair("Wrong PIN: couldn't decrypt the host challenge.");
     }
     const std::vector<std::uint8_t> server_response_hash(dec_challenge_resp->begin(),
                                                          dec_challenge_resp->begin() + static_cast<std::ptrdiff_t>(hash_len));
@@ -1442,7 +1442,7 @@ Result<PairResult> PairWithHost(const HostProfile& host,
     }
     auto s3 = ParsePairResponseXml(s3_http.body);
     if (!s3 || s3->status_code != 200 || !s3->paired || s3->server_secret_hex.empty()) {
-        return fail_and_unpair("Wrong PIN — host rejected pairing challenge.");
+        return fail_and_unpair("Wrong PIN: the host rejected the pairing challenge.");
     }
     auto server_pairing_secret = HexToBytes(s3->server_secret_hex);
     if (!server_pairing_secret || server_pairing_secret->size() <= 16) {
@@ -1471,7 +1471,7 @@ Result<PairResult> PairWithHost(const HostProfile& host,
     expected_input.insert(expected_input.end(), server_secret.begin(), server_secret.end());
     const std::vector<std::uint8_t> expected_server_hash = PairingHash(use_sha256, expected_input);
     if (expected_server_hash != server_response_hash) {
-        return fail_and_unpair("Wrong PIN — the PIN entered on the host did not match.");
+        return fail_and_unpair("Wrong PIN: the PIN on the host didn't match.");
     }
 
     // Stage 4: clientpairingsecret — sign client_secret with client RSA private key.

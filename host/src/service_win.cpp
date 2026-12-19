@@ -597,7 +597,7 @@ Status InstallAndStartHostService(const std::filesystem::path& exe_path,
                 GrantCurrentUserServiceRestart(svc);
                 SERVICE_DESCRIPTIONW desc{};
                 desc.lpDescription = const_cast<LPWSTR>(
-                    L"Runs EmuDEN low-latency PC streaming, Steam Big Picture virtual display capture, and LAN ROM transfer in the background.");
+                    L"Hosts EmuDEN PC streaming, Steam Big Picture capture, and LAN ROM sharing in the background.");
                 ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
 
                 SC_ACTION actions[3]{

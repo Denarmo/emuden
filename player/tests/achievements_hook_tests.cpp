@@ -83,7 +83,7 @@ TEST_CASE("hardcore refuses loading states and rewind") {
     REQUIRE(session.SaveState(1)); // saving is allowed
     const Status loaded = session.LoadState(1);
     CHECK_FALSE(loaded.ok);
-    CHECK(loaded.error.find("Hardcore") != std::string::npos);
+    CHECK(loaded.error.find("hardcore") != std::string::npos);
     session.SetRewind(true);
     CHECK_FALSE(session.GetSnapshot().rewinding);
 

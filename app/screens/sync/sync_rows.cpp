@@ -39,16 +39,16 @@ const char* CategoryLabel(const std::string& category) {
 
 const char* CategoryHelp(const std::string& category) {
     if (category == sync::STATES) {
-        return "Save states and their pictures, the resume state included";
+        return "Save states, screenshots, and resume states";
     }
     if (category == sync::CONFIG) {
-        return "Settings, per-game settings and play time; display, folders and controllers stay here";
+        return "App settings, per-game settings, and play time (display, folders, and controllers stay local)";
     }
     if (category == sync::GAMES) {
-        return "An online library of your games: each goes up once, and downloads when you ask";
+        return "Online copy of your games. Each uploads once and downloads on demand";
     }
     if (category == sync::BIOS) {
-        return "Only what you put in EmuDEN's BIOS folder";
+        return "Only files in EmuDEN's BIOS folder";
     }
     return "Battery saves";
 }
@@ -84,10 +84,10 @@ std::string StatusHelp() {
         return CurrentText(state);
     }
     if (state.running && state.total == 0 && !state.games_pass) {
-        return "Looking for changes on this device and the other side";
+        return "Checking for changes";
     }
     if (state.running && state.last_sync > 0 && state.games_pass) {
-        return "Saves and settings are synced; games go up one at a time";
+        return "Saves and settings synced. Uploading games one at a time";
     }
     if (!state.errors.empty()) {
         return state.errors.front();
@@ -96,7 +96,7 @@ std::string StatusHelp() {
         return std::format("{} files wait until the game ends", state.waiting);
     }
     if (state.games_total > state.games_done) {
-        return std::format("{} games still to upload; they go on in the next sync",
+        return std::format("{} games left to upload next sync",
                            state.games_total - state.games_done);
     }
     return std::format("{} up, {} down last time", state.uploaded, state.downloaded);
@@ -205,11 +205,11 @@ std::vector<ui::RowSpec> SyncRows() {
     }
     if (std::find(on.begin(), on.end(), sync::GAMES) != on.end()) {
         rows.push_back(ActionRow("sync.games", "Games", [] { Svc().stage->Push("sync.games"); },
-                                 "Every game your devices uploaded; download any of them here"));
+                                 "Browse and download games uploaded from your devices"));
         ui::RowSpec upload = ToggleRow(
             "sync.upload_games", "Upload my games", [] { return SyncSvc()->UploadGames(); },
             [](bool value) { SyncSvc()->SetUploadGames(value); });
-        upload.description = "Each game of this device goes up once, after the saves, while no game runs";
+        upload.description = "Uploads each game once after saves sync, when nothing is running";
         rows.push_back(std::move(upload));
         rows.push_back(ValueRow(
             "sync.games_folder", "Downloaded games go to", [] { return PathToUtf8(SyncSvc()->GamesFolder()); },

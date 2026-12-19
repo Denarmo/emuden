@@ -192,7 +192,7 @@ void ChooseContinue(const ContinueCard& card) {
         return;
     }
     stage.Confirm(TrF("Download {}?", name),
-                  TrF("It was last played on {}. Download it ({}) to pick up where you left off.",
+                  TrF("Last played on {}. Download it ({}) to pick up where you left off.",
                       DeviceText(card.item), SizeText(card.online->size)),
                   "Download",
                   [game = *card.online, key = card.item.key] {

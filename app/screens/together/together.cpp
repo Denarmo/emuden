@@ -67,11 +67,11 @@ TogetherPlan PlanFor(const library::Entry& game) {
     TogetherPlan plan;
     const auto console = Svc().plugins->FindConsole(game.system);
     if (!console || console->runner != plugins::Runner::Core) {
-        plan.reason = "Games of this console cannot be played together yet.";
+        plan.reason = "Multiplayer isn't supported for this console yet.";
         return plan;
     }
     if (!console->netplay) {
-        plan.reason = "This console's plugin does not play together.";
+        plan.reason = "This console plugin doesn't support multiplayer.";
         return plan;
     }
     // A core that links the way the console's games do (two Game Boys, two GBA, DS wireless)
@@ -92,10 +92,10 @@ TogetherPlan PlanFor(const library::Entry& game) {
     } else if (const auto core = CoreForGame(game)) {
         plan.mode = net::Mode::Lockstep;
         plan.core_id = core->id;
-        plan.how = "Two players on one console: the host's game runs on both devices and each device is "
-                   "one controller. Both need the same game file.";
+        plan.how = "Two players on one console: both devices run the host's game, one controller "
+                   "each. Both need the same ROM.";
     } else {
-        plan.reason = "This console has no core on this device.";
+        plan.reason = "No core installed for this console on this device.";
         return plan;
     }
     plan.possible = true;

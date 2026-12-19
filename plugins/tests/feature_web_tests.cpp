@@ -157,7 +157,7 @@ TEST_CASE("browse is declared with its hosts and explained") {
     const std::vector<PermissionLine> lines = PermissionLines(manifest.value().access);
     REQUIRE(lines.size() == 1);
     CHECK(lines[0].permission == "browse");
-    CHECK(lines[0].text == "Shows these websites inside EmuDEN: www.example.org, example.org");
+    CHECK(lines[0].text == "Opens these sites inside EmuDEN: www.example.org, example.org");
 
     CHECK(ParseFeatureManifest(ManifestOf(R"({"entry":"main.lua","permissions":["browse"]})")).error() ==
           "browse needs browse_hosts");

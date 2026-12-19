@@ -229,7 +229,7 @@ void StartPairAndAddHost(const std::string& address_input,
     if (direct_lan_auto) {
         Svc().stage->Toast("Pairing with " + draft.name + " on local network...", 4.0f);
     } else {
-        Svc().stage->Toast("Pairing PIN " + pin + " — enter on Apollo/Sunshine Web UI for " + draft.name, 8.0f);
+        Svc().stage->Toast("Pairing PIN " + pin + ". Enter it in Apollo or Sunshine for " + draft.name, 8.0f);
     }
     RebuildTop();
 
@@ -296,7 +296,7 @@ void StartPairAndAddHost(const std::string& address_input,
                     4.0f);
             } else {
                 Svc().stage->Toast(
-                    std::format("Paired with {} ({} app{}) — now on its own tab next to your games!",
+                    std::format("Paired with {} ({} app{}). Added as a tab next to your games.",
                                 res.host.name, res.apps.size(), res.apps.size() == 1 ? "" : "s"),
                     5.0f);
             }
@@ -325,7 +325,7 @@ public:
         std::vector<ui::RowSpec> top_rows;
         top_rows.push_back(ActionRow(
             "artemis.discover", Tr("artemis.discover_lan"), StartDiscoverJob,
-            "Scans your local network for EmuDEN Host, Apollo, Sunshine and GeForce PCs"));
+            "Looks for EmuDEN Host, Apollo, Sunshine, and GeForce PCs on your network"));
         top_rows.push_back(ActionRow(
             "artemis.add_ip", Tr("artemis.add_ip"),
             [] {
@@ -335,17 +335,17 @@ public:
                 req.max_length = 64;
                 Svc().stage->AskText(std::move(req), [](const std::string& text) { StartPairAndAddHost(text); });
             },
-            "Pairs a PC with a real 4-digit Moonlight/Sunshine/Apollo PIN handshake (touch defaults to trackpad mode)"));
+            "Pairs using a 4-digit PIN (touch defaults to trackpad mode)"));
         top_rows.push_back(ActionRow(
             "artemis.settings", Tr("artemis.stream_settings"),
             [] { Svc().stage->Push("console", {{"system", "pcstream"}}); },
-            "Configure automatic quality, codec (AV1/HEVC/H.264), Warp frame pacing, HDR, trackpad mode and Apollo virtual display"));
+            "Quality, codec (AV1, HEVC, H.264), pacing, HDR, trackpad, and virtual display"));
 
         ui::RowSpec apollo_note = ValueRow(
             "artemis.apollo_display_setup", "Apollo virtual display setup",
-            [] { return std::string("Host isolation & restore"); });
+            [] { return std::string("Display switching"); });
         apollo_note.description =
-            "One-time Apollo host setting: set Audio/Video > Display Device Configuration to 'Deactivate other displays and activate only the specified display' (or run tools/configure_apollo_virtual_display.ps1) to auto-blank & restore physical monitors.";
+            "In Apollo, set Audio/Video > Display Device Configuration to 'Deactivate other displays and activate only the specified display' (or run tools/configure_apollo_virtual_display.ps1) so physical monitors turn off during a stream and come back when it ends.";
         top_rows.push_back(std::move(apollo_note));
 
         {
@@ -380,7 +380,7 @@ public:
                 RefreshLocalHostStatusJob();
             }
             const LocalHostSummary hs = ParseLocalHostStatus(json_copy);
-            auto host_heading = ui::MakeHeading("This PC — EmuDEN Streaming & LAN Host");
+            auto host_heading = ui::MakeHeading("This PC: EmuDEN Host");
             host_heading->pad_top = 14;
             host_heading->pad_bottom = 4;
             list->Add(std::move(host_heading));
@@ -397,7 +397,7 @@ public:
                 [] { RefreshLocalHostStatusJob(); });
             status_row.description =
                 hs.optimal_summary.empty()
-                    ? "Runs in the background on Windows startup to stream Steam Big Picture & share LAN ROMs."
+                    ? "Runs at Windows startup to stream Steam Big Picture and share ROMs on your network."
                     : hs.optimal_summary;
             host_rows.push_back(std::move(status_row));
 
@@ -457,7 +457,7 @@ public:
                             RefreshLocalHostStatusJob();
                         });
                     },
-                    "Registers emuden-host.exe to start automatically on Windows startup with lowest-lag defaults."));
+                    "Registers emuden-host.exe to start with Windows using tuned encoder defaults."));
             } else {
                 const std::filesystem::path dir = Svc().data_dir;
 #ifdef DEN_HOST_VERSION
@@ -482,10 +482,10 @@ public:
                         "Reinstalls and restarts the background host service with this build's emuden-host.exe."));
                 }
                 host_rows.push_back(ActionRow(
-                    "artemis.local_host.optimize", "Auto-Optimize Host Settings",
+                    "artemis.local_host.optimize", "Auto-optimize host settings",
                     [dir] {
                         (void)den::host::TriggerAutoOptimize(dir);
-                        Svc().stage->Toast("Re-applied optimal GPU & network streaming profile.", 3.0f);
+                        Svc().stage->Toast("Updated GPU and network streaming settings.", 3.0f);
                         RefreshLocalHostStatusJob();
                     }));
                 host_rows.push_back(ActionRow(
@@ -548,18 +548,18 @@ public:
                 ui::RowSpec row = ValueRow(
                     "artemis.host." + host.id, host.name, [status] { return status; },
                     [id = host.id] { Svc().stage->Push("paired_pc", {{"host", id}}); });
-                row.description = "Paired — open its dedicated games & apps tab";
+                row.description = "Paired. Open its games and apps tab.";
                 paired_rows.push_back(std::move(row));
 
                 paired_rows.push_back(ActionRow(
                     "artemis.refresh." + host.id, "Refresh apps from " + host.name,
                     [host] { artemis::RefreshPairedHostApps(host); },
-                    "Fetches the latest games and apps list from this PC over encrypted mutual-TLS"));
+                    "Pulls the latest game and app list from this PC over TLS"));
 
                 paired_rows.push_back(ActionRow(
-                    "artemis.tune." + host.id, "Auto-tune quality for " + host.name,
+                    "artemis.tune." + host.id, "Test network for " + host.name,
                     [host] { artemis::StartNetworkProbeForHost(host, true); },
-                    "Measures RTT, jitter and packet loss and applies the optimal streaming preset"));
+                    "Checks ping, jitter, and packet loss, then picks a matching quality preset"));
 
                 paired_rows.push_back(ActionRow(
                     "artemis.unpair." + host.id, "Unpair " + host.name,
@@ -583,8 +583,8 @@ public:
                                             host.is_emuden_host, host.is_emuden_host);
                     });
                 row.description = host.is_emuden_host
-                                      ? "Select to pair automatically on your local network (no PIN required)"
-                                      : "Select to start the 4-digit PIN pairing handshake with Apollo / Sunshine";
+                                      ? "Select to pair on your local network (no PIN required)"
+                                      : "Select to pair with a 4-digit PIN";
                 unpaired_rows.push_back(std::move(row));
 
                 unpaired_rows.push_back(ActionRow(
@@ -647,8 +647,8 @@ public:
                                             d.is_emuden_host, d.auto_pair_lan);
                     });
                 row.description = (d.auto_pair_lan || d.is_emuden_host)
-                                      ? "Select to pair automatically on this network (no PIN required) and add as its own tab"
-                                      : "Select to pair with a 4-digit PIN and add as its own tab";
+                                      ? "Select to pair on this network (no PIN required) and add its tab"
+                                      : "Select to pair with a 4-digit PIN and add its tab";
                 disc_rows.push_back(std::move(row));
             }
             AddRows(list, std::move(disc_rows));

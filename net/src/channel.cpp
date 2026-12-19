@@ -150,7 +150,7 @@ bool Channel::Poll(double now) {
         Reader reader({in_.data() + at, 4});
         const std::uint32_t length = reader.U32();
         if (length == 0 || length > MAX_MESSAGE) {
-            Fail("The other device sent something EmuDEN does not understand.");
+            Fail("Received an unreadable message from the other device.");
             return false;
         }
         if (in_.size() - at - 4 < length) {

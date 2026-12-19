@@ -1301,7 +1301,7 @@ private:
                     GetStage().Toast("Manual removed", 2.5f);
                     Rebuild();
                 },
-                "Removes the cached manual from this game and the 3D Shelf"));
+                "Removes the cached manual from this game and the 3D shelf"));
         }
         AddRows(list, std::move(top_rows));
 
@@ -1317,7 +1317,7 @@ private:
         }
         if (candidates_.empty()) {
             auto* none = list->Emplace<ui::Label>(
-                "No matching PDF manuals found online for this title. You can import a local PDF above.");
+                "No matching PDF manuals found online. Import a local PDF above.");
             none->tone = ui::Tone::Dim;
             std::vector<ui::RowSpec> retry;
             retry.push_back(ActionRow("manual.retry_search", "Search again", [this] {

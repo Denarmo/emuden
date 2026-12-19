@@ -549,46 +549,46 @@ std::vector<PermissionLine> PermissionLines(const FeatureAccess& access,
         } else if (name == PERMISSION_OPEN_URL) {
             text = "Open pages of " + Join(access.open_hosts) + " in your browser";
         } else if (name == PERMISSION_BROWSE) {
-            text = "Shows these websites inside EmuDEN: " + Join(access.browse_hosts);
+            text = "Opens these sites inside EmuDEN: " + Join(access.browse_hosts);
         } else if (name == PERMISSION_FILES_IMPORT) {
-            text = "Read files you choose";
+            text = "Reads files you pick";
         } else if (name == PERMISSION_DOWNLOADS_WATCH) {
-            text = "See patch files in your Downloads folder";
+            text = "Reads patch files in your Downloads folder";
         } else if (name == PERMISSION_LIBRARY_READ) {
             text = Contains(access.systems, "*")
-                       ? "See which games you have"
-                       : "See which games of these consoles you have: " + Join(access.systems);
+                       ? "Reads your game list"
+                       : "Reads your game list for: " + Join(access.systems);
         } else if (name == PERMISSION_PATCH) {
-            text = "Create patched copies of your games";
+            text = "Creates patched copies of your games";
         } else if (name == PERMISSION_SYNC) {
             std::vector<std::string> names;
             for (const std::string& category : sync_categories) {
                 names.push_back(CategoryName(category));
             }
-            text = names.empty() ? "Keep your files in step between your devices"
-                                 : "Keep these in step between your devices: " + Join(names);
+            text = names.empty() ? "Syncs files across your devices"
+                                 : "Syncs across your devices: " + Join(names);
         } else if (name == PERMISSION_HTTP_USER_HOST) {
-            text = "Connect to the server you enter";
+            text = "Connects to the server you enter";
         } else if (name == PERMISSION_HTTP_LOCAL) {
-            text = "Connect to apps on this device";
+            text = "Connects to apps on this device";
         } else if (name == PERMISSION_DEVICE_INFO) {
-            text = "See this device's model, processor, graphics and memory";
+            text = "Reads device model, CPU, GPU, and memory";
         } else if (name == PERMISSION_GAME_SETTINGS) {
             text = Contains(access.systems, "*")
-                       ? "Change the settings of single games"
-                       : "Change the settings of single games of these consoles: " + Join(access.systems);
+                       ? "Changes settings for individual games"
+                       : "Changes settings for individual games on: " + Join(access.systems);
         } else if (name == PERMISSION_BROWSE_ANY) {
-            text = "Show any website inside EmuDEN and keep what you download there in EmuDEN's Downloads folder";
+            text = "Opens any site inside EmuDEN and saves downloads to EmuDEN's Downloads folder";
         } else if (name == PERMISSION_DOWNLOADS_SETUP) {
-            text = "Add the games and patches you download to your library";
+            text = "Adds downloaded games and patches to your library";
         } else if (name == PERMISSION_STEAM) {
-            text = "See your Steam games and change their launch options and Proton version";
+            text = "Reads your Steam games and changes launch options and Proton versions";
         } else if (name == PERMISSION_ACHIEVEMENTS) {
-            text = "Sign in to RetroAchievements and track achievements while you play";
+            text = "Signs in to RetroAchievements and tracks achievements while you play";
         } else if (name == PERMISSION_GAME_FILES) {
-            text = "Add and replace files of your Steam games and set up Vulkan layers, each time after asking you";
+            text = "Edits Steam game files and Vulkan layers (asks before each change)";
         } else {
-            text = "Change the hacks it installed";
+            text = "Manages hacks it installed";
         }
         lines.push_back({permission, std::move(text)});
     }

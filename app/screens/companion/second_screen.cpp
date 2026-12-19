@@ -341,8 +341,8 @@ std::vector<ui::RowSpec> Rows() {
     ui::RowSpec row = ChoiceRow(
         ENABLED_KEY, "Second screen", {"Automatic", "On", "Off"}, [] { return ModeIndex(); },
         [](int index) { Svc().settings->SetString(ENABLED_KEY, MODES[std::clamp(index, 0, 2)]); });
-    row.description = "Game details while browsing and quick settings while playing, on the "
-                      "second screen. Automatic: on when the device has two screens";
+    row.description = "Shows game details while browsing and quick settings while playing. "
+                      "Automatic turns on when a second display is connected";
     return {row, CompanionRestRow()};
 }
 

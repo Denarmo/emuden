@@ -1107,8 +1107,8 @@ private:
         const bool is_gdrive = engine->Active() == "emuden.sync.gdrive";
         const std::string text =
             is_gdrive
-                ? "Google's device-login permission only lets EmuDEN see files uploaded by EmuDEN itself \xE2\x80\x94 "
-                  "files dragged into Drive in a web browser stay hidden. Use Upload game here, or enable "
+                ? "Google Drive's sign-in only lets EmuDEN see files uploaded by EmuDEN itself. "
+                  "Files added in a web browser stay hidden. Use Upload game here, or turn on "
                   "\"Upload my games\" on a device with your ROMs."
                 : "Use Upload game to add a ROM from this device, or enable \"Upload my games\" on a device with your "
                   "ROMs.";

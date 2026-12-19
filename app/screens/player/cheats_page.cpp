@@ -1050,7 +1050,7 @@ private:
                 [added] { return added ? std::string("Added") : std::string("Add"); },
                 [this, i] { AddSingleCheat(i); });
             row.description = entry.note.empty() ? entry.code
-                                                 : std::format("{} — {}", entry.code, entry.note);
+                                                 : std::format("{} ({})", entry.code, entry.note);
             rows.push_back(std::move(row));
         }
         AddRows(list, std::move(rows), ROW_HEIGHT);
