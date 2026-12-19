@@ -23,6 +23,7 @@
 #include "den/base/files.h"
 #include "den/platform/pal.h"
 #include "den/player/session.h"
+#include "den/streaming/types.h"
 
 namespace den::app {
 
@@ -40,7 +41,13 @@ std::string SettingValue(const std::string& system, const plugins::SettingSpec& 
 ui::RowSpec SettingRow(const std::string& system, const plugins::SettingSpec& spec) {
     const std::string key = SettingKey(system, spec.key);
     const auto get = [system, spec] { return SettingValue(system, spec); };
-    const auto set = [key](const std::string& value) { Svc().settings->SetString(key, value); };
+    const auto set = [system, key](const std::string& value) {
+        if (system == "pcstream") {
+            // Mark migration complete so editing auto-managed keys before the first stream sticks.
+            Svc().settings->SetBool("console.pcstream.defaults_v2", true);
+        }
+        Svc().settings->SetString(key, value);
+    };
     ui::RowSpec row;
     if (spec.type == "toggle") {
         row = ToggleRow(key, spec.label, [get] { return get() == "true"; },
@@ -64,7 +71,11 @@ ui::RowSpec SettingRow(const std::string& system, const plugins::SettingSpec& sp
             [set, spec](int index) { set(spec.choices[static_cast<std::size_t>(index)].first); });
     } else if (spec.type == "range" && spec.max > spec.min) {
         const bool whole = spec.step == static_cast<double>(static_cast<long long>(spec.step));
-        const auto text = [whole, suffix = spec.suffix](float value) {
+        const bool auto_zero = system == "pcstream" && spec.key == "bitrate";
+        const auto text = [whole, auto_zero, suffix = spec.suffix](float value) {
+            if (auto_zero && value <= 0.0f) {
+                return std::string("Auto");
+            }
             return (whole ? std::format("{}", static_cast<long long>(value + (value < 0 ? -0.5f : 0.5f)))
                           : std::format("{:.2f}", value)) +
                    suffix;
@@ -112,11 +123,14 @@ public:
             list->Emplace<ui::Label>("This console is not known any more.");
             return;
         }
+        const bool is_pcstream = console->id == "pcstream";
         std::vector<ui::RowSpec> rows;
-        rows.push_back(ValueRow("console.state", "State", [system] {
-            const auto found = Svc().plugins->FindConsole(system);
-            return found ? StateText(*found) : std::string();
-        }));
+        if (!is_pcstream) {
+            rows.push_back(ValueRow("console.state", "State", [system] {
+                const auto found = Svc().plugins->FindConsole(system);
+                return found ? StateText(*found) : std::string();
+            }));
+        }
         if (!console->source.empty()) {
             rows.push_back(ValueRow("console.source", Tr("source.label"), [source = console->source] { return source; },
                                     [] { Svc().stage->Push("settings", {{"section", "Consoles & Plugins"}}); }));
@@ -127,38 +141,42 @@ public:
                                     [] { Svc().stage->Push("settings", {{"section", "Consoles & Plugins"}}); }));
             rows.back().description = "Developer, unsigned";
         }
-        if (console->runner == plugins::Runner::Engine) {
-            EngineRows(*console, rows);
-        } else {
-            CoreRows(*console, rows);
-        }
-        AppendEngineSettingsRow(*console, rows);
-        if (auto gpu_row = ScopedGpuDriverRow(
-                "console.gpu_driver." + console->id, system::Scope::Console(console->id))) {
-            rows.push_back(std::move(*gpu_row));
-        }
-        {
-            const std::string sys_id = console->id;
-            ui::RowSpec skin_row = ValueRow(
-                "console.touch_skin." + sys_id, "Touch controller skin",
-                [sys_id] {
-                    const std::string cur = Svc().settings->GetString(TouchSkinSettingKey(sys_id), "auto");
-                    if (cur == "procedural") {
+        if (!is_pcstream) {
+            if (console->runner == plugins::Runner::Engine) {
+                EngineRows(*console, rows);
+            } else {
+                CoreRows(*console, rows);
+            }
+            AppendEngineSettingsRow(*console, rows);
+            if (auto gpu_row = ScopedGpuDriverRow(
+                    "console.gpu_driver." + console->id, system::Scope::Console(console->id))) {
+                rows.push_back(std::move(*gpu_row));
+            }
+            {
+                const std::string sys_id = console->id;
+                ui::RowSpec skin_row = ValueRow(
+                    "console.touch_skin." + sys_id, "Touch controller skin",
+                    [sys_id] {
+                        const std::string cur = Svc().settings->GetString(TouchSkinSettingKey(sys_id), "auto");
+                        if (cur == "procedural") {
+                            return std::string("Classic procedural");
+                        }
+                        if (const auto active = ResolveActiveDeltaSkin(Svc().data_dir, sys_id, cur)) {
+                            return active->name;
+                        }
                         return std::string("Classic procedural");
-                    }
-                    if (const auto active = ResolveActiveDeltaSkin(Svc().data_dir, sys_id, cur)) {
-                        return active->name;
-                    }
-                    return std::string("Classic procedural");
-                },
-                [sys_id] { Svc().stage->Push("touch_skins", {{"system", sys_id}}); });
-            skin_row.description = "Choose a .deltaskin overlay, import a file, or browse online providers";
-            rows.push_back(std::move(skin_row));
+                    },
+                    [sys_id] { Svc().stage->Push("touch_skins", {{"system", sys_id}}); });
+                skin_row.description = "Choose a .deltaskin overlay, import a file, or browse online providers";
+                rows.push_back(std::move(skin_row));
+            }
         }
-        AddRows(list, std::move(rows));
+        if (!rows.empty()) {
+            AddRows(list, std::move(rows));
+        }
 
         const bool has_engine_settings =
-            console->runner == plugins::Runner::Engine && !ResolveEngineCoreId(*console).empty();
+            !is_pcstream && console->runner == plugins::Runner::Engine && !ResolveEngineCoreId(*console).empty();
         if (has_engine_settings) {
             return;
         }
@@ -182,6 +200,80 @@ public:
                 }
             }
             AddRows(list, std::move(setting_rows));
+        }
+        if (is_pcstream) {
+            auto overlay_heading = ui::MakeHeading("Overlay");
+            overlay_heading->pad_top = 14;
+            overlay_heading->pad_bottom = 4;
+            list->Add(std::move(overlay_heading));
+
+            std::vector<ui::RowSpec> overlay_rows;
+            ui::RowSpec perf_row = ToggleRow(
+                "console.pcstream.show_perf_hud", "Performance HUD",
+                [] { return Svc().settings->GetBool("console.pcstream.show_perf_hud", false); },
+                [](bool on) { Svc().settings->SetBool("console.pcstream.show_perf_hud", on); });
+            perf_row.description = "Shows FPS, bitrate, decode time, and packet loss during a stream";
+            overlay_rows.push_back(std::move(perf_row));
+            AddRows(list, std::move(overlay_rows));
+
+            std::vector<std::string> preset_keys;
+            const std::vector<streaming::HostProfile> hosts =
+                streaming::LoadHostStore(svc.data_dir / "streaming" / "hosts.json");
+            for (const streaming::HostProfile& host : hosts) {
+                const std::string pkey = "streaming.host." + host.id + ".preset";
+                if (host.paired && !host.id.empty() && svc.settings->Has(pkey)) {
+                    preset_keys.push_back(pkey);
+                }
+            }
+            if (!preset_keys.empty()) {
+                auto override_heading = ui::MakeHeading("Per-PC overrides");
+                override_heading->pad_top = 14;
+                override_heading->pad_bottom = 4;
+                list->Add(std::move(override_heading));
+
+                std::vector<ui::RowSpec> override_rows;
+                const std::size_t count = preset_keys.size();
+                ui::RowSpec clear_row = ValueRow(
+                    "console.pcstream.clear_presets", "Clear per-PC presets",
+                    [count] { return count == 1 ? std::string("1 PC") : std::format("{} PCs", count); },
+                    [preset_keys] {
+                        for (const std::string& pkey : preset_keys) {
+                            Svc().settings->Remove(pkey);
+                        }
+                        Svc().stage->Toast("Cleared per-PC presets", 2.5f);
+                        RebuildTop();
+                    });
+                clear_row.description = "Per-PC presets override quality, pacing, and bitrate above";
+                override_rows.push_back(std::move(clear_row));
+                AddRows(list, std::move(override_rows));
+            }
+
+            auto reset_heading = ui::MakeHeading("Reset");
+            reset_heading->pad_top = 14;
+            reset_heading->pad_bottom = 4;
+            list->Add(std::move(reset_heading));
+
+            std::vector<std::string> keys_to_reset;
+            for (const plugins::SettingSpec& spec : settings) {
+                keys_to_reset.push_back(SettingKey(system, spec.key));
+            }
+            std::vector<ui::RowSpec> reset_rows;
+            reset_rows.push_back(ActionRow(
+                "console.pcstream.reset", "Reset stream settings",
+                [keys_to_reset] {
+                    Svc().stage->Confirm("Reset stream settings?",
+                                         "Restores PC Streaming defaults.", "Reset", [keys_to_reset] {
+                                             for (const std::string& k : keys_to_reset) {
+                                                 Svc().settings->Remove(k);
+                                             }
+                                             Svc().settings->Remove("console.pcstream.show_perf_hud");
+                                             Svc().settings->SetBool("console.pcstream.defaults_v2", true);
+                                             Svc().stage->Toast("Stream settings reset");
+                                             RebuildTop();
+                                         });
+                },
+                "Restores default stream quality, latency, and overlay settings"));
+            AddRows(list, std::move(reset_rows));
         }
     }
 

@@ -49,7 +49,9 @@ public:
                 [id = console.id] { Svc().stage->Push("console", {{"system", id}}); });
             const int games = GameCount(console.id);
             std::string detail = games == 1 ? Tr("library.count_one") : TrF("library.count", games);
-            if (console.runner == plugins::Runner::Engine) {
+            if (console.id == "pcstream") {
+                detail = "Built-in streaming for paired PCs";
+            } else if (console.runner == plugins::Runner::Engine) {
                 detail += "  ·  " + (!console.engine_name.empty() ? console.engine_name
                                                                   : std::string("runs in its own engine"));
             } else if (const auto core = svc.plugins->CoreFor(console.id)) {

@@ -465,3 +465,37 @@ TEST_CASE("retired fulldex and gbads console core selections redirect to denpock
     }
     fs::remove_all(dir, ec);
 }
+
+TEST_CASE("pcstream exposes its bundled manifest settings without a downloadable core") {
+    const fs::path dir = fs::temp_directory_path() / "den-plugins-pcstream-settings";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    {
+        Jobs jobs(1);
+        store::Settings settings(dir / "settings.json");
+        for (const char* platform : {"windows-x86_64", "android-arm64", "linux-x86_64"}) {
+            INFO(platform);
+            Config config;
+            config.data_dir = dir;
+            config.jobs = &jobs;
+            config.settings = &settings;
+            HostDeps deps;
+            deps.platform_key = platform;
+            deps.bundled = true;
+            auto host = CreateHostWith(config, std::move(deps));
+
+            const std::vector<SettingSpec> specs = host->SettingsFor("pcstream");
+            CHECK(specs.size() == 11);
+            CHECK(std::any_of(specs.begin(), specs.end(),
+                              [](const SettingSpec& s) { return s.key == "auto_quality"; }));
+            CHECK(std::any_of(specs.begin(), specs.end(),
+                              [](const SettingSpec& s) { return s.key == "codec"; }));
+            CHECK(std::any_of(specs.begin(), specs.end(),
+                              [](const SettingSpec& s) { return s.key == "bitrate"; }));
+            CHECK(std::any_of(specs.begin(), specs.end(),
+                              [](const SettingSpec& s) { return s.key == "trackpad_mode"; }));
+        }
+    }
+    fs::remove_all(dir, ec);
+}

@@ -154,8 +154,14 @@ std::vector<SettingSpec> RealHost::SettingsFor(const std::string& system) const 
     std::vector<SettingSpec> out;
     if (const Found found = Find(system); found.system != nullptr) {
         const Component* core = ChosenCore(*found.loaded, *found.system);
+        std::string core_id = core != nullptr ? core->id : std::string();
+        // PC streaming is built into EmuDEN rather than shipped as a downloadable engine app,
+        // so its manifest settings still apply when no external component is offered here.
+        if (core_id.empty() && found.system->console.id == "pcstream") {
+            core_id = found.system->default_core;
+        }
         for (const ManifestSetting& setting : found.loaded->manifest.settings) {
-            if (setting.Applies(system, deps_.platform_key, core != nullptr ? core->id : std::string())) {
+            if (setting.Applies(system, deps_.platform_key, core_id)) {
                 out.push_back(setting.spec);
             }
         }

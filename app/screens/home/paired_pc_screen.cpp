@@ -523,17 +523,25 @@ void BuildPairedPcTabContent(
     presets->id = "paired_pc.presets." + host.id;
     presets->SetPadding(6, 2);
     const std::string active_preset =
-        Svc().settings ? Svc().settings->GetString("streaming.host." + host.id + ".preset", "balanced")
-                       : "balanced";
+        Svc().settings ? Svc().settings->GetString("streaming.host." + host.id + ".preset", "")
+                       : "";
     auto add_preset = [&](const char* key, const char* label) {
-        const std::string text = (active_preset == key) ? (std::string("\xE2\x97\x8F ") + label) : label;
-        auto* btn = presets->Emplace<ui::Button>(text, [hid = host.id, k = std::string(key), lbl = std::string(label)] {
-            if (Svc().settings) {
-                Svc().settings->SetString("streaming.host." + hid + ".preset", k);
-            }
-            Svc().stage->Toast("Preset set to " + lbl + " for this PC.", 2.5f);
-            RebuildTop();
-        });
+        const bool is_active = active_preset == key;
+        const std::string text = is_active ? (std::string("\xE2\x97\x8F ") + label) : label;
+        auto* btn = presets->Emplace<ui::Button>(
+            text, [hid = host.id, k = std::string(key), lbl = std::string(label), is_active] {
+                if (Svc().settings) {
+                    const std::string pkey = "streaming.host." + hid + ".preset";
+                    if (is_active) {
+                        Svc().settings->Remove(pkey);
+                        Svc().stage->Toast("Using default stream settings for this PC.", 2.5f);
+                    } else {
+                        Svc().settings->SetString(pkey, k);
+                        Svc().stage->Toast("Preset set to " + lbl + " for this PC.", 2.5f);
+                    }
+                }
+                RebuildTop();
+            });
         btn->id = std::format("paired_pc.preset.{}.{}", host.id, key);
         btn->height = 34;
     };

@@ -66,6 +66,9 @@ ConsoleState StateOf(const plugins::Console& console) {
     if (ConsoleJob(console.id)) {
         return ConsoleState::Busy;
     }
+    if (console.id == "pcstream") {
+        return ConsoleState::Ready;
+    }
     if (console.runner == plugins::Runner::Engine) {
         if (svc.engine->Available(console.id) || FoundEngineCore(console.id)) {
             return console.update_available ? ConsoleState::UpdateAvailable : ConsoleState::Ready;
