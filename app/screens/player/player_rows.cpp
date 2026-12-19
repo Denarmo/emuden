@@ -27,7 +27,7 @@ ui::RowSpec Switch(const char* key, const char* label, bool fallback, const char
     return row;
 }
 
-std::vector<ui::RowSpec> PlayerRows() {
+std::vector<ui::RowSpec> GameplayRows() {
     std::vector<ui::RowSpec> rows;
     rows.push_back(Switch("player.resume", "Continue where I left off", true,
                           "A game opens at the moment it was closed"));
@@ -40,6 +40,20 @@ std::vector<ui::RowSpec> PlayerRows() {
             return it == std::end(SPEEDS) ? 1 : static_cast<int>(it - std::begin(SPEEDS));
         },
         [](int index) { Svc().settings->SetNumber("player.fast_forward_speed", SPEEDS[index]); }));
+    rows.push_back(ChoiceRow(
+        "player.fps_overlay", "Frame rate", {"Off", "On", "With a graph"},
+        [] {
+            const auto& settings = *Svc().settings;
+            return std::clamp(static_cast<int>(settings.GetNumber(
+                                  "player.fps_overlay", settings.GetBool("player.show_fps", false) ? 1 : 0)),
+                              0, 2);
+        },
+        [](int index) { Svc().settings->SetNumber("player.fps_overlay", index); }));
+    return rows;
+}
+
+std::vector<ui::RowSpec> VideoRows() {
+    std::vector<ui::RowSpec> rows;
     rows.push_back(Switch("player.smooth", "Smooth picture", true, "Off shows sharp pixels"));
     {
         const std::vector<std::string> ids = PictureIds();
@@ -78,22 +92,21 @@ std::vector<ui::RowSpec> PlayerRows() {
                           "Opens the menu beside the game on dual-screen devices"));
     rows.push_back(Switch("player.swap_displays", "Game on the second screen", false,
                           "Swaps the game and quick settings on dual-screen devices"));
-    rows.push_back(Switch("player.pad_by_label", "Buttons by their label", true,
-                          "Matches A to A on every controller. Turn off to map by position"));
-    rows.push_back(ChoiceRow(
-        "player.fps_overlay", "Frame rate", {"Off", "On", "With a graph"},
-        [] {
-            const auto& settings = *Svc().settings;
-            return std::clamp(static_cast<int>(settings.GetNumber(
-                                  "player.fps_overlay", settings.GetBool("player.show_fps", false) ? 1 : 0)),
-                              0, 2);
-        },
-        [](int index) { Svc().settings->SetNumber("player.fps_overlay", index); }));
     return rows;
+}
+
+std::vector<ui::RowSpec> ButtonLabelRows() {
+    return {Switch("player.pad_by_label", "Buttons by their label", true,
+                   "Matches A to A on every controller. Turn off to map by position")};
 }
 
 } // namespace
 
-DEN_REGISTER_SETTINGS(25, "Player", PlayerRows);
+DEN_REGISTER_SETTINGS_GROUP(30, "Playback", "Gameplay, picture, shaders, and audio",
+                            10, "Gameplay", GameplayRows);
+DEN_REGISTER_SETTINGS_GROUP(30, "Playback", "Gameplay, picture, shaders, and audio",
+                            20, "Video & motion", VideoRows);
+DEN_REGISTER_SETTINGS_GROUP(40, "Controllers", "Gamepads, buttons, keyboard, and touch",
+                            15, "Button layout", ButtonLabelRows);
 
 } // namespace den::app

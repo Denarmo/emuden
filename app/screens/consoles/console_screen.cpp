@@ -119,12 +119,12 @@ public:
         }));
         if (!console->source.empty()) {
             rows.push_back(ValueRow("console.source", Tr("source.label"), [source = console->source] { return source; },
-                                    [] { Svc().stage->Push("settings", {{"section", "Plugins"}}); }));
+                                    [] { Svc().stage->Push("settings", {{"section", "Consoles & Plugins"}}); }));
             rows.back().description = TrF("source.from_added", console->source);
         }
         if (console->developer) {
             rows.push_back(ValueRow("console.source", Tr("source.label"), [] { return std::string("Developer folder"); },
-                                    [] { Svc().stage->Push("settings", {{"section", "Plugins"}}); }));
+                                    [] { Svc().stage->Push("settings", {{"section", "Consoles & Plugins"}}); }));
             rows.back().description = "Developer, unsigned";
         }
         if (console->runner == plugins::Runner::Engine) {

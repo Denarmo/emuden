@@ -16,8 +16,8 @@ inline constexpr float SLIM_RAIL_WIDTH = 84;
 /// below, its rows alone.
 inline constexpr float SETTINGS_SIDE_BY_SIDE_MIN = 720;
 /// The sections column beside the rows, and the gap between them.
-inline constexpr float SETTINGS_SECTIONS_WIDTH = 220;
-inline constexpr float SETTINGS_PANE_GAP = 20;
+inline constexpr float SETTINGS_SECTIONS_WIDTH = 248;
+inline constexpr float SETTINGS_PANE_GAP = 24;
 
 inline constexpr float BOTTOM_RAIL_HEIGHT = 62;
 

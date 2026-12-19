@@ -23,11 +23,20 @@ struct RailEntry {
     std::string route;
 };
 
+struct SettingsGroup {
+    int order = 0;
+    std::string title; // empty = no subheading
+    /// Called whenever the settings page is built, so rows can depend on the current state.
+    std::function<std::vector<ui::RowSpec>()> rows;
+};
+
 struct SettingsSection {
     int order = 0;
     std::string title;
+    std::string subtitle;
     /// Called whenever the settings page is built, so rows can depend on the current state.
     std::function<std::vector<ui::RowSpec>()> rows;
+    std::vector<SettingsGroup> groups;
 };
 
 class Registry {
@@ -37,6 +46,8 @@ public:
     void AddScreen(std::string route, ui::Stage::Factory factory);
     void AddRail(RailEntry entry);
     void AddSettings(SettingsSection section);
+    void AddSettingsGroup(int section_order, std::string section_title, std::string subtitle,
+                          SettingsGroup group);
     /// Runs once, after the services exist and before the first screen is shown.
     void AddStartup(std::function<void()> hook);
     /// Runs every frame on the main thread, before the screens update.
@@ -124,7 +135,12 @@ struct Registrar {
     DEN_REGISTRAR([](::den::app::Registry& r) { r.AddRail({order, label, route}); })
 /// DEN_REGISTER_SETTINGS(30, "Controllers", [] { return std::vector<ui::RowSpec>{...}; });
 #define DEN_REGISTER_SETTINGS(order, title, ...)                                                  \
-    DEN_REGISTRAR([](::den::app::Registry& r) { r.AddSettings({order, title, __VA_ARGS__}); })
+    DEN_REGISTRAR([](::den::app::Registry& r) { r.AddSettings({order, title, {}, __VA_ARGS__, {}}); })
+/// DEN_REGISTER_SETTINGS_GROUP(10, "Appearance", "Theme and layout", 20, "Home", fn);
+#define DEN_REGISTER_SETTINGS_GROUP(s_order, s_title, s_sub, g_order, g_title, ...)               \
+    DEN_REGISTRAR([](::den::app::Registry& r) {                                                   \
+        r.AddSettingsGroup(s_order, s_title, s_sub, {g_order, g_title, __VA_ARGS__});             \
+    })
 /// DEN_REGISTER_STARTUP([] { ... }); and DEN_REGISTER_FRAME([] { ... });
 #define DEN_REGISTER_STARTUP(...)                                                                 \
     DEN_REGISTRAR([](::den::app::Registry& r) { r.AddStartup(__VA_ARGS__); })

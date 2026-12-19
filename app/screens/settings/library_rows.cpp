@@ -89,6 +89,7 @@ std::vector<ui::RowSpec> LibraryRows() {
 
 } // namespace
 
-DEN_REGISTER_SETTINGS(30, "Library", LibraryRows);
+DEN_REGISTER_SETTINGS_GROUP(20, "Library", "Folders, browsing, collections, covers, and patches",
+                            10, "Folders & cleanup", LibraryRows);
 
 } // namespace den::app

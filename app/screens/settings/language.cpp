@@ -210,6 +210,7 @@ void Start() {
 DEN_REGISTER_STARTUP(Start);
 DEN_REGISTER_FRAME(Follow);
 DEN_REGISTER_FRAME(OfferAtFirstStart);
-DEN_REGISTER_SETTINGS(5, "Language", LanguageRows);
+DEN_REGISTER_SETTINGS_GROUP(10, "Appearance", "Theme, layout, language, and second screen",
+                            30, "Language", LanguageRows);
 
 } // namespace den::app

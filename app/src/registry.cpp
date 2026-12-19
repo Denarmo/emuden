@@ -22,7 +22,30 @@ void Registry::AddRail(RailEntry entry) {
 }
 
 void Registry::AddSettings(SettingsSection section) {
+    if (section.groups.empty() && section.rows) {
+        section.groups.push_back({0, {}, section.rows});
+    }
     settings_.push_back(std::move(section));
+}
+
+void Registry::AddSettingsGroup(int section_order, std::string section_title, std::string subtitle,
+                                SettingsGroup group) {
+    for (SettingsSection& existing : settings_) {
+        if (existing.title == section_title) {
+            existing.order = std::min(existing.order, section_order);
+            if (existing.subtitle.empty() && !subtitle.empty()) {
+                existing.subtitle = std::move(subtitle);
+            }
+            existing.groups.push_back(std::move(group));
+            return;
+        }
+    }
+    SettingsSection created;
+    created.order = section_order;
+    created.title = std::move(section_title);
+    created.subtitle = std::move(subtitle);
+    created.groups.push_back(std::move(group));
+    settings_.push_back(std::move(created));
 }
 
 void Registry::AddStartup(std::function<void()> hook) {
@@ -65,9 +88,34 @@ std::vector<RailEntry> Registry::Rail() const {
 }
 
 std::vector<SettingsSection> Registry::Settings() const {
-    std::vector<SettingsSection> out = settings_;
+    std::vector<SettingsSection> out;
+    for (const SettingsSection& item : settings_) {
+        auto it = std::find_if(out.begin(), out.end(),
+                               [&](const SettingsSection& s) { return s.title == item.title; });
+        if (it == out.end()) {
+            SettingsSection copy = item;
+            if (copy.groups.empty() && copy.rows) {
+                copy.groups.push_back({0, {}, copy.rows});
+            }
+            out.push_back(std::move(copy));
+        } else {
+            it->order = std::min(it->order, item.order);
+            if (it->subtitle.empty() && !item.subtitle.empty()) {
+                it->subtitle = item.subtitle;
+            }
+            if (!item.groups.empty()) {
+                it->groups.insert(it->groups.end(), item.groups.begin(), item.groups.end());
+            } else if (item.rows) {
+                it->groups.push_back({0, {}, item.rows});
+            }
+        }
+    }
     std::stable_sort(out.begin(), out.end(),
                      [](const SettingsSection& a, const SettingsSection& b) { return a.order < b.order; });
+    for (SettingsSection& section : out) {
+        std::stable_sort(section.groups.begin(), section.groups.end(),
+                         [](const SettingsGroup& a, const SettingsGroup& b) { return a.order < b.order; });
+    }
     return out;
 }
 

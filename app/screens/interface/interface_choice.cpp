@@ -187,6 +187,7 @@ std::unique_ptr<ui::Page> MakeChosenHome() {
 }
 
 DEN_REGISTER_FRAME(FollowChoice);
-DEN_REGISTER_SETTINGS(11, "Interface", InterfaceRows);
+DEN_REGISTER_SETTINGS_GROUP(10, "Appearance", "Theme, layout, language, and second screen",
+                            20, "Home & launch", InterfaceRows);
 
 } // namespace den::app

@@ -15,6 +15,7 @@
 #include "den/app/registry.h"
 #include "den/app/touch_settings.h"
 #include "den/ui/glyphs.h"
+#include "keyboard.h"
 
 namespace den::app {
 
@@ -106,9 +107,12 @@ std::vector<ui::RowSpec> ControllerRows() {
         [] { Svc().stage->Push("controller_glyphs"); });
     active.description = "Follow the device used last. Select to see every symbol";
     rows.push_back(std::move(active));
-    for (ui::RowSpec& row : TouchSettingRows()) {
-        rows.push_back(std::move(row));
-    }
+    return rows;
+}
+
+std::vector<ui::RowSpec> TouchAndKeyboardRows() {
+    std::vector<ui::RowSpec> rows = TouchSettingRows();
+    AddKeyboardRow(rows);
     return rows;
 }
 
@@ -322,7 +326,10 @@ class GlyphScreen final : public ui::Page {
 
 DEN_REGISTER_SCREEN("controller_test", ControllerTestScreen);
 DEN_REGISTER_SCREEN("controller_glyphs", GlyphScreen);
-DEN_REGISTER_SETTINGS(40, "Controllers", ControllerRows);
+DEN_REGISTER_SETTINGS_GROUP(40, "Controllers", "Gamepads, buttons, keyboard, and touch",
+                            10, "Gamepads", ControllerRows);
+DEN_REGISTER_SETTINGS_GROUP(40, "Controllers", "Gamepads, buttons, keyboard, and touch",
+                            20, "Touch & keyboard", TouchAndKeyboardRows);
 DEN_REGISTER_FRAME([] {
     // Pads connect and disconnect at any time: the remembered order is applied again.
     static std::string known;

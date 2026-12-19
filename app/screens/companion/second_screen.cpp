@@ -436,6 +436,7 @@ void CompanionNav(input::Nav nav) {
 
 DEN_REGISTER_STARTUP(Start);
 DEN_REGISTER_FRAME(Frame);
-DEN_REGISTER_SETTINGS(15, "Second screen", Rows);
+DEN_REGISTER_SETTINGS_GROUP(10, "Appearance", "Theme, layout, language, and second screen",
+                            40, "Second screen", Rows);
 
 } // namespace den::app

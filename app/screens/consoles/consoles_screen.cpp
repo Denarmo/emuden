@@ -120,6 +120,7 @@ std::vector<ui::RowSpec> ConsolesRows() {
 
 DEN_REGISTER_SCREEN("consoles", ConsolesScreen);
 DEN_REGISTER_RAIL(50, "Consoles", "consoles");
-DEN_REGISTER_SETTINGS(50, "Consoles", ConsolesRows);
+DEN_REGISTER_SETTINGS_GROUP(60, "Consoles & Plugins", "Emulators, cores, plugin sources, and dev tools",
+                            10, "Consoles", ConsolesRows);
 
 } // namespace den::app

@@ -243,6 +243,7 @@ std::vector<ui::RowSpec> SyncRows() {
 
 } // namespace
 
-DEN_REGISTER_SETTINGS(35, "Sync", SyncRows);
+DEN_REGISTER_SETTINGS_GROUP(50, "Sync", "Saves, states, settings, and online games",
+                            10, "Cloud sync", SyncRows);
 
 } // namespace den::app

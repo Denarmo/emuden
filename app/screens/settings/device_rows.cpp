@@ -20,13 +20,8 @@ namespace den::app {
 
 namespace {
 
-constexpr float SCALES[] = {1.0f, 1.15f, 1.3f, 1.45f, 1.6f};
 constexpr system::Tier TIERS[] = {system::Tier::Low, system::Tier::Mid, system::Tier::High,
                                   system::Tier::VeryHigh};
-
-std::string Percent(float scale) {
-    return std::format("{}%", static_cast<int>(scale * 100.0f + 0.5f));
-}
 
 std::string ScreensText() {
     std::string text;
@@ -80,28 +75,6 @@ std::vector<ui::RowSpec> DeviceRows() {
     tier.description = "Found from: " + device.tier_reason;
     rows.push_back(std::move(tier));
 
-    std::vector<std::string> sizes{TrF("Automatic ({})", Percent(system::DeviceUiScale()))};
-    for (const float scale : SCALES) {
-        sizes.push_back(Percent(scale));
-    }
-    ui::RowSpec size = ChoiceRow(
-        "device.ui_scale", "UI size", std::move(sizes),
-        [] {
-            if (!Svc().settings->Stored(system::UI_SCALE_KEY)) {
-                return 0;
-            }
-            int best = 0;
-            for (int i = 0; i < static_cast<int>(std::size(SCALES)); ++i) {
-                if (std::fabs(SCALES[i] - system::UiScale()) < std::fabs(SCALES[best] - system::UiScale())) {
-                    best = i;
-                }
-            }
-            return best + 1;
-        },
-        [](int index) { system::SetUiScale(index <= 0 ? 0.0f : SCALES[index - 1]); });
-    size.description = "Text, tiles and buttons";
-    rows.push_back(std::move(size));
-
     rows.push_back(ValueRow("device.screens", "Screens", ScreensText));
     rows.push_back(ValueRow("device.hardware", "Processor", [] {
         const system::DeviceInfo& info = system::Device().info;
@@ -139,6 +112,7 @@ std::vector<ui::RowSpec> DeviceRows() {
 
 } // namespace
 
-DEN_REGISTER_SETTINGS(15, "Device", DeviceRows);
+DEN_REGISTER_SETTINGS_GROUP(70, "System", "Device info, updates, setup, and diagnostics",
+                            10, "Device & performance", DeviceRows);
 
 } // namespace den::app

@@ -238,6 +238,7 @@ std::vector<ui::RowSpec> CoverRows() {
 } // namespace
 
 DEN_REGISTER_SCREEN("find_cover", FindCoverScreen);
-DEN_REGISTER_SETTINGS(41, "Covers", CoverRows);
+DEN_REGISTER_SETTINGS_GROUP(20, "Library", "Folders, browsing, collections, covers, and patches",
+                            40, "Covers", CoverRows);
 
 } // namespace den::app

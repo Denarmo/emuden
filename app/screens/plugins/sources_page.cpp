@@ -183,8 +183,6 @@ std::vector<ui::RowSpec> SourceRows() {
         "sources.check", Tr("sources.check"), [] { return JobText(g_check, ""); }, CheckAll);
     check.description = Tr("sources.check_help");
     rows.push_back(std::move(check));
-    rows.push_back(ActionRow("sources.install_file", Tr("install_file.row"), InstallConsoleFromFile,
-                             Tr("install_file.row_help")));
     int index = 0;
     for (const SourceInfo& info : Svc().plugins->Sources()) {
         ui::RowSpec row = ValueRow(
@@ -300,7 +298,8 @@ private:
 } // namespace
 
 DEN_REGISTER_SCREEN("plugin.source", SourceScreen);
-DEN_REGISTER_SETTINGS(52, "Plugins", SourceRows);
+DEN_REGISTER_SETTINGS_GROUP(60, "Consoles & Plugins", "Emulators, cores, plugin sources, and dev tools",
+                            20, "Plugin sources", SourceRows);
 DEN_REGISTER_FRAME(EveryFrame);
 
 } // namespace den::app

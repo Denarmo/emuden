@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 EmuDEN contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// System settings, in two levels: with the rail, the sections features registered with
-// DEN_REGISTER_SETTINGS; a chosen section then gives the rail up for the sections beside its
-// rows, or for its rows alone on a narrow page.
+// System settings, in two levels: with the rail, the consolidated sections registered with
+// DEN_REGISTER_SETTINGS_GROUP / DEN_REGISTER_SETTINGS; an opened section drops the rail for
+// the section list beside its grouped rows, or its rows alone on a narrow screen.
 
 #include <algorithm>
 
@@ -18,13 +18,36 @@ namespace den::app {
 
 namespace {
 
+std::string CanonicalSectionName(const std::string& wanted) {
+    if (EqualsNoCase(wanted, "Display") || EqualsNoCase(wanted, "Interface") ||
+        EqualsNoCase(wanted, "Language") || EqualsNoCase(wanted, "Second screen")) {
+        return "Appearance";
+    }
+    if (EqualsNoCase(wanted, "Games") || EqualsNoCase(wanted, "Covers") ||
+        EqualsNoCase(wanted, "Collections") || EqualsNoCase(wanted, "ROM hacks")) {
+        return "Library";
+    }
+    if (EqualsNoCase(wanted, "Audio") || EqualsNoCase(wanted, "Player") ||
+        EqualsNoCase(wanted, "Custom shaders")) {
+        return "Playback";
+    }
+    if (EqualsNoCase(wanted, "Consoles") || EqualsNoCase(wanted, "Plugins")) {
+        return "Consoles & Plugins";
+    }
+    if (EqualsNoCase(wanted, "Device") || EqualsNoCase(wanted, "Updates") ||
+        EqualsNoCase(wanted, "Setup")) {
+        return "System";
+    }
+    return wanted;
+}
+
 class SettingsScreen final : public ui::Page {
 public:
     void Build() override {
         const std::vector<SettingsSection> sections = Registry::Get().Settings();
         if (!started_) {
             started_ = true;
-            const std::string wanted = Param("section");
+            const std::string wanted = CanonicalSectionName(Param("section"));
             for (std::size_t i = 0; i < sections.size(); ++i) {
                 if (!wanted.empty() && EqualsNoCase(sections[i].title, wanted)) {
                     current_ = i;
@@ -44,7 +67,7 @@ public:
     }
 
     void Update(ui::Context&) override {
-        // Opened at a section ("section" parameter): the focus goes to it, not to the first.
+        // Opened at a section ("section" parameter): focus goes to it instead of the first row.
         if (!focus_after_build_.empty()) {
             ui::Node* button = Root().FindById(focus_after_build_);
             focus_after_build_.clear();
@@ -52,7 +75,6 @@ public:
                 SetFocus(button, false);
             }
         }
-        // Into the rows once they are built: a tap on a section rebuilds the page first.
         if (focus_rows_) {
             focus_rows_ = false;
             FocusFirstRow();
@@ -76,13 +98,16 @@ public:
         ui::Node* sections = Root().FindById("settings.sections");
         const bool on_sections = opened_ && Focus() && sections && IsUnder(Focus(), sections);
         if (nav == input::Nav::Left && on_sections) {
-            Close(); // towards the rail, as from the sections beside it
+            Close();
+            return true;
+        }
+        if (nav == input::Nav::Right && on_sections && side_by_side_) {
+            FocusFirstRow();
             return true;
         }
         if (nav != input::Nav::Back) {
             return false;
         }
-        // Back leaves the rows for their section, then the section for the rail.
         if (opened_) {
             ui::Node* rows = Root().FindById("settings.rows");
             ui::Node* button = Root().FindById(SectionId());
@@ -102,7 +127,6 @@ public:
     }
 
 private:
-    // What the rows show that changes without a row being used.
     static std::uint64_t Signature() {
         Services& svc = Svc();
         return svc.library->Revision() * 31 + svc.plugins->Revision() * 7 +
@@ -113,25 +137,26 @@ private:
         return SettingsSideBySide(LevelContentWidth(PageWidth(), Svc().theme->margin));
     }
 
-    // The first level: the rail and the sections.
     void BuildSections(const std::vector<SettingsSection>& sections) {
         ui::Node* content = BuildRailFrame(*this, "Settings");
         content->pad_right = Svc().theme->margin;
-        ui::Node* list = content->Add(ui::MakeList(6));
+        ui::Node* list = content->Add(ui::MakeList(8));
         list->id = "settings.sections";
         list->pad_bottom = 24;
+        std::vector<ui::RowSpec> cards;
+        cards.reserve(sections.size());
         for (std::size_t i = 0; i < sections.size(); ++i) {
-            auto* button = list->Emplace<ui::Button>(sections[i].title);
-            button->id = "section." + sections[i].title;
-            button->centered = false;
-            button->on_activate = [this, i] { Open(i); };
+            ui::RowSpec row = ActionRow(
+                "section." + sections[i].title, sections[i].title, [this, i] { Open(i); },
+                sections[i].subtitle);
+            cards.push_back(std::move(row));
         }
+        AddRows(list, std::move(cards));
     }
 
-    // The second level, without the rail: the sections beside the chosen one's rows, or its
-    // rows alone under its name.
     void BuildOpened(const std::vector<SettingsSection>& sections) {
-        ui::Node* content = BuildLevelFrame(*this, side_by_side_ ? "Settings" : sections[current_].title);
+        const SettingsSection& active = sections[current_];
+        ui::Node* content = BuildLevelFrame(*this, side_by_side_ ? "Settings" : active.title);
         ui::Node* rows_parent = content;
         if (side_by_side_) {
             ui::Node* panes = content->Add(ui::MakeBox(ui::Axis::Row, SETTINGS_PANE_GAP));
@@ -159,7 +184,33 @@ private:
         ui::Node* rows = rows_parent->Add(ui::MakeList(8));
         rows->id = "settings.rows";
         rows->pad_bottom = 24;
-        AddRows(rows, sections[current_].rows());
+        if (side_by_side_) {
+            auto* title = rows->Emplace<ui::Label>(active.title, Svc().theme->text_heading, gfx::FONT_BOLD);
+            title->pad_bottom = active.subtitle.empty() ? 6.0f : 2.0f;
+        }
+        if (!active.subtitle.empty()) {
+            auto* sub = rows->Emplace<ui::Label>(active.subtitle, Svc().theme->text_small);
+            sub->tone = ui::Tone::Dim;
+            sub->pad_bottom = 8;
+        }
+        bool added_any = false;
+        for (const SettingsGroup& group : active.groups) {
+            if (!group.rows) {
+                continue;
+            }
+            std::vector<ui::RowSpec> group_rows = group.rows();
+            if (group_rows.empty()) {
+                continue;
+            }
+            if (!group.title.empty()) {
+                auto heading = ui::MakeHeading(group.title);
+                heading->pad_top = added_any ? 16.0f : 4.0f;
+                heading->pad_bottom = 4.0f;
+                rows->Add(std::move(heading));
+            }
+            AddRows(rows, std::move(group_rows));
+            added_any = true;
+        }
     }
 
     void Open(std::size_t section) {
@@ -205,9 +256,9 @@ private:
     std::uint64_t signature_ = 0;
     std::string focus_after_build_;
     bool started_ = false;
-    bool side_by_side_ = true; // an opened section shows the sections beside its rows
-    bool opened_ = false;      // the second level: a section's rows, without the rail
-    bool focus_rows_ = false;  // the focus goes into the rows after the next build
+    bool side_by_side_ = true;
+    bool opened_ = false;
+    bool focus_rows_ = false;
 };
 
 } // namespace

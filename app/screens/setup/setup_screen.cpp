@@ -86,7 +86,7 @@ public:
         std::vector<ui::RowSpec> rows;
         switch (step_) {
         case 0:
-            text("EmuDEN chose these settings for this device. Settings > Device changes them.");
+            text("EmuDEN picked defaults for this device. Change them in Settings > System.");
             for (const std::string& line : system::DescribeDefaults(system::Device(), system::Tuning())) {
                 list->Emplace<ui::Label>(line);
             }
@@ -272,7 +272,8 @@ private:
 } // namespace
 
 DEN_REGISTER_SCREEN("setup", SetupScreen);
-DEN_REGISTER_SETTINGS(95, "Setup", [] {
+DEN_REGISTER_SETTINGS_GROUP(70, "System", "Device info, updates, setup, and diagnostics",
+                            40, "Setup", [] {
     return std::vector<ui::RowSpec>{ActionRow(
         "setup.again", Tr("setup.again"), [] { Svc().stage->Push("setup"); }, Tr("setup.again_help"))};
 });

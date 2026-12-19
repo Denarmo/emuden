@@ -78,6 +78,7 @@ std::vector<ui::RowSpec> UpdateInstallRows() {
     return ReleaseRows(false);
 }
 
-DEN_REGISTER_SETTINGS(99, "Updates", UpdateRows);
+DEN_REGISTER_SETTINGS_GROUP(70, "System", "Device info, updates, setup, and diagnostics",
+                            20, "Updates", UpdateRows);
 
 } // namespace den::app

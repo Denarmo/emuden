@@ -117,15 +117,13 @@ public:
                     tile->on_activate = [plugin] { OpenOrUpdate(plugin, [id = plugin.id] { UseInterface(id); }); };
                 } else if (plugin.kind == plugins::KIND_GPU_DRIVER) {
                     tile->on_activate = [plugin] {
-                        OpenOrUpdate(plugin, [] { Svc().stage->Push("settings", {{"section", "Device"}}); });
+                        OpenOrUpdate(plugin, [] { Svc().stage->Push("settings", {{"section", "System"}}); });
                     };
                 } else if (plugin.kind == plugins::KIND_INTERFACE) {
                     // Several Home looks and quick settings layouts are picked under Settings,
                     // Interface; themes under Display.
-                    const bool themes_only = plugins::OffersThemes(plugin) && !plugins::OffersHomeInterface(plugin) &&
-                                             !plugins::OffersQuickSettings(plugin);
-                    tile->on_activate = [plugin, section = themes_only ? "Display" : "Interface"] {
-                        OpenOrUpdate(plugin, [section] { Svc().stage->Push("settings", {{"section", section}}); });
+                    tile->on_activate = [plugin] {
+                        OpenOrUpdate(plugin, [] { Svc().stage->Push("settings", {{"section", "Appearance"}}); });
                     };
                 } else {
                     tile->on_activate = [plugin, accept] {
@@ -178,7 +176,7 @@ public:
         rows.clear();
         ui::RowSpec sources = ValueRow(
             "plugins.sources", "Plugin sources", [] { return std::format("{}", Svc().plugins->Sources().size()); },
-            [] { Svc().stage->Push("settings", {{"section", "Plugins"}}); });
+            [] { Svc().stage->Push("settings", {{"section", "Consoles & Plugins"}}); });
         sources.description = "EmuDEN's official source plus any sources you added";
         rows.push_back(std::move(sources));
         AddRows(list, std::move(rows));

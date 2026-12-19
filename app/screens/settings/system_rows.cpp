@@ -24,7 +24,6 @@ std::vector<ui::RowSpec> SystemRows() {
     data.description = pal::IsPortable() ? "Portable: the \"user\" folder next to the program"
                                          : "Saves, states, covers and settings";
     rows.push_back(std::move(data));
-    AddKeyboardRow(rows);
 
     if (pal::GetCaps().child_processes) {
         for (const plugins::Console& console : Svc().plugins->Consoles()) {
@@ -80,6 +79,7 @@ std::vector<ui::RowSpec> SystemRows() {
 
 } // namespace
 
-DEN_REGISTER_SETTINGS(100, "System", SystemRows);
+DEN_REGISTER_SETTINGS_GROUP(70, "System", "Device info, updates, setup, and diagnostics",
+                            30, "Diagnostics & app", SystemRows);
 
 } // namespace den::app

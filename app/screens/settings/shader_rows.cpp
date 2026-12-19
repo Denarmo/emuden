@@ -110,6 +110,7 @@ std::vector<ui::RowSpec> ShaderRows() {
 
 } // namespace
 
-DEN_REGISTER_SETTINGS(26, "Custom shaders", ShaderRows);
+DEN_REGISTER_SETTINGS_GROUP(30, "Playback", "Gameplay, picture, shaders, and audio",
+                            30, "Custom shaders", ShaderRows);
 
 } // namespace den::app

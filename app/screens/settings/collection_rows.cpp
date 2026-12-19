@@ -90,12 +90,24 @@ std::vector<ui::RowSpec> CollectionRows() {
                 return count == 1 ? std::string("1 game") : std::format("{} games", count);
             },
             [name] {
-                ui::TextRequest request;
-                request.title = TrF("Rename {}", name);
-                request.text = name;
-                Svc().stage->AskText(std::move(request), [name](const std::string& text) { Rename(name, text); });
+                std::vector<ui::Stage::Choice> choices;
+                choices.push_back({"Rename", [name] {
+                    ui::TextRequest request;
+                    request.title = TrF("Rename {}", name);
+                    request.text = name;
+                    Svc().stage->AskText(std::move(request), [name](const std::string& text) { Rename(name, text); });
+                }});
+                choices.push_back({Tr("collections.delete"), [name] {
+                    Svc().stage->Confirm(TrF("collections.delete_title", name), Tr("collections.delete_message"),
+                                         Tr("collections.delete"), [name] {
+                                             DeleteCollection(name);
+                                             RebuildTop();
+                                         });
+                }});
+                choices.push_back({Tr("common.cancel"), {}});
+                Svc().stage->Choose(name, "Rename or delete this collection.", std::move(choices));
             });
-        row.description = "Select to rename";
+        row.description = "Rename or delete";
         rows.push_back(std::move(row));
     }
     rows.push_back(ActionRow(
@@ -112,6 +124,7 @@ std::vector<ui::RowSpec> CollectionRows() {
 
 } // namespace
 
-DEN_REGISTER_SETTINGS(42, "Collections", CollectionRows);
+DEN_REGISTER_SETTINGS_GROUP(20, "Library", "Folders, browsing, collections, covers, and patches",
+                            30, "Collections", CollectionRows);
 
 } // namespace den::app

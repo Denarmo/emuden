@@ -12,7 +12,9 @@
 #include "den/app/app.h"
 #include "den/app/pages.h"
 #include "den/app/registry.h"
+#include "den/app/strings.h"
 #include "den/gfx/ui_backend.h"
+#include "den/system/device.h"
 #include "theme_choice.h"
 
 namespace den::app {
@@ -23,7 +25,12 @@ constexpr const char* TEXT_SCALE_KEY = "ui.text_scale";
 constexpr const char* ORIENTATION_KEY = "ui.orientation";
 constexpr const char* VOLUME_KEY = "player.volume"; // 0..1, read by the player when a game opens
 constexpr float TEXT_SCALES[] = {0.9f, 1.0f, 1.15f, 1.3f};
+constexpr float UI_SCALES[] = {1.0f, 1.15f, 1.3f, 1.45f, 1.6f};
 constexpr const char* ORIENTATIONS[] = {"auto", "landscape", "portrait"};
+
+std::string UiScalePercent(float scale) {
+    return std::format("{}%", static_cast<int>(scale * 100.0f + 0.5f));
+}
 
 ui::Theme g_scaled;
 const ui::Theme* g_base = nullptr;
@@ -85,6 +92,29 @@ void ApplyTextScale() {
 std::vector<ui::RowSpec> DisplayRows() {
     std::vector<ui::RowSpec> rows;
     rows.push_back(ThemeRow());
+    {
+        std::vector<std::string> sizes{TrF("Automatic ({})", UiScalePercent(system::DeviceUiScale()))};
+        for (const float scale : UI_SCALES) {
+            sizes.push_back(UiScalePercent(scale));
+        }
+        ui::RowSpec size = ChoiceRow(
+            "device.ui_scale", "UI size", std::move(sizes),
+            [] {
+                if (!Svc().settings->Stored(system::UI_SCALE_KEY)) {
+                    return 0;
+                }
+                int best = 0;
+                for (int i = 0; i < static_cast<int>(std::size(UI_SCALES)); ++i) {
+                    if (std::fabs(UI_SCALES[i] - system::UiScale()) < std::fabs(UI_SCALES[best] - system::UiScale())) {
+                        best = i;
+                    }
+                }
+                return best + 1;
+            },
+            [](int index) { system::SetUiScale(index <= 0 ? 0.0f : UI_SCALES[index - 1]); });
+        size.description = "Text, tiles, and buttons";
+        rows.push_back(std::move(size));
+    }
     rows.push_back(ChoiceRow(
         "display.ui_backend", "UI renderer", {"OpenGL", "Vulkan (planned)"},
         [] {
@@ -147,7 +177,9 @@ std::vector<ui::RowSpec> AudioRows() {
 
 DEN_REGISTER_FRAME(ApplyTextScale);
 DEN_REGISTER_FRAME(ApplyOrientation);
-DEN_REGISTER_SETTINGS(10, "Display", DisplayRows);
-DEN_REGISTER_SETTINGS(20, "Audio", AudioRows);
+DEN_REGISTER_SETTINGS_GROUP(10, "Appearance", "Theme, layout, language, and second screen",
+                            10, "Theme & screen", DisplayRows);
+DEN_REGISTER_SETTINGS_GROUP(30, "Playback", "Gameplay, picture, shaders, and audio",
+                            40, "Audio", AudioRows);
 
 } // namespace den::app

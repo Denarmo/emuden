@@ -21,6 +21,22 @@ namespace den::app {
 
 namespace {
 
+std::vector<ui::RowSpec> LibraryBrowseRows() {
+    std::vector<ui::RowSpec> rows;
+    rows.push_back(ChoiceRow(
+        "library.view", Tr("options.view"), {Tr("options.view_grid"), Tr("options.view_list")},
+        [] { return LibraryListView() ? 1 : 0; }, [](int index) { SetLibraryListView(index == 1); }));
+    rows.push_back(ChoiceRow(
+        "library.sort", Tr("options.sort"), SortNames(), [] { return static_cast<int>(LibrarySort()); },
+        [](int index) { SetLibrarySort(static_cast<Sort>(index)); }));
+    rows.push_back(ValueRow(
+        "library.hidden", Tr("options.hidden"), [] { return std::to_string(HiddenCount()); },
+        [] { Svc().stage->Push("hidden_games"); }));
+    rows.push_back(ActionRow("library.statistics", Tr("options.statistics"),
+                             [] { Svc().stage->Push("statistics"); }));
+    return rows;
+}
+
 std::vector<ui::RowSpec> OptionRows() {
     std::vector<ui::RowSpec> rows;
     rows.push_back(ChoiceRow(
@@ -208,6 +224,7 @@ private:
 DEN_REGISTER_SCREEN("library_options", LibraryOptionsScreen);
 DEN_REGISTER_SCREEN("hidden_games", HiddenGamesScreen);
 DEN_REGISTER_SCREEN("statistics", StatisticsScreen);
-DEN_REGISTER_SETTINGS(40, "Games", OptionRows);
+DEN_REGISTER_SETTINGS_GROUP(20, "Library", "Folders, browsing, collections, covers, and patches",
+                            20, "Browsing", LibraryBrowseRows);
 
 } // namespace den::app
