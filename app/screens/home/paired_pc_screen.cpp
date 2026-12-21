@@ -264,6 +264,7 @@ streaming::StreamSettings ReadConsoleStreamSettings() {
         streaming::ParseFramePacingMode(s->GetString("console.pcstream.frame_pacing", "warp_low_latency"));
     // Touchscreen defaults to Trackpad (Natural) rather than Direct Touch.
     cfg.trackpad_mode = streaming::ParseTrackpadMode(s->GetString("console.pcstream.trackpad_mode", "natural"));
+    cfg.upscaler = streaming::ParseUpscalerMode(s->GetString("console.pcstream.upscaler", "auto"));
     return cfg;
 }
 

@@ -197,6 +197,334 @@ void main() {
 }
 )";
 
+constexpr const char* kFullscreenNdcVs = R"(
+in vec2 a_pos;
+in vec2 a_uv;
+out vec2 v_uv;
+void main() {
+    v_uv = a_uv;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+)";
+
+// AMD FidelityFX FSR 1.0 EASU (12-tap edge-adaptive directional Lanczos2 with deringing clamp).
+constexpr const char* kFsr1EasuFs = R"(
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_src_size;
+uniform vec2 u_inv_src_size;
+out vec4 o_color;
+
+float FsrLuma(vec3 c) {
+    return 0.5 * c.g + 0.25 * (c.r + c.b);
+}
+
+void FsrEasuSet(inout vec2 dir, inout float len, vec2 pp, bool biS, bool biT, bool biU, bool biV,
+                float lA, float lB, float lC, float lD, float lE) {
+    float w = 0.0;
+    if (biS) w = (1.0 - pp.x) * (1.0 - pp.y);
+    if (biT) w = pp.x * (1.0 - pp.y);
+    if (biU) w = (1.0 - pp.x) * pp.y;
+    if (biV) w = pp.x * pp.y;
+
+    float dc = lD - lC;
+    float cb = lC - lB;
+    float lenX = max(abs(dc), abs(cb));
+    lenX = lenX > 1e-5 ? (1.0 / lenX) : 0.0;
+    float dirX = lD - lB;
+    dir.x += dirX * w;
+    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);
+    lenX *= lenX;
+    len += lenX * w;
+
+    float ec = lE - lC;
+    float ca = lC - lA;
+    float lenY = max(abs(ec), abs(ca));
+    lenY = lenY > 1e-5 ? (1.0 / lenY) : 0.0;
+    float dirY = lE - lA;
+    dir.y += dirY * w;
+    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);
+    lenY *= lenY;
+    len += lenY * w;
+}
+
+void FsrEasuTap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 c) {
+    vec2 v;
+    v.x = (off.x * dir.x) + (off.y * dir.y);
+    v.y = (off.x * (-dir.y)) + (off.y * dir.x);
+    v *= len2;
+    float d2 = min(dot(v, v), clp);
+    float wB = 0.4 * d2 - 1.0;
+    float wA = lob * d2 - 1.0;
+    wB *= wB;
+    wA *= wA;
+    wB = (25.0 / 16.0) * wB - (9.0 / 16.0);
+    float w = wB * wA;
+    aC += c * w;
+    aW += w;
+}
+
+void main() {
+    vec2 pp = v_uv * u_src_size - vec2(0.5);
+    vec2 fp = floor(pp);
+    pp -= fp;
+    vec2 base = (fp + vec2(0.5)) * u_inv_src_size;
+    vec2 t = u_inv_src_size;
+
+    vec3 b = texture(u_tex, base + vec2( 0.0, -1.0) * t).rgb;
+    vec3 c = texture(u_tex, base + vec2( 1.0, -1.0) * t).rgb;
+    vec3 e = texture(u_tex, base + vec2(-1.0,  0.0) * t).rgb;
+    vec3 f = texture(u_tex, base + vec2( 0.0,  0.0) * t).rgb;
+    vec3 g = texture(u_tex, base + vec2( 1.0,  0.0) * t).rgb;
+    vec3 h = texture(u_tex, base + vec2( 2.0,  0.0) * t).rgb;
+    vec3 i = texture(u_tex, base + vec2(-1.0,  1.0) * t).rgb;
+    vec3 j = texture(u_tex, base + vec2( 0.0,  1.0) * t).rgb;
+    vec3 k = texture(u_tex, base + vec2( 1.0,  1.0) * t).rgb;
+    vec3 l = texture(u_tex, base + vec2( 2.0,  1.0) * t).rgb;
+    vec3 n = texture(u_tex, base + vec2( 0.0,  2.0) * t).rgb;
+    vec3 o = texture(u_tex, base + vec2( 1.0,  2.0) * t).rgb;
+
+    float bL = FsrLuma(b), cL = FsrLuma(c);
+    float eL = FsrLuma(e), fL = FsrLuma(f), gL = FsrLuma(g), hL = FsrLuma(h);
+    float iL = FsrLuma(i), jL = FsrLuma(j), kL = FsrLuma(k), lL = FsrLuma(l);
+    float nL = FsrLuma(n), oL = FsrLuma(o);
+
+    vec2 dir = vec2(0.0);
+    float len = 0.0;
+    FsrEasuSet(dir, len, pp, true,  false, false, false, bL, eL, fL, gL, jL);
+    FsrEasuSet(dir, len, pp, false, true,  false, false, cL, fL, gL, hL, kL);
+    FsrEasuSet(dir, len, pp, false, false, true,  false, fL, iL, jL, kL, nL);
+    FsrEasuSet(dir, len, pp, false, false, false, true,  gL, jL, kL, lL, oL);
+
+    float dirR = dot(dir, dir);
+    if (dirR < (1.0 / 32768.0)) {
+        dir = vec2(1.0, 0.0);
+    } else {
+        dir *= inversesqrt(dirR);
+    }
+    len *= 0.5;
+    len *= len;
+    float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+    float lob = 0.5 - 0.29 * len;
+    float clp = 1.0 / lob;
+
+    vec3 min4 = min(min(f, g), min(j, k));
+    vec3 max4 = max(max(f, g), max(j, k));
+
+    vec3 aC = vec3(0.0);
+    float aW = 0.0;
+    FsrEasuTap(aC, aW, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);
+    FsrEasuTap(aC, aW, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);
+    FsrEasuTap(aC, aW, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);
+    FsrEasuTap(aC, aW, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);
+    FsrEasuTap(aC, aW, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);
+    FsrEasuTap(aC, aW, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);
+    FsrEasuTap(aC, aW, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);
+    FsrEasuTap(aC, aW, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);
+    FsrEasuTap(aC, aW, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);
+    FsrEasuTap(aC, aW, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);
+    FsrEasuTap(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);
+    FsrEasuTap(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);
+
+    vec3 res = clamp(aC / max(aW, 1e-5), min4, max4);
+    o_color = vec4(res, 1.0);
+}
+)";
+
+// AMD FidelityFX FSR 1.0 RCAS (5-tap contrast-adaptive sharpening with noise floor & zero ringing).
+constexpr const char* kFsr1RcasFs = R"(
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_inv_size;
+uniform float u_sharpness;
+out vec4 o_color;
+
+float RcasLuma(vec3 c) {
+    return 0.5 * c.g + 0.25 * (c.r + c.b);
+}
+
+void main() {
+    vec3 b = texture(u_tex, v_uv + vec2( 0.0, -1.0) * u_inv_size).rgb;
+    vec3 d = texture(u_tex, v_uv + vec2(-1.0,  0.0) * u_inv_size).rgb;
+    vec3 e = texture(u_tex, v_uv).rgb;
+    vec3 f = texture(u_tex, v_uv + vec2( 1.0,  0.0) * u_inv_size).rgb;
+    vec3 h = texture(u_tex, v_uv + vec2( 0.0,  1.0) * u_inv_size).rgb;
+
+    float bL = RcasLuma(b), dL = RcasLuma(d), eL = RcasLuma(e), fL = RcasLuma(f), hL = RcasLuma(h);
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float rng = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);
+    nz = clamp(abs(nz) / max(rng, 1e-4), 0.0, 1.0);
+    nz = -0.5 * nz + 1.0;
+
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-4));
+    vec3 hitMax = (max(mx4, e) - vec3(1.0)) / max(vec3(4.0) - 4.0 * mn4, vec3(1e-4));
+    vec3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * u_sharpness * nz;
+
+    vec3 outColor = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+    o_color = vec4(clamp(outColor, 0.0, 1.0), 1.0);
+}
+)";
+
+// Lightweight FSRCNNX/ESPCN-style sub-pixel residual CNN (3 passes + RCAS, RGBA8 FBO compatible).
+// Pass 1 (source res): 3x3 oriented feature extraction (Gx, Gy, Diag, Laplacian).
+constexpr const char* kNeuralFeat1Fs = R"(
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_inv_src_size;
+out vec4 o_color;
+
+float Luma(vec2 uv) {
+    vec3 c = texture(u_tex, uv).rgb;
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    vec2 t = u_inv_src_size;
+    float tl = Luma(v_uv + vec2(-1.0, -1.0) * t);
+    float tc = Luma(v_uv + vec2( 0.0, -1.0) * t);
+    float tr = Luma(v_uv + vec2( 1.0, -1.0) * t);
+    float ml = Luma(v_uv + vec2(-1.0,  0.0) * t);
+    float mc = Luma(v_uv);
+    float mr = Luma(v_uv + vec2( 1.0,  0.0) * t);
+    float bl = Luma(v_uv + vec2(-1.0,  1.0) * t);
+    float bc = Luma(v_uv + vec2( 0.0,  1.0) * t);
+    float br = Luma(v_uv + vec2( 1.0,  1.0) * t);
+
+    float gx = ((tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)) * 0.25;
+    float gy = ((bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)) * 0.25;
+    float gd = ((tr + bl) - (tl + br)) * 0.5;
+    float lap = mc - 0.125 * (tl + tc + tr + ml + mr + bl + bc + br);
+
+    vec4 f = vec4(gx, gy, gd, lap) * 2.2;
+    f = f / (vec4(1.0) + abs(f));
+    o_color = f * 0.5 + 0.5;
+}
+)";
+
+// Pass 2 (source res): 3x3 non-linear feature mapping to 4 sub-pixel high-frequency residuals (TL, TR, BL, BR).
+constexpr const char* kNeuralSubpixFs = R"(
+in vec2 v_uv;
+uniform sampler2D u_feat;
+uniform vec2 u_inv_src_size;
+out vec4 o_color;
+
+vec4 Feat(vec2 uv) {
+    return texture(u_feat, uv) * 2.0 - 1.0;
+}
+
+void main() {
+    vec2 t = u_inv_src_size;
+    vec4 tl = Feat(v_uv + vec2(-1.0, -1.0) * t);
+    vec4 tc = Feat(v_uv + vec2( 0.0, -1.0) * t);
+    vec4 tr = Feat(v_uv + vec2( 1.0, -1.0) * t);
+    vec4 ml = Feat(v_uv + vec2(-1.0,  0.0) * t);
+    vec4 mc = Feat(v_uv);
+    vec4 mr = Feat(v_uv + vec2( 1.0,  0.0) * t);
+    vec4 bl = Feat(v_uv + vec2(-1.0,  1.0) * t);
+    vec4 bc = Feat(v_uv + vec2( 0.0,  1.0) * t);
+    vec4 br = Feat(v_uv + vec2( 1.0,  1.0) * t);
+
+    // Coherent edge continuation across neighbors (suppresses isolated noise, sharpens continuous edges).
+    float vx = 0.5 * mc.x + 0.25 * (tc.x + bc.x);
+    float hy = 0.5 * mc.y + 0.25 * (ml.y + mr.y);
+    float d1 = 0.5 * mc.z + 0.25 * (tr.z + bl.z);
+    float d2 = 0.5 * mc.z + 0.25 * (tl.z + br.z);
+    float diag = abs(d1) >= abs(d2) ? d1 : d2;
+
+    // Non-linear gating (soft threshold so smooth gradients stay completely noise-free).
+    float edgeMag = length(vec2(vx, hy));
+    float gate = smoothstep(0.03, 0.22, edgeMag + abs(mc.w));
+
+    // Sub-pixel residual prediction for the 4 quadrants (TL, TR, BL, BR) of this source pixel.
+    float stepX = 0.24 * vx * gate;
+    float stepY = 0.24 * hy * gate;
+    float stepD = 0.14 * diag * gate;
+    float detail = 0.28 * mc.w * gate;
+
+    float rTL = -stepX - stepY - stepD + detail;
+    float rTR =  stepX - stepY + stepD + detail;
+    float rBL = -stepX + stepY + stepD + detail;
+    float rBR =  stepX + stepY - stepD + detail;
+
+    vec4 r4 = clamp(vec4(rTL, rTR, rBL, rBR), vec4(-0.5), vec4(0.5)) * 2.0;
+    o_color = r4 * 0.5 + 0.5;
+}
+)";
+
+// Pass 3 (output res): Edge-adaptive base + sub-pixel residual synthesis with 3x3 envelope clamp.
+constexpr const char* kNeuralSynthFs = R"(
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform sampler2D u_subpix;
+uniform vec2 u_src_size;
+uniform vec2 u_inv_src_size;
+out vec4 o_color;
+
+void main() {
+    vec2 pos = v_uv * u_src_size;
+    vec2 cell = floor(pos);
+    vec2 frac = pos - cell;
+    vec2 center = (cell + vec2(0.5)) * u_inv_src_size;
+    vec2 t = u_inv_src_size;
+
+    // Catmull-Rom 16-tap cubic base for smooth, alias-free curves at 2x+ upscaling.
+    vec2 pp = pos - vec2(0.5);
+    vec2 fp = floor(pp);
+    vec2 f = pp - fp;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+    vec2 w1 =  1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    vec2 w3 =  0.5 * f3 - 0.5 * f2;
+
+    // Combine inner taps for 9-fetch hardware-bilinear Catmull-Rom.
+    vec2 w12 = w1 + w2;
+    vec2 tc0 = (fp - vec2(0.5)) * t;
+    vec2 tc12 = (fp + vec2(0.5) + w2 / max(w12, vec2(1e-5))) * t;
+    vec2 tc3 = (fp + vec2(2.5)) * t;
+
+    vec3 base =
+        (texture(u_tex, vec2(tc0.x,  tc0.y)).rgb  * w0.x  +
+         texture(u_tex, vec2(tc12.x, tc0.y)).rgb  * w12.x +
+         texture(u_tex, vec2(tc3.x,  tc0.y)).rgb  * w3.x) * w0.y +
+        (texture(u_tex, vec2(tc0.x,  tc12.y)).rgb * w0.x  +
+         texture(u_tex, vec2(tc12.x, tc12.y)).rgb * w12.x +
+         texture(u_tex, vec2(tc3.x,  tc12.y)).rgb * w3.x) * w12.y +
+        (texture(u_tex, vec2(tc0.x,  tc3.y)).rgb  * w0.x  +
+         texture(u_tex, vec2(tc12.x, tc3.y)).rgb  * w12.x +
+         texture(u_tex, vec2(tc3.x,  tc3.y)).rgb  * w3.x) * w3.y;
+
+    // Bilinearly sample the 4 predicted sub-pixel residuals (TL, TR, BL, BR).
+    vec4 r4 = (texture(u_subpix, center) * 2.0 - 1.0) * 0.5;
+    float topR = mix(r4.x, r4.y, frac.x);
+    float botR = mix(r4.z, r4.w, frac.x);
+    float deltaLuma = mix(topR, botR, frac.y);
+
+    // Local 3x3 min/max clamp guarantees zero ringing or hallucinated halos.
+    vec3 c00 = texture(u_tex, center + vec2(-1.0, -1.0) * t).rgb;
+    vec3 c10 = texture(u_tex, center + vec2( 0.0, -1.0) * t).rgb;
+    vec3 c20 = texture(u_tex, center + vec2( 1.0, -1.0) * t).rgb;
+    vec3 c01 = texture(u_tex, center + vec2(-1.0,  0.0) * t).rgb;
+    vec3 c11 = texture(u_tex, center).rgb;
+    vec3 c21 = texture(u_tex, center + vec2( 1.0,  0.0) * t).rgb;
+    vec3 c02 = texture(u_tex, center + vec2(-1.0,  1.0) * t).rgb;
+    vec3 c12 = texture(u_tex, center + vec2( 0.0,  1.0) * t).rgb;
+    vec3 c22 = texture(u_tex, center + vec2( 1.0,  1.0) * t).rgb;
+
+    vec3 mn = min(min(min(c00, c10), min(c20, c01)), min(min(c11, c21), min(min(c02, c12), c22)));
+    vec3 mx = max(max(max(c00, c10), max(c20, c01)), max(max(c11, c21), max(max(c02, c12), c22)));
+
+    vec3 outColor = clamp(base + vec3(deltaLuma), mn, mx);
+    o_color = vec4(clamp(outColor, 0.0, 1.0), 1.0);
+}
+)";
+
 std::uint32_t MapPadButtonsToMoonlight(const input::PadState& pad) {
     using B = input::PadButton;
     std::uint32_t mask = 0;
@@ -247,6 +575,37 @@ streaming::TrackpadMode IndexToTouchMode(int idx) {
         return streaming::TrackpadMode::Off;
     }
     return streaming::TrackpadMode::Natural;
+}
+
+int UpscalerModeToIndex(streaming::UpscalerMode m) {
+    switch (m) {
+    case streaming::UpscalerMode::Auto:
+        return 0;
+    case streaming::UpscalerMode::Fsr1Sharp:
+        return 1;
+    case streaming::UpscalerMode::Fsr1Smooth:
+        return 2;
+    case streaming::UpscalerMode::Neural:
+        return 3;
+    case streaming::UpscalerMode::Off:
+        return 4;
+    }
+    return 0;
+}
+
+streaming::UpscalerMode IndexToUpscalerMode(int idx) {
+    switch (idx) {
+    case 1:
+        return streaming::UpscalerMode::Fsr1Sharp;
+    case 2:
+        return streaming::UpscalerMode::Fsr1Smooth;
+    case 3:
+        return streaming::UpscalerMode::Neural;
+    case 4:
+        return streaming::UpscalerMode::Off;
+    default:
+        return streaming::UpscalerMode::Auto;
+    }
 }
 
 class ArtemisStreamScreen;
@@ -347,6 +706,18 @@ public:
                 if (Svc().settings) {
                     Svc().settings->SetString("console.pcstream.trackpad_mode",
                                               streaming::ToString(mode));
+                }
+            }));
+
+        rows.push_back(ChoiceRow(
+            "artemis_stream.upscaler", "Upscaler",
+            {"Auto (FSR 1)", "FSR 1 (Sharp)", "FSR 1 (Smooth)", "Neural CNN", "Off"},
+            [this] { return UpscalerModeToIndex(upscaler_mode_); },
+            [this](int idx) {
+                upscaler_mode_ = IndexToUpscalerMode(idx);
+                if (Svc().settings) {
+                    Svc().settings->SetString("console.pcstream.upscaler",
+                                              streaming::ToString(upscaler_mode_));
                 }
             }));
 
@@ -590,6 +961,7 @@ private:
 
         const streaming::StreamSettings cfg_settings = artemis::ReadConsoleStreamSettingsForHost(host_id);
         touch_router_.SetMode(cfg_settings.trackpad_mode);
+        upscaler_mode_ = cfg_settings.upscaler;
         if (Svc().settings) {
             show_perf_hud_ = Svc().settings->GetBool("console.pcstream.show_perf_hud", false);
         }
@@ -786,6 +1158,37 @@ private:
             u_tex_rgba_ = gl::GetUniformLocation(rgba_program_, "u_tex_rgba");
         }
 
+        fsr_easu_program_ = device.CreateProgram(kFullscreenNdcVs, kFsr1EasuFs, {"a_pos", "a_uv"});
+        if (fsr_easu_program_) {
+            u_easu_tex_ = gl::GetUniformLocation(fsr_easu_program_, "u_tex");
+            u_easu_src_size_ = gl::GetUniformLocation(fsr_easu_program_, "u_src_size");
+            u_easu_inv_src_size_ = gl::GetUniformLocation(fsr_easu_program_, "u_inv_src_size");
+        }
+        fsr_rcas_program_ = device.CreateProgram(kYuvVertexShader, kFsr1RcasFs, {"a_pos", "a_uv"});
+        if (fsr_rcas_program_) {
+            u_rcas_view_ = gl::GetUniformLocation(fsr_rcas_program_, "u_view");
+            u_rcas_tex_ = gl::GetUniformLocation(fsr_rcas_program_, "u_tex");
+            u_rcas_inv_size_ = gl::GetUniformLocation(fsr_rcas_program_, "u_inv_size");
+            u_rcas_sharpness_ = gl::GetUniformLocation(fsr_rcas_program_, "u_sharpness");
+        }
+        neural_feat1_program_ = device.CreateProgram(kFullscreenNdcVs, kNeuralFeat1Fs, {"a_pos", "a_uv"});
+        if (neural_feat1_program_) {
+            u_n1_tex_ = gl::GetUniformLocation(neural_feat1_program_, "u_tex");
+            u_n1_inv_src_size_ = gl::GetUniformLocation(neural_feat1_program_, "u_inv_src_size");
+        }
+        neural_subpix_program_ = device.CreateProgram(kFullscreenNdcVs, kNeuralSubpixFs, {"a_pos", "a_uv"});
+        if (neural_subpix_program_) {
+            u_n2_feat_ = gl::GetUniformLocation(neural_subpix_program_, "u_feat");
+            u_n2_inv_src_size_ = gl::GetUniformLocation(neural_subpix_program_, "u_inv_src_size");
+        }
+        neural_synth_program_ = device.CreateProgram(kFullscreenNdcVs, kNeuralSynthFs, {"a_pos", "a_uv"});
+        if (neural_synth_program_) {
+            u_n3_tex_ = gl::GetUniformLocation(neural_synth_program_, "u_tex");
+            u_n3_subpix_ = gl::GetUniformLocation(neural_synth_program_, "u_subpix");
+            u_n3_src_size_ = gl::GetUniformLocation(neural_synth_program_, "u_src_size");
+            u_n3_inv_src_size_ = gl::GetUniformLocation(neural_synth_program_, "u_inv_src_size");
+        }
+
         gl::GenVertexArrays(1, &vao_);
         gl::GenBuffers(1, &vbo_);
         gl::BindVertexArray(vao_);
@@ -869,7 +1272,56 @@ private:
         if (vao_) gl::DeleteVertexArrays(1, &vao_);
         if (program_) gl::DeleteProgram(program_);
         if (rgba_program_) gl::DeleteProgram(rgba_program_);
+        if (fsr_easu_program_) gl::DeleteProgram(fsr_easu_program_);
+        if (fsr_rcas_program_) gl::DeleteProgram(fsr_rcas_program_);
+        if (neural_feat1_program_) gl::DeleteProgram(neural_feat1_program_);
+        if (neural_subpix_program_) gl::DeleteProgram(neural_subpix_program_);
+        if (neural_synth_program_) gl::DeleteProgram(neural_synth_program_);
+        DestroyUpscaleTargets();
         tex_y_ = tex_uv_ = tex_u_ = tex_v_ = tex_rgba_ = vbo_ = vao_ = program_ = rgba_program_ = 0;
+        fsr_easu_program_ = fsr_rcas_program_ = 0;
+        neural_feat1_program_ = neural_subpix_program_ = neural_synth_program_ = 0;
+    }
+
+    static bool EnsureFboTarget(gl::UInt& fbo, gl::UInt& tex, int& cur_w, int& cur_h, int w, int h) {
+        if (w <= 0 || h <= 0) {
+            return false;
+        }
+        if (fbo && tex && cur_w == w && cur_h == h) {
+            return true;
+        }
+        if (!tex) {
+            gl::GenTextures(1, &tex);
+        }
+        if (!fbo) {
+            gl::GenFramebuffers(1, &fbo);
+        }
+        gl::BindTexture(gl::TEXTURE_2D, tex);
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, static_cast<gl::Int>(gl::LINEAR));
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, static_cast<gl::Int>(gl::LINEAR));
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, static_cast<gl::Int>(gl::CLAMP_TO_EDGE));
+        gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, static_cast<gl::Int>(gl::CLAMP_TO_EDGE));
+        gl::TexImage2D(gl::TEXTURE_2D, 0, static_cast<gl::Int>(gl::RGBA8), w, h, 0,
+                       gl::RGBA, gl::UNSIGNED_BYTE, nullptr);
+        gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
+        gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, tex, 0);
+        const bool ok = (gl::CheckFramebufferStatus(gl::FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE);
+        cur_w = ok ? w : 0;
+        cur_h = ok ? h : 0;
+        return ok;
+    }
+
+    void DestroyUpscaleTargets() {
+        auto drop = [](gl::UInt& fbo, gl::UInt& tex, int& w, int& h) {
+            if (fbo) gl::DeleteFramebuffers(1, &fbo);
+            if (tex) gl::DeleteTextures(1, &tex);
+            fbo = tex = 0;
+            w = h = 0;
+        };
+        drop(fbo_src_, tex_src_rgb_, fbo_src_w_, fbo_src_h_);
+        drop(fbo_feat1_, tex_feat1_, fbo_feat1_w_, fbo_feat1_h_);
+        drop(fbo_feat2_, tex_feat2_, fbo_feat2_w_, fbo_feat2_h_);
+        drop(fbo_up_, tex_up_, fbo_up_w_, fbo_up_h_);
     }
 
     void UploadPlanesIfDirty() {
@@ -1037,6 +1489,210 @@ private:
         gl::Disable(gl::BLEND);
         gl::Disable(gl::SCISSOR_TEST);
 
+        const int src_w = current_frame_.width;
+        const int src_h = current_frame_.height;
+        const int dst_px_w = std::max(1, static_cast<int>(std::lround(dst.w * s)));
+        const int dst_px_h = std::max(1, static_cast<int>(std::lround(dst.h * s)));
+        const bool is_upscaling = (src_w < dst_px_w - 8) || (src_h < dst_px_h - 8);
+
+        streaming::UpscalerMode eff_up = upscaler_mode_;
+        if (eff_up == streaming::UpscalerMode::Auto) {
+            eff_up = is_upscaling ? streaming::UpscalerMode::Fsr1Sharp : streaming::UpscalerMode::Off;
+        }
+        const bool can_fsr = (fsr_easu_program_ != 0 && fsr_rcas_program_ != 0);
+        const bool can_neural =
+            (neural_feat1_program_ != 0 && neural_subpix_program_ != 0 && neural_synth_program_ != 0 &&
+             fsr_rcas_program_ != 0);
+        const bool want_upscale =
+            (eff_up == streaming::UpscalerMode::Fsr1Sharp && can_fsr) ||
+            (eff_up == streaming::UpscalerMode::Fsr1Smooth && can_fsr) ||
+            (eff_up == streaming::UpscalerMode::Neural && can_neural);
+
+        active_upscaler_tag_.clear();
+
+        if (want_upscale && src_w > 0 && src_h > 0) {
+            gl::Int prev_fbo = 0;
+            gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &prev_fbo);
+
+            // Step 0: Obtain a standard GL_TEXTURE_2D RGB source texture (Rgba8 uses tex_rgba_ directly).
+            gl::UInt src_rgb_tex = 0;
+            if (current_frame_.format == pal::media::VideoPixelFormat::Rgba8 && tex_rgba_) {
+                src_rgb_tex = tex_rgba_;
+            } else if (EnsureFboTarget(fbo_src_, tex_src_rgb_, fbo_src_w_, fbo_src_h_, src_w, src_h)) {
+                gl::BindFramebuffer(gl::FRAMEBUFFER, fbo_src_);
+                gl::Viewport(0, 0, src_w, src_h);
+                // Invert y in kYuvVertexShader so FBO row 0 (v=0) receives top-of-frame (v0).
+                const float fbo_src_verts[16] = {
+                    0.0f, static_cast<float>(src_h), u0, v0,
+                    static_cast<float>(src_w), static_cast<float>(src_h), u1, v0,
+                    0.0f, 0.0f, u0, v1,
+                    static_cast<float>(src_w), 0.0f, u1, v1,
+                };
+                bool drew_src = false;
+                if (current_frame_.format == pal::media::VideoPixelFormat::HardwareBuffer) {
+#if defined(__ANDROID__)
+                    if (ext_program_ && tex_ext_ && active_egl_image_ != EGL_NO_IMAGE_KHR) {
+                        gl::UseProgram(ext_program_);
+                        gl::Uniform2f(u_ext_view_, static_cast<float>(src_w), static_cast<float>(src_h));
+                        gl::Uniform1i(u_tex_ext_, 0);
+                        gl::ActiveTexture(gl::TEXTURE0);
+                        gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, tex_ext_);
+                        gl::BindVertexArray(vao_);
+                        gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
+                        gl::BufferData(gl::ARRAY_BUFFER, sizeof(fbo_src_verts), fbo_src_verts, gl::STREAM_DRAW);
+                        gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+                        gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, 0);
+                        drew_src = true;
+                    }
+#endif
+                } else {
+                    gl::UseProgram(program_);
+                    gl::Uniform2f(u_view_, static_cast<float>(src_w), static_cast<float>(src_h));
+                    gl::Uniform1i(u_tex_y_, 0);
+                    gl::Uniform1i(u_tex_uv_, 1);
+                    gl::Uniform1i(u_tex_u_, 2);
+                    gl::Uniform1i(u_tex_v_, 3);
+                    gl::Uniform1i(u_is_nv12_,
+                                  current_frame_.format == pal::media::VideoPixelFormat::Nv12 ? 1 : 0);
+                    gl::ActiveTexture(gl::TEXTURE0);
+                    gl::BindTexture(gl::TEXTURE_2D, tex_y_);
+                    gl::ActiveTexture(gl::TEXTURE0 + 1);
+                    gl::BindTexture(gl::TEXTURE_2D, tex_uv_);
+                    gl::ActiveTexture(gl::TEXTURE0 + 2);
+                    gl::BindTexture(gl::TEXTURE_2D, tex_u_);
+                    gl::ActiveTexture(gl::TEXTURE0 + 3);
+                    gl::BindTexture(gl::TEXTURE_2D, tex_v_);
+                    gl::BindVertexArray(vao_);
+                    gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
+                    gl::BufferData(gl::ARRAY_BUFFER, sizeof(fbo_src_verts), fbo_src_verts, gl::STREAM_DRAW);
+                    gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+                    gl::ActiveTexture(gl::TEXTURE0);
+                    drew_src = true;
+                }
+                if (drew_src) {
+                    src_rgb_tex = tex_src_rgb_;
+                }
+            }
+
+            if (src_rgb_tex != 0) {
+                static constexpr float kNdcQuad[16] = {
+                    -1.0f, -1.0f, 0.0f, 0.0f,
+                     1.0f, -1.0f, 1.0f, 0.0f,
+                    -1.0f,  1.0f, 0.0f, 1.0f,
+                     1.0f,  1.0f, 1.0f, 1.0f,
+                };
+                const float inv_sw = 1.0f / static_cast<float>(src_w);
+                const float inv_sh = 1.0f / static_cast<float>(src_h);
+                gl::UInt rcas_input_tex = 0;
+                int rcas_w = dst_px_w;
+                int rcas_h = dst_px_h;
+                float rcas_sharpness = 0.90f;
+
+                if (eff_up == streaming::UpscalerMode::Neural &&
+                    EnsureFboTarget(fbo_feat1_, tex_feat1_, fbo_feat1_w_, fbo_feat1_h_, src_w, src_h) &&
+                    EnsureFboTarget(fbo_feat2_, tex_feat2_, fbo_feat2_w_, fbo_feat2_h_, src_w, src_h) &&
+                    EnsureFboTarget(fbo_up_, tex_up_, fbo_up_w_, fbo_up_h_, dst_px_w, dst_px_h)) {
+                    gl::BindVertexArray(vao_);
+                    gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
+                    gl::BufferData(gl::ARRAY_BUFFER, sizeof(kNdcQuad), kNdcQuad, gl::STREAM_DRAW);
+
+                    // Neural Pass 1 (source res): 3x3 oriented feature extractor.
+                    gl::BindFramebuffer(gl::FRAMEBUFFER, fbo_feat1_);
+                    gl::Viewport(0, 0, src_w, src_h);
+                    gl::UseProgram(neural_feat1_program_);
+                    gl::Uniform1i(u_n1_tex_, 0);
+                    gl::Uniform2f(u_n1_inv_src_size_, inv_sw, inv_sh);
+                    gl::ActiveTexture(gl::TEXTURE0);
+                    gl::BindTexture(gl::TEXTURE_2D, src_rgb_tex);
+                    gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+
+                    // Neural Pass 2 (source res): 3x3 sub-pixel residual predictor.
+                    gl::BindFramebuffer(gl::FRAMEBUFFER, fbo_feat2_);
+                    gl::Viewport(0, 0, src_w, src_h);
+                    gl::UseProgram(neural_subpix_program_);
+                    gl::Uniform1i(u_n2_feat_, 0);
+                    gl::Uniform2f(u_n2_inv_src_size_, inv_sw, inv_sh);
+                    gl::ActiveTexture(gl::TEXTURE0);
+                    gl::BindTexture(gl::TEXTURE_2D, tex_feat1_);
+                    gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+
+                    // Neural Pass 3 (output res): Catmull-Rom + sub-pixel residual synthesis with 3x3 clamp.
+                    gl::BindFramebuffer(gl::FRAMEBUFFER, fbo_up_);
+                    gl::Viewport(0, 0, dst_px_w, dst_px_h);
+                    gl::UseProgram(neural_synth_program_);
+                    gl::Uniform1i(u_n3_tex_, 0);
+                    gl::Uniform1i(u_n3_subpix_, 1);
+                    gl::Uniform2f(u_n3_src_size_, static_cast<float>(src_w), static_cast<float>(src_h));
+                    gl::Uniform2f(u_n3_inv_src_size_, inv_sw, inv_sh);
+                    gl::ActiveTexture(gl::TEXTURE0);
+                    gl::BindTexture(gl::TEXTURE_2D, src_rgb_tex);
+                    gl::ActiveTexture(gl::TEXTURE0 + 1);
+                    gl::BindTexture(gl::TEXTURE_2D, tex_feat2_);
+                    gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+                    gl::ActiveTexture(gl::TEXTURE0);
+
+                    rcas_input_tex = tex_up_;
+                    rcas_sharpness = 0.68f;
+                    active_upscaler_tag_ = "CNN";
+                } else if (is_upscaling &&
+                           EnsureFboTarget(fbo_up_, tex_up_, fbo_up_w_, fbo_up_h_, dst_px_w, dst_px_h)) {
+                    // FSR 1 Pass 1 (output res): EASU 12-tap edge-adaptive upsample.
+                    gl::BindFramebuffer(gl::FRAMEBUFFER, fbo_up_);
+                    gl::Viewport(0, 0, dst_px_w, dst_px_h);
+                    gl::UseProgram(fsr_easu_program_);
+                    gl::Uniform1i(u_easu_tex_, 0);
+                    gl::Uniform2f(u_easu_src_size_, static_cast<float>(src_w), static_cast<float>(src_h));
+                    gl::Uniform2f(u_easu_inv_src_size_, inv_sw, inv_sh);
+                    gl::ActiveTexture(gl::TEXTURE0);
+                    gl::BindTexture(gl::TEXTURE_2D, src_rgb_tex);
+                    gl::BindVertexArray(vao_);
+                    gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
+                    gl::BufferData(gl::ARRAY_BUFFER, sizeof(kNdcQuad), kNdcQuad, gl::STREAM_DRAW);
+                    gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+
+                    rcas_input_tex = tex_up_;
+                    rcas_sharpness = (eff_up == streaming::UpscalerMode::Fsr1Smooth) ? 0.58f : 0.90f;
+                    active_upscaler_tag_ =
+                        (eff_up == streaming::UpscalerMode::Fsr1Smooth) ? "FSR1-Smooth" : "FSR1";
+                } else {
+                    // Native resolution with explicit FSR 1 selected: run RCAS sharpening directly.
+                    rcas_input_tex = src_rgb_tex;
+                    rcas_w = src_w;
+                    rcas_h = src_h;
+                    rcas_sharpness = (eff_up == streaming::UpscalerMode::Fsr1Smooth) ? 0.55f : 0.85f;
+                    active_upscaler_tag_ = "RCAS";
+                }
+
+                if (rcas_input_tex != 0) {
+                    const float screen_verts[16] = {
+                        x0, y0, 0.0f, 0.0f,
+                        x1, y0, 1.0f, 0.0f,
+                        x0, y1, 0.0f, 1.0f,
+                        x1, y1, 1.0f, 1.0f,
+                    };
+                    gl::BindFramebuffer(gl::FRAMEBUFFER, static_cast<gl::UInt>(prev_fbo));
+                    gl::Viewport(0, 0, static_cast<gl::Sizei>(vw), static_cast<gl::Sizei>(vh));
+                    gl::UseProgram(fsr_rcas_program_);
+                    gl::Uniform2f(u_rcas_view_, vw, vh);
+                    gl::Uniform1i(u_rcas_tex_, 0);
+                    gl::Uniform2f(u_rcas_inv_size_, 1.0f / static_cast<float>(rcas_w),
+                                  1.0f / static_cast<float>(rcas_h));
+                    gl::Uniform1f(u_rcas_sharpness_, rcas_sharpness);
+                    gl::ActiveTexture(gl::TEXTURE0);
+                    gl::BindTexture(gl::TEXTURE_2D, rcas_input_tex);
+                    gl::BindVertexArray(vao_);
+                    gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
+                    gl::BufferData(gl::ARRAY_BUFFER, sizeof(screen_verts), screen_verts, gl::STREAM_DRAW);
+                    gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+                    gl::BindVertexArray(0);
+                    canvas.RestoreState();
+                    return;
+                }
+            }
+            gl::BindFramebuffer(gl::FRAMEBUFFER, static_cast<gl::UInt>(prev_fbo));
+            gl::Viewport(0, 0, static_cast<gl::Sizei>(vw), static_cast<gl::Sizei>(vh));
+        }
+
         if (current_frame_.format == pal::media::VideoPixelFormat::HardwareBuffer) {
 #if defined(__ANDROID__)
             if (ext_program_ && tex_ext_ && active_egl_image_ != EGL_NO_IMAGE_KHR) {
@@ -1158,9 +1814,10 @@ private:
         ++hud_hist_at_;
         const Services::SafePadding safe = SafeMargins();
         const std::string backend = stats.decoder_backend.empty() ? std::string("?") : stats.decoder_backend;
+        const std::string up_suffix = active_upscaler_tag_.empty() ? std::string() : (" + " + active_upscaler_tag_);
         const std::string line1 = std::format(
-            "{} ({}) {}x{} @ {:.0f} fps  |  {:.1f} Mbps",
-            streaming::ToString(stats.codec), backend, stats.width, stats.height,
+            "{} ({}{}) {}x{} @ {:.0f} fps  |  {:.1f} Mbps",
+            streaming::ToString(stats.codec), backend, up_suffix, stats.width, stats.height,
             stats.presented_fps > 0.0 ? stats.presented_fps : static_cast<double>(stats.target_fps),
             stats.bitrate_kbps / 1000.0);
         const std::string line2 = std::format(
@@ -1205,6 +1862,8 @@ private:
 
     streaming::StreamSession session_;
     streaming::TouchInputRouter touch_router_;
+    streaming::UpscalerMode upscaler_mode_ = streaming::UpscalerMode::Auto;
+    std::string active_upscaler_tag_;
     pal::media::DecodedVideoFrame current_frame_;
     std::uint64_t uploaded_seq_ = 0;
     bool frame_dirty_ = false;
@@ -1234,9 +1893,24 @@ private:
     gfx::Rect last_video_rect_{};
 
     gl::UInt program_ = 0, rgba_program_ = 0, vao_ = 0, vbo_ = 0;
+    gl::UInt fsr_easu_program_ = 0, fsr_rcas_program_ = 0;
+    gl::UInt neural_feat1_program_ = 0, neural_subpix_program_ = 0, neural_synth_program_ = 0;
     gl::UInt tex_y_ = 0, tex_uv_ = 0, tex_u_ = 0, tex_v_ = 0, tex_rgba_ = 0;
+    gl::UInt fbo_src_ = 0, tex_src_rgb_ = 0;
+    gl::UInt fbo_feat1_ = 0, tex_feat1_ = 0;
+    gl::UInt fbo_feat2_ = 0, tex_feat2_ = 0;
+    gl::UInt fbo_up_ = 0, tex_up_ = 0;
+    int fbo_src_w_ = 0, fbo_src_h_ = 0;
+    int fbo_feat1_w_ = 0, fbo_feat1_h_ = 0;
+    int fbo_feat2_w_ = 0, fbo_feat2_h_ = 0;
+    int fbo_up_w_ = 0, fbo_up_h_ = 0;
     gl::Int u_view_ = -1, u_tex_y_ = -1, u_tex_uv_ = -1, u_tex_u_ = -1, u_tex_v_ = -1, u_is_nv12_ = -1;
     gl::Int u_rgba_view_ = -1, u_tex_rgba_ = -1;
+    gl::Int u_easu_tex_ = -1, u_easu_src_size_ = -1, u_easu_inv_src_size_ = -1;
+    gl::Int u_rcas_view_ = -1, u_rcas_tex_ = -1, u_rcas_inv_size_ = -1, u_rcas_sharpness_ = -1;
+    gl::Int u_n1_tex_ = -1, u_n1_inv_src_size_ = -1;
+    gl::Int u_n2_feat_ = -1, u_n2_inv_src_size_ = -1;
+    gl::Int u_n3_tex_ = -1, u_n3_subpix_ = -1, u_n3_src_size_ = -1, u_n3_inv_src_size_ = -1;
     std::shared_ptr<pal::media::HwFrameOwner> active_hw_owner_;
     std::shared_ptr<pal::media::HwFrameOwner> prev_hw_owner_;
 #if defined(__ANDROID__)

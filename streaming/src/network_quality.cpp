@@ -38,6 +38,12 @@ ResolutionSpec ParseResolutionChoice(std::string_view choice, const ClientCapabi
     if (choice == "720p") {
         return {1280, 720};
     }
+    if (choice == "540p") {
+        return {960, 540};
+    }
+    if (choice == "480p") {
+        return {854, 480};
+    }
     return {native_w, native_h};
 }
 
@@ -402,6 +408,40 @@ ResolvedStreamProfile SelectOptimalProfile(const NetworkMetrics& metrics,
         fec = std::min(fec, 15);
     }
 
+    // DenWave carries full 4:4:4 chroma without 4:2:0 blocking; on Wi-Fi/WAN links, downscaling
+    // transport resolution and upscaling on the guest GPU (FSR 1 / Neural CNN) cuts both bitrate
+    // and CPU encode/decode load by 2.25x to 5x while keeping edges clean.
+    if (profile.codec == Codec::DenWave && settings.resolution == "auto") {
+        switch (tier) {
+        case NetworkTier::UltraLan:
+            if (metrics.probe_succeeded && metrics.estimated_mbps < 140.0) {
+                auto_res = FitToHeight(720, caps);
+                base_bitrate = auto_fps >= 90 ? 55000 : 38000;
+            }
+            break;
+        case NetworkTier::GoodWifi:
+            auto_res = FitToHeight(720, caps);
+            base_bitrate = auto_fps >= 90 ? 45000 : 30000;
+            min_bitrate = 12000;
+            max_bitrate = 75000;
+            break;
+        case NetworkTier::FastWan:
+        case NetworkTier::BalancedWan:
+            auto_res = FitToHeight(540, caps);
+            base_bitrate = auto_fps >= 90 ? 28000 : 18000;
+            min_bitrate = 6000;
+            max_bitrate = 40000;
+            break;
+        case NetworkTier::Constrained:
+        case NetworkTier::Cellular:
+            auto_res = FitToHeight(480, caps);
+            base_bitrate = auto_fps >= 60 ? 15000 : 10000;
+            min_bitrate = 4000;
+            max_bitrate = 25000;
+            break;
+        }
+    }
+
     if (settings.resolution != "auto") {
         auto_res = ParseResolutionChoice(settings.resolution, caps);
     }
@@ -412,11 +452,19 @@ ResolvedStreamProfile SelectOptimalProfile(const NetworkMetrics& metrics,
     profile.width = auto_res.width;
     profile.height = auto_res.height;
     profile.fps = auto_fps;
+    profile.upscaler = settings.upscaler;
     // HDR stays off by default; only enable when explicitly requested and supported.
     profile.hdr = settings.hdr && caps.supports_hdr;
 
     // Apply codec efficiency scaling and cap to safe share (70%) of measured bandwidth when probed.
     int tuned_bitrate = static_cast<int>(std::lround(static_cast<double>(base_bitrate) * CodecEfficiencyFactor(profile.codec)));
+    if (profile.codec == Codec::DenWave && settings.resolution != "auto" && profile.height < 1080) {
+        const double px_scale =
+            std::clamp((static_cast<double>(profile.width) * static_cast<double>(profile.height)) /
+                           (1920.0 * 1080.0),
+                       0.30, 1.0);
+        tuned_bitrate = static_cast<int>(std::lround(static_cast<double>(tuned_bitrate) * std::sqrt(px_scale)));
+    }
     if (profile.hdr) {
         tuned_bitrate = static_cast<int>(std::lround(static_cast<double>(tuned_bitrate) * 1.15));
     }

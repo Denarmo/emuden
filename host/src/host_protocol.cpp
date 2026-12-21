@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <format>
 
@@ -437,6 +438,23 @@ RtspAnnounceParams ParseAnnounceSdp(std::string_view sdp) {
         }
     }
     return out;
+}
+
+DisplayResolution ResolveVirtualDisplaySize(int stream_width, int stream_height) {
+    const int sw = std::clamp(stream_width, 320, 7680);
+    const int sh = std::clamp(stream_height, 240, 4320);
+    if (sh >= 720) {
+        return {sw, sh};
+    }
+    const int vd_h = 1080;
+    const double aspect = static_cast<double>(sw) / static_cast<double>(sh);
+    int vd_w = static_cast<int>(std::lround(static_cast<double>(vd_h) * aspect));
+    vd_w = (vd_w + 1) & ~1;
+    if (std::abs(vd_w - 1920) <= 8) {
+        vd_w = 1920;
+    }
+    vd_w = std::clamp(vd_w, 1280, 3840);
+    return {vd_w, vd_h};
 }
 
 std::string BuildRtspOkResponse(int cseq,

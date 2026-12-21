@@ -84,6 +84,16 @@ bool ParseRtspRequest(std::string_view raw, RtspServerRequest& out);
 /// Parses RTSP `ANNOUNCE` SDP attributes sent by `BuildArtemisSdp`.
 RtspAnnounceParams ParseAnnounceSdp(std::string_view sdp);
 
+struct DisplayResolution {
+    int width = 1920;
+    int height = 1080;
+};
+
+/// Picks the virtual display size for a given stream transport resolution.
+/// Sub-720p streams (such as 540p or 480p for Wi-Fi upscaling) run on a 1080p virtual
+/// desktop so Windows UI and games stay readable, then GPU-downscale before encoding.
+DisplayResolution ResolveVirtualDisplaySize(int stream_width, int stream_height);
+
 /// Builds RTSP responses for OPTIONS, DESCRIBE, SETUP, ANNOUNCE, PLAY.
 std::string BuildRtspOkResponse(int cseq,
                                 const std::vector<std::pair<std::string, std::string>>& headers = {},

@@ -877,6 +877,20 @@ TEST_CASE("ParseAnnounceSdp preserves custom video packetSize") {
         "a=x-nv-vqos[0].bitStreamFormat:3\r\n";
     const RtspAnnounceParams parsed_dw = ParseAnnounceSdp(dw_sdp);
     CHECK(parsed_dw.codec == streaming::Codec::DenWave);
+
+    // Sub-720p streams (540p, 480p) keep a readable 1080p virtual desktop for GPU downscaling.
+    const DisplayResolution vd_1080 = ResolveVirtualDisplaySize(1920, 1080);
+    CHECK(vd_1080.width == 1920);
+    CHECK(vd_1080.height == 1080);
+    const DisplayResolution vd_720 = ResolveVirtualDisplaySize(1280, 720);
+    CHECK(vd_720.width == 1280);
+    CHECK(vd_720.height == 720);
+    const DisplayResolution vd_540 = ResolveVirtualDisplaySize(960, 540);
+    CHECK(vd_540.width == 1920);
+    CHECK(vd_540.height == 1080);
+    const DisplayResolution vd_480 = ResolveVirtualDisplaySize(854, 480);
+    CHECK(vd_480.width == 1920);
+    CHECK(vd_480.height == 1080);
 }
 
 #ifdef _WIN32

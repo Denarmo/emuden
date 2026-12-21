@@ -596,7 +596,8 @@ struct HostServer::Impl {
 
         std::string capture_gdi;
         if (sess->use_virtual_display && vdisplay && vdisplay->IsVirtualDisplayAvailable()) {
-            if (auto vd = vdisplay->IsolateVirtualDisplay(sess->width, sess->height, sess->fps)) {
+            const DisplayResolution vd_res = ResolveVirtualDisplaySize(sess->width, sess->height);
+            if (auto vd = vdisplay->IsolateVirtualDisplay(vd_res.width, vd_res.height, sess->fps)) {
                 capture_gdi = vd->virtual_gdi_name;
             }
         }

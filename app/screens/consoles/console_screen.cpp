@@ -60,6 +60,17 @@ ui::RowSpec SettingRow(const std::string& system, const plugins::SettingSpec& sp
             if (!has_denwave) {
                 choices.emplace_back("denwave", "DenWave (4:4:4 Wavelet)");
             }
+        } else if (system == "pcstream" && spec.key == "resolution") {
+            const bool has_540p = std::any_of(
+                choices.begin(), choices.end(), [](const auto& c) { return c.first == "540p"; });
+            if (!has_540p) {
+                choices.emplace_back("540p", "540p (Wi-Fi + Upscaler)");
+            }
+            const bool has_480p = std::any_of(
+                choices.begin(), choices.end(), [](const auto& c) { return c.first == "480p"; });
+            if (!has_480p) {
+                choices.emplace_back("480p", "480p (Low BW + Upscaler)");
+            }
         }
         std::vector<std::string> labels;
         for (const auto& [value, label] : choices) {
@@ -205,6 +216,40 @@ public:
             for (const plugins::SettingSpec& spec : settings) {
                 if (spec.section == section) {
                     setting_rows.push_back(SettingRow(system, spec));
+                    if (is_pcstream && spec.key == "resolution") {
+                        static const std::vector<std::pair<std::string, std::string>> kUpscalerChoices = {
+                            {"auto", "Auto (FSR 1 when scaled)"},
+                            {"fsr1_sharp", "FSR 1 (Sharp)"},
+                            {"fsr1_smooth", "FSR 1 (Smooth)"},
+                            {"neural", "Neural CNN (FSRCNNX + RCAS)"},
+                            {"off", "Off (Bilinear)"},
+                        };
+                        std::vector<std::string> up_labels;
+                        up_labels.reserve(kUpscalerChoices.size());
+                        for (const auto& [val, label] : kUpscalerChoices) {
+                            up_labels.push_back(label);
+                        }
+                        ui::RowSpec up_row = ChoiceRow(
+                            "console.pcstream.upscaler", "Guest upscaler", std::move(up_labels),
+                            [] {
+                                const std::string cur =
+                                    Svc().settings->GetString("console.pcstream.upscaler", "auto");
+                                for (std::size_t i = 0; i < kUpscalerChoices.size(); ++i) {
+                                    if (kUpscalerChoices[i].first == cur) {
+                                        return static_cast<int>(i);
+                                    }
+                                }
+                                return 0;
+                            },
+                            [](int idx) {
+                                Svc().settings->SetString(
+                                    "console.pcstream.upscaler",
+                                    kUpscalerChoices[static_cast<std::size_t>(idx)].first);
+                            });
+                        up_row.description =
+                            "Upscales lower-resolution streams (720p, 540p, 480p) on this device's GPU";
+                        setting_rows.push_back(std::move(up_row));
+                    }
                 }
             }
             AddRows(list, std::move(setting_rows));

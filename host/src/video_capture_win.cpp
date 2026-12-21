@@ -1648,6 +1648,14 @@ struct VideoCapturePipeline::Impl {
                 pace_if_needed(static_cast<std::size_t>(sent_count));
             }
 
+            {
+                std::lock_guard lock(stats_mutex);
+                stats.packets_sent += k;
+                if (b + 1 == block_count) {
+                    stats.frames_encoded++;
+                }
+            }
+
             if (fec_pct > 0 && k > 0) {
                 const std::size_t m = std::min<std::size_t>((k * fec_pct + 99u) / 100u, 255u - k);
                 if (m > 0) {
@@ -1663,13 +1671,13 @@ struct VideoCapturePipeline::Impl {
                         ++sent_count;
                         pace_if_needed(static_cast<std::size_t>(sent_count));
                     }
+                    if (!parity.empty()) {
+                        std::lock_guard lock(stats_mutex);
+                        stats.packets_sent += parity.size();
+                    }
                 }
             }
         }
-
-        std::lock_guard lock(stats_mutex);
-        stats.frames_encoded++;
-        stats.packets_sent += sent_count;
     }
 
     void EnqueueEncodedFrame(std::span<const std::uint8_t> bitstream,

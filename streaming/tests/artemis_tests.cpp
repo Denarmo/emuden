@@ -2615,3 +2615,65 @@ TEST_CASE("denwave: lossless 4:4:4 round-trip, temporal skip, motion pan, intra-
     CHECK(ParseCodec("denwave") == Codec::DenWave);
     CHECK(ToString(Codec::DenWave) == "denwave");
 }
+
+TEST_CASE("denwave wifi scaling: auto-scales transport resolution by link tier and parses 540p/480p and upscaler modes") {
+    const ClientCapabilities caps = Handheld120HzHdrCaps();
+
+    // Upscaler mode round-trip.
+    CHECK(ParseUpscalerMode("auto") == UpscalerMode::Auto);
+    CHECK(ParseUpscalerMode("off") == UpscalerMode::Off);
+    CHECK(ParseUpscalerMode("fsr1_sharp") == UpscalerMode::Fsr1Sharp);
+    CHECK(ParseUpscalerMode("fsr1_smooth") == UpscalerMode::Fsr1Smooth);
+    CHECK(ParseUpscalerMode("neural") == UpscalerMode::Neural);
+    CHECK(ToString(UpscalerMode::Fsr1Sharp) == "fsr1_sharp");
+    CHECK(ToString(UpscalerMode::Neural) == "neural");
+
+    // DenWave on Fast Wi-Fi (auto resolution) automatically drops transport to 720p (2.25x fewer pixels) for FSR 1 upscaling.
+    StreamSettings dw_auto;
+    dw_auto.codec = Codec::DenWave;
+    dw_auto.upscaler = UpscalerMode::Auto;
+
+    const ResolvedStreamProfile dw_lan =
+        SelectOptimalProfile(MakeMetrics(1.5, 0.3, 0.0, 220.0, true), caps, dw_auto);
+    CHECK(dw_lan.codec == Codec::DenWave);
+    CHECK(dw_lan.width == 1920);
+    CHECK(dw_lan.height == 1080);
+
+    const ResolvedStreamProfile dw_wifi =
+        SelectOptimalProfile(MakeMetrics(6.5, 1.8, 0.1, 80.0, true), caps, dw_auto);
+    CHECK(dw_wifi.tier == NetworkTier::GoodWifi);
+    CHECK(dw_wifi.codec == Codec::DenWave);
+    CHECK(dw_wifi.width == 1280);
+    CHECK(dw_wifi.height == 720);
+    CHECK(dw_wifi.fps == 120);
+    CHECK(dw_wifi.bitrate_kbps <= 60000);
+
+    const ResolvedStreamProfile dw_wan =
+        SelectOptimalProfile(MakeMetrics(35.0, 6.0, 1.0, 20.0, false), caps, dw_auto);
+    CHECK(dw_wan.width == 960);
+    CHECK(dw_wan.height == 540);
+
+    const ResolvedStreamProfile dw_constrained =
+        SelectOptimalProfile(MakeMetrics(95.0, 20.0, 4.0, 8.0, false), caps, dw_auto);
+    CHECK(dw_constrained.width == 854);
+    CHECK(dw_constrained.height == 480);
+
+    // Manual 540p and 480p picks with Neural CNN upscaler are preserved.
+    StreamSettings manual_540 = dw_auto;
+    manual_540.resolution = "540p";
+    manual_540.upscaler = UpscalerMode::Neural;
+    const ResolvedStreamProfile p540 =
+        SelectOptimalProfile(MakeMetrics(6.5, 1.5, 0.0, 90.0, true), caps, manual_540);
+    CHECK(p540.width == 960);
+    CHECK(p540.height == 540);
+    CHECK(p540.upscaler == UpscalerMode::Neural);
+
+    StreamSettings manual_480 = dw_auto;
+    manual_480.resolution = "480p";
+    manual_480.upscaler = UpscalerMode::Fsr1Smooth;
+    const ResolvedStreamProfile p480 =
+        SelectOptimalProfile(MakeMetrics(6.5, 1.5, 0.0, 90.0, true), caps, manual_480);
+    CHECK(p480.width == 854);
+    CHECK(p480.height == 480);
+    CHECK(p480.upscaler == UpscalerMode::Fsr1Smooth);
+}

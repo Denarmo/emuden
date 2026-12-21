@@ -216,6 +216,22 @@ std::string ToString(TrackpadMode mode) {
     return "natural";
 }
 
+std::string ToString(UpscalerMode mode) {
+    switch (mode) {
+    case UpscalerMode::Auto:
+        return "auto";
+    case UpscalerMode::Off:
+        return "off";
+    case UpscalerMode::Fsr1Sharp:
+        return "fsr1_sharp";
+    case UpscalerMode::Fsr1Smooth:
+        return "fsr1_smooth";
+    case UpscalerMode::Neural:
+        return "neural";
+    }
+    return "auto";
+}
+
 std::string ToString(NetworkTier tier) {
     switch (tier) {
     case NetworkTier::UltraLan:
@@ -317,6 +333,23 @@ TrackpadMode ParseTrackpadMode(std::string_view text) {
         return TrackpadMode::Off;
     }
     return TrackpadMode::Natural;
+}
+
+UpscalerMode ParseUpscalerMode(std::string_view text) {
+    const std::string lower = ToLower(Trim(text));
+    if (lower == "off" || lower == "none" || lower == "bilinear") {
+        return UpscalerMode::Off;
+    }
+    if (lower == "fsr1_sharp" || lower == "fsr1" || lower == "fsr") {
+        return UpscalerMode::Fsr1Sharp;
+    }
+    if (lower == "fsr1_smooth") {
+        return UpscalerMode::Fsr1Smooth;
+    }
+    if (lower == "neural" || lower == "cnn" || lower == "fsrcnnx") {
+        return UpscalerMode::Neural;
+    }
+    return UpscalerMode::Auto;
 }
 
 int AudioChannelCount(AudioMode mode) {

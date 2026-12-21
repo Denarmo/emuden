@@ -27,6 +27,8 @@ enum class AudioMode { Stereo, Surround51, Surround71 };
 
 enum class TrackpadMode { Natural, Direct, Off };
 
+enum class UpscalerMode { Auto, Off, Fsr1Sharp, Fsr1Smooth, Neural };
+
 enum class NetworkTier {
     UltraLan,    // Gigabit / Wi-Fi 6E LAN (<4ms RTT, <=0.1% loss, >=100 Mbps)
     GoodWifi,    // Clean 5/6 GHz Wi-Fi (<=12ms RTT, <=0.5% loss, >=45 Mbps)
@@ -51,7 +53,7 @@ struct ClientCapabilities {
 struct StreamSettings {
     bool auto_quality = true;
     QualityPreset quality_preset = QualityPreset::Auto;
-    std::string resolution = "auto"; // auto, native, 2160p, 1440p, 1080p, 720p
+    std::string resolution = "auto"; // auto, native, 2160p, 1440p, 1080p, 720p, 540p, 480p
     std::string fps = "auto";        // auto, 120, 90, 60, 30
     Codec codec = Codec::Auto;
     bool hdr = false;
@@ -60,6 +62,7 @@ struct StreamSettings {
     AudioMode audio_mode = AudioMode::Stereo;
     FramePacingMode frame_pacing = FramePacingMode::WarpLowLatency;
     TrackpadMode trackpad_mode = TrackpadMode::Natural;
+    UpscalerMode upscaler = UpscalerMode::Auto;
 };
 
 struct ResolvedStreamProfile {
@@ -76,6 +79,7 @@ struct ResolvedStreamProfile {
     bool virtual_display = true;
     int audio_channels = 2;
     NetworkTier tier = NetworkTier::GoodWifi;
+    UpscalerMode upscaler = UpscalerMode::Auto;
     std::string summary;
 };
 
@@ -128,6 +132,7 @@ std::string ToString(QualityPreset preset);
 std::string ToString(FramePacingMode mode);
 std::string ToString(AudioMode mode);
 std::string ToString(TrackpadMode mode);
+std::string ToString(UpscalerMode mode);
 std::string ToString(NetworkTier tier);
 std::string TierLabel(NetworkTier tier);
 
@@ -136,6 +141,7 @@ QualityPreset ParseQualityPreset(std::string_view text);
 FramePacingMode ParseFramePacingMode(std::string_view text);
 AudioMode ParseAudioMode(std::string_view text);
 TrackpadMode ParseTrackpadMode(std::string_view text);
+UpscalerMode ParseUpscalerMode(std::string_view text);
 int AudioChannelCount(AudioMode mode);
 
 /// Serializes and parses a `.artemis` JSON host profile.
