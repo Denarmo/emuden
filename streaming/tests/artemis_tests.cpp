@@ -36,10 +36,12 @@
 #include "den/streaming/denwave.h"
 #include "den/streaming/fec_reassembler.h"
 #include "den/streaming/frame_pacer.h"
+#include "den/streaming/gdrive_rendezvous.h"
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/network_quality.h"
 #include "den/streaming/reverse_bridge.h"
 #include "den/streaming/stream_session.h"
+#include "den/streaming/stun.h"
 #include "den/streaming/udp_reliable.h"
 #include "den/streaming/types.h"
 
@@ -2676,4 +2678,359 @@ TEST_CASE("denwave wifi scaling: auto-scales transport resolution by link tier a
     CHECK(p480.width == 854);
     CHECK(p480.height == 480);
     CHECK(p480.upscaler == UpscalerMode::Fsr1Smooth);
+}
+
+TEST_CASE("stun: RFC 5389 binding request/response codec and loopback probe") {
+    using namespace den;
+    const StunTransactionId txn = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const auto req = BuildStunBindingRequest(txn);
+    CHECK(IsStunPacket(req));
+
+    const std::uint32_t pub_ip = (203u << 24) | (0u << 16) | (113u << 8) | 42u;
+    const auto xor_resp = BuildStunBindingResponse(txn, pub_ip, 51234, true);
+    CHECK(IsStunPacket(xor_resp));
+    StunMappedAddress mapped{};
+    REQUIRE(ParseStunBindingResponse(xor_resp, &txn, mapped));
+    CHECK(mapped.ip == pub_ip);
+    CHECK(mapped.port == 51234);
+    CHECK(mapped.ip_string == "203.0.113.42");
+
+    // Wrong transaction ID must be rejected.
+    StunTransactionId wrong_txn = txn;
+    wrong_txn[0] ^= 0xFFu;
+    CHECK_FALSE(ParseStunBindingResponse(xor_resp, &wrong_txn, mapped));
+
+    // Classic MAPPED-ADDRESS fallback also decodes cleanly.
+    const auto plain_resp = BuildStunBindingResponse(txn, pub_ip, 49152, false);
+    StunMappedAddress plain_mapped{};
+    REQUIRE(ParseStunBindingResponse(plain_resp, &txn, plain_mapped));
+    CHECK(plain_mapped.ip == pub_ip);
+    CHECK(plain_mapped.port == 49152);
+
+    // End-to-end loopback probe with 2 mock STUN servers reporting different ports -> symmetric NAT detected.
+    pal::net::SetLoopbackOnly(true);
+    auto s1_res = pal::net::OpenUdp(0, false);
+    auto s2_res = pal::net::OpenUdp(0, false);
+    auto cli_res = pal::net::OpenUdp(0, false);
+    REQUIRE(s1_res.ok());
+    REQUIRE(s2_res.ok());
+    REQUIRE(cli_res.ok());
+    auto s1 = s1_res.take();
+    auto s2 = s2_res.take();
+    auto cli = cli_res.take();
+
+    std::atomic<bool> stop_srv{false};
+    std::thread srv_thread([&] {
+        while (!stop_srv.load(std::memory_order_acquire)) {
+            if (auto dg = s1->Receive(); dg && IsStunPacket(dg->data) && dg->data.size() >= 20) {
+                StunTransactionId rtxn{};
+                std::memcpy(rtxn.data(), dg->data.data() + 8, rtxn.size());
+                const auto reply = BuildStunBindingResponse(rtxn, pub_ip, 40001, true);
+                s1->SendTo(dg->from, reply);
+            }
+            if (auto dg = s2->Receive(); dg && IsStunPacket(dg->data) && dg->data.size() >= 20) {
+                StunTransactionId rtxn{};
+                std::memcpy(rtxn.data(), dg->data.data() + 8, rtxn.size());
+                const auto reply = BuildStunBindingResponse(rtxn, pub_ip, 40002, true);
+                s2->SendTo(dg->from, reply);
+            }
+            pal::SleepMs(2);
+        }
+    });
+
+    const std::array<pal::net::Address, 2> servers = {
+        pal::net::Address::Loopback(s1->Port()),
+        pal::net::Address::Loopback(s2->Port()),
+    };
+    const StunProbeResult probe = ProbeStunOnUdpSocket(*cli, 800, servers);
+    stop_srv.store(true, std::memory_order_release);
+    srv_thread.join();
+
+    REQUIRE(probe.ok);
+    CHECK(probe.mapped.ip_string == "203.0.113.42");
+    CHECK(probe.mapped.port == 40001);
+    CHECK(probe.symmetric_nat);
+}
+
+TEST_CASE("gdrive rendezvous: serialization, freshness, token refresh, and Drive publish/list/knock") {
+    using namespace den;
+    // 1. Record serialization and freshness.
+    WanHostRecord rec;
+    rec.unique_id = "host-ABC-123";
+    rec.host_name = "DENA-PC";
+    rec.wan_ip = "198.51.100.10";
+    rec.wan_port = 47995;
+    rec.wan_port_upnp = 47995;
+    rec.lan_ip = "192.168.68.56";
+    rec.http_port = 47989;
+    rec.https_port = 47984;
+    rec.rtsp_port = 48010;
+    rec.virtual_display = true;
+    rec.wan_token = GenerateWanPunchToken();
+    rec.nat_type = "cone";
+    rec.updated_unix = 1797500000;
+
+    CHECK(rec.wan_token.size() == 32);
+    CHECK(ConstantTimeTokenEquals(rec.wan_token, rec.wan_token));
+    CHECK_FALSE(ConstantTimeTokenEquals(rec.wan_token, "00000000000000000000000000000000"));
+
+    const auto parsed_rec = ParseWanHostRecord(SerializeWanHostRecord(rec));
+    REQUIRE(parsed_rec.has_value());
+    CHECK(parsed_rec->unique_id == rec.unique_id);
+    CHECK(parsed_rec->wan_ip == rec.wan_ip);
+    CHECK(parsed_rec->wan_port == rec.wan_port);
+    CHECK(parsed_rec->wan_token == rec.wan_token);
+    CHECK(IsWanHostFresh(*parsed_rec, 1797500100, 240));
+    CHECK_FALSE(IsWanHostFresh(*parsed_rec, 1797500400, 240));
+
+    const auto ts = ParseRfc3339UnixSeconds("2026-12-21T16:00:00.000Z");
+    REQUIRE(ts.has_value());
+    CHECK(*ts == 1797868800);
+
+    // 2. Mock Drive API end-to-end: OAuth refresh, 401 retry, PublishHost (create + PATCH),
+    // ListOnlineHosts, WriteKnock, and PollKnocksForHost modifiedTime skip optimization.
+    class MemorySecrets final : public pal::Secrets {
+    public:
+        std::optional<std::string> Get(const std::string& key) override {
+            const auto it = map.find(key);
+            return it != map.end() ? std::optional<std::string>(it->second) : std::nullopt;
+        }
+        Status Set(const std::string& key, const std::string& value) override {
+            map[key] = value;
+            return {};
+        }
+        void Remove(const std::string& key) override {
+            map.erase(key);
+        }
+        std::map<std::string, std::string> map;
+    };
+
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "emuden_gdrive_rendezvous_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "plugins" / "emuden.sync.gdrive" / "1.0.8", ec);
+    std::filesystem::create_directories(tmp_dir / "plugin-data" / "emuden.sync.gdrive", ec);
+    REQUIRE(WriteFileAtomic(
+        tmp_dir / "plugins" / "emuden.sync.gdrive" / "1.0.8" / "oauth_client.json",
+        "{\"client_id\":\"12345.apps.googleusercontent.com\",\"client_secret\":\"test-secret\"}"));
+    REQUIRE(WriteFileAtomic(
+        tmp_dir / "plugin-data" / "emuden.sync.gdrive" / "storage.json",
+        "{\"root_id\":\"folder_root\"}"));
+
+    MemorySecrets secrets;
+    REQUIRE(secrets.Set("plugin/emuden.sync.gdrive/google.refresh_token", "\"1//fake-refresh-token\"").ok);
+
+    struct MockFile {
+        std::string id;
+        std::string name;
+        std::string parent;
+        std::string mime;
+        std::string content;
+        std::string mtime;
+    };
+    std::map<std::string, MockFile> drive_files;
+    drive_files["folder_root"] = {"folder_root", "EmuDEN", "root", "application/vnd.google-apps.folder", "", "2026-12-21T16:00:00.000Z"};
+    int next_id = 1;
+    int token_calls = 0;
+    int media_downloads = 0;
+    int patch_calls = 0;
+    bool inject_401_once = true;
+    std::string valid_token = "tok_0";
+
+    auto mock_http = [&](const pal::HttpRequest& r) -> pal::HttpResponse {
+        pal::HttpResponse resp;
+        if (r.url == "https://oauth2.googleapis.com/token") {
+            ++token_calls;
+            valid_token = "tok_" + std::to_string(token_calls);
+            resp.status = 200;
+            resp.body = "{\"access_token\":\"" + valid_token + "\",\"expires_in\":3600}";
+            return resp;
+        }
+        std::string auth_hdr;
+        for (const auto& [k, v] : r.headers) {
+            if (ToLower(k) == "authorization") {
+                auth_hdr = v;
+            }
+        }
+        if (inject_401_once) {
+            inject_401_once = false;
+            resp.status = 401;
+            return resp;
+        }
+        if (auth_hdr != "Bearer " + valid_token) {
+            resp.status = 401;
+            return resp;
+        }
+
+        // GET root metadata check
+        if (r.method == "GET" && r.url.find("/files/folder_root?fields=") != std::string::npos) {
+            resp.status = 200;
+            resp.body = "{\"id\":\"folder_root\",\"trashed\":false}";
+            return resp;
+        }
+        // Create folder
+        if (r.method == "POST" && r.url.find("/drive/v3/files?fields=id") != std::string::npos) {
+            const auto parsed = ParseJson(r.body);
+            const std::string id = "f_" + std::to_string(next_id++);
+            std::string parent = "root";
+            if (const JsonValue* p = parsed ? parsed->Find("parents") : nullptr; p && !p->items.empty()) {
+                parent = p->items.front().string;
+            }
+            drive_files[id] = {id, parsed->String("name"), parent, parsed->String("mimeType"), "", "2026-12-21T16:00:00.000Z"};
+            resp.status = 200;
+            resp.body = "{\"id\":\"" + id + "\"}";
+            return resp;
+        }
+        // Multipart upload create
+        if (r.method == "POST" && r.url.find("uploadType=multipart") != std::string::npos) {
+            const std::size_t first_json = r.body.find("{");
+            const std::size_t first_end = r.body.find("\r\n--", first_json);
+            const std::string meta_str = r.body.substr(first_json, first_end - first_json);
+            const std::size_t second_hdr = r.body.find("\r\n\r\n", first_end);
+            const std::size_t second_end = r.body.find("\r\n--", second_hdr + 4);
+            const std::string content = r.body.substr(second_hdr + 4, second_end - (second_hdr + 4));
+            const auto meta = ParseJson(meta_str);
+            const std::string id = "f_" + std::to_string(next_id++);
+            std::string parent;
+            if (const JsonValue* p = meta ? meta->Find("parents") : nullptr; p && !p->items.empty()) {
+                parent = p->items.front().string;
+            }
+            drive_files[id] = {id, meta->String("name"), parent, "application/json", content, "2026-12-21T16:00:00.000Z"};
+            resp.status = 200;
+            resp.body = "{\"id\":\"" + id + "\"}";
+            return resp;
+        }
+        // PATCH update
+        if (r.method == "PATCH" && r.url.find("uploadType=media") != std::string::npos) {
+            ++patch_calls;
+            const std::size_t p1 = r.url.find("/files/") + 7;
+            const std::size_t p2 = r.url.find("?", p1);
+            const std::string id = r.url.substr(p1, p2 - p1);
+            auto it = drive_files.find(id);
+            if (it == drive_files.end()) {
+                resp.status = 404;
+                return resp;
+            }
+            it->second.content = r.body;
+            it->second.mtime = "2026-12-21T16:00:05.000Z";
+            resp.status = 200;
+            resp.body = "{\"id\":\"" + id + "\"}";
+            return resp;
+        }
+        // GET file media download
+        if (r.method == "GET" && r.url.find("alt=media") != std::string::npos) {
+            ++media_downloads;
+            const std::size_t p1 = r.url.find("/files/") + 7;
+            const std::size_t p2 = r.url.find("?", p1);
+            const std::string id = r.url.substr(p1, p2 - p1);
+            auto it = drive_files.find(id);
+            if (it == drive_files.end()) {
+                resp.status = 404;
+                return resp;
+            }
+            resp.status = 200;
+            resp.body = it->second.content;
+            return resp;
+        }
+        // GET files list search
+        if (r.method == "GET" && r.url.find("/drive/v3/files?q=") != std::string::npos) {
+            JsonValue arr = JsonArray();
+            const bool want_folder = r.url.find("mimeType%20%3D%20%27application") != std::string::npos;
+            const bool want_host = r.url.find("host_") != std::string::npos;
+            const bool want_knock = r.url.find("knock_") != std::string::npos;
+            for (const auto& [id, f] : drive_files) {
+                if (id == "folder_root") {
+                    continue;
+                }
+                const bool is_folder = f.mime == "application/vnd.google-apps.folder";
+                if (want_folder && !is_folder) continue;
+                if (!want_folder && is_folder) continue;
+                if (want_host && !f.name.starts_with("host_")) continue;
+                if (want_knock && !f.name.starts_with("knock_")) continue;
+                arr.items.push_back(JsonObject({
+                    {"id", JsonString(f.id)},
+                    {"name", JsonString(f.name)},
+                    {"modifiedTime", JsonString(f.mtime)},
+                }));
+            }
+            resp.status = 200;
+            resp.body = WriteJson(JsonObject({{"files", std::move(arr)}}));
+            return resp;
+        }
+        resp.status = 404;
+        return resp;
+    };
+
+    GoogleDriveRendezvousConfig cfg;
+    cfg.data_dir = tmp_dir;
+    cfg.secrets = &secrets;
+    cfg.http = mock_http;
+    cfg.now_unix = [] { return std::int64_t{1797868810}; };
+
+    GoogleDriveRendezvousClient drive(cfg);
+    REQUIRE(drive.IsAvailable());
+
+    rec.updated_unix = 1797868800;
+    const auto pub1 = drive.PublishHost(rec);
+    REQUIRE(pub1.ok());
+    CHECK(token_calls == 2); // initial refresh + 401 retry refresh
+
+    // Second publish updates the same file via PATCH rather than creating a duplicate.
+    rec.wan_port = 47999;
+    const auto pub2 = drive.PublishHost(rec);
+    REQUIRE(pub2.ok());
+    CHECK(pub2.value() == pub1.value());
+    CHECK(patch_calls == 1);
+
+    const auto listed = drive.ListOnlineHosts(240);
+    REQUIRE(listed.ok());
+    REQUIRE(listed.value().size() == 1);
+    CHECK(listed.value()[0].wan_port == 47999);
+    CHECK(listed.value()[0].wan_token == rec.wan_token);
+
+    WanClientKnock knock;
+    knock.target_host_uid = rec.unique_id;
+    knock.client_id = "odin-3-portal";
+    knock.client_name = "Odin 3 Portal";
+    knock.wan_ip = "198.51.100.77";
+    knock.wan_port = 55000;
+    knock.wan_token = rec.wan_token;
+    knock.updated_unix = 1797868805;
+    REQUIRE(drive.WriteKnock(knock).ok());
+
+    const int dl_before = media_downloads;
+    const auto knocks1 = drive.PollKnocksForHost(rec.unique_id, 45);
+    REQUIRE(knocks1.ok());
+    REQUIRE(knocks1.value().size() == 1);
+    CHECK(knocks1.value()[0].wan_ip == "198.51.100.77");
+    CHECK(knocks1.value()[0].wan_port == 55000);
+    CHECK(media_downloads == dl_before + 1);
+
+    // Polling again with unchanged modifiedTime skips downloading the knock file completely!
+    const auto knocks2 = drive.PollKnocksForHost(rec.unique_id, 45);
+    REQUIRE(knocks2.ok());
+    CHECK(knocks2.value().empty());
+    CHECK(media_downloads == dl_before + 1);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE("rtsp punch endpoint: parses X-EmuDEN-Host-IP and X-EmuDEN-Host-Port with fallback") {
+    RtspResponse resp;
+    resp.status_code = 200;
+    resp.headers["x-emuden-host-ip"] = "203.0.113.88";
+    resp.headers["x-emuden-host-port"] = "61234";
+
+    std::string ip;
+    std::uint16_t port = 0;
+    ParseRtspPunchEndpoint(resp, "192.168.1.10", 47998, ip, port);
+    CHECK(ip == "203.0.113.88");
+    CHECK(port == 61234);
+
+    RtspResponse empty_resp;
+    empty_resp.status_code = 200;
+    ParseRtspPunchEndpoint(empty_resp, "192.168.1.10", 47998, ip, port);
+    CHECK(ip == "192.168.1.10");
+    CHECK(port == 47998);
 }

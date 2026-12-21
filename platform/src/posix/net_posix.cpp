@@ -278,4 +278,34 @@ Result<std::unique_ptr<TcpSocket>> ConnectTcp(const std::string& address,
     return std::unique_ptr<TcpSocket>(new PosixTcpSocket(connected, address, port, eff_timeout));
 }
 
+std::optional<std::uint32_t> ResolveIpv4(std::string_view host) {
+    if (host.empty()) {
+        return std::nullopt;
+    }
+    const std::string host_str(host);
+    if (const auto parsed = Address::Parse(host_str)) {
+        return parsed->ip;
+    }
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    addrinfo* list = nullptr;
+    if (::getaddrinfo(host_str.c_str(), nullptr, &hints, &list) != 0 || !list) {
+        return std::nullopt;
+    }
+    std::optional<std::uint32_t> out;
+    for (addrinfo* rp = list; rp != nullptr; rp = rp->ai_next) {
+        if (rp->ai_family == AF_INET && rp->ai_addr && rp->ai_addrlen >= sizeof(sockaddr_in)) {
+            const auto* sin = reinterpret_cast<const sockaddr_in*>(rp->ai_addr);
+            const std::uint32_t ip = ntohl(sin->sin_addr.s_addr);
+            if (ip != 0) {
+                out = ip;
+                break;
+            }
+        }
+    }
+    ::freeaddrinfo(list);
+    return out;
+}
+
 } // namespace den::pal::net

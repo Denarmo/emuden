@@ -98,6 +98,7 @@ HostConfig LoadOrCreateHostConfig(const std::filesystem::path& user_data_dir) {
             const int ver = static_cast<int>(NumVal(*parsed, "config_version", 1));
             cfg.auto_approve_lan_pin = BoolVal(*parsed, "auto_approve_lan_pin", true);
             cfg.enable_parent_lan_bridge = BoolVal(*parsed, "enable_parent_lan_bridge", true);
+            cfg.enable_internet_streaming = BoolVal(*parsed, "enable_internet_streaming", true);
             cfg.config_version = ver;
             if (ver < 2) {
                 cfg.auto_approve_lan_pin = true;
@@ -161,6 +162,7 @@ Status SaveHostConfig(const std::filesystem::path& user_data_dir, const HostConf
         {"expose_steam_library", JsonBool(cfg.expose_steam_library)},
         {"auto_approve_lan_pin", JsonBool(cfg.auto_approve_lan_pin)},
         {"enable_parent_lan_bridge", JsonBool(cfg.enable_parent_lan_bridge)},
+        {"enable_internet_streaming", JsonBool(cfg.enable_internet_streaming)},
         {"config_version", JsonNumber(cfg.config_version)},
         {"max_bitrate_kbps", JsonNumber(cfg.max_bitrate_kbps)},
         {"target_fps_cap", JsonNumber(cfg.target_fps_cap)},

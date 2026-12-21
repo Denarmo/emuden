@@ -35,6 +35,7 @@
 
 #include "den/base/files.h"
 #include "den/base/log.h"
+#include "den/host/parent_lan_bridge_win.h"
 #include "den/streaming/denwave.h"
 #include "den/streaming/fec.h"
 #include "nvenc_encoder_win.h"
@@ -180,6 +181,7 @@ struct VideoCapturePipeline::Impl {
     bool punch_pending = false;
     std::chrono::steady_clock::time_point punch_deadline{};
     std::chrono::steady_clock::time_point last_punch_sent{};
+    std::string external_ip;
 
     std::mutex stats_mutex;
     VideoPipelineStats stats;
@@ -2435,7 +2437,7 @@ VideoCapturePipeline::~VideoCapturePipeline() {
     Stop();
 }
 
-Status VideoCapturePipeline::ReservePort(std::uint16_t bind_port, std::string_view client_ip) {
+Status VideoCapturePipeline::ReservePort(std::uint16_t bind_port, std::string_view client_ip, bool probe_stun) {
     Stop();
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -2463,6 +2465,13 @@ Status VideoCapturePipeline::ReservePort(std::uint16_t bind_port, std::string_vi
     int len = sizeof(bound);
     if (getsockname(s, reinterpret_cast<sockaddr*>(&bound), &len) == 0) {
         bound_port_.store(ntohs(bound.sin_port));
+    }
+
+    if (probe_stun) {
+        if (auto stun = ProbeStunOnWinSocket(static_cast<std::uintptr_t>(s), 350); stun && stun->ok) {
+            impl->external_ip = stun->mapped.ip_string;
+            external_port_.store(stun->mapped.port);
+        }
     }
 
     if (!client_ip.empty()) {
@@ -2518,6 +2527,15 @@ void VideoCapturePipeline::Stop() {
     impl_.reset();
     running_.store(false);
     bound_port_.store(0);
+    external_port_.store(0);
+}
+
+std::string VideoCapturePipeline::ExternalIp() const {
+    if (!impl_) {
+        return {};
+    }
+    std::lock_guard lock(impl_->endpoint_mutex);
+    return impl_->external_ip;
 }
 
 void VideoCapturePipeline::RequestIdr() {

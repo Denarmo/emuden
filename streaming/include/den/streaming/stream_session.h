@@ -266,6 +266,14 @@ struct StreamStats {
     bool virtual_display_active = false;
 };
 
+/// Extracts optional `X-EmuDEN-Host-IP` / `X-EmuDEN-Host-Port` WAN NAT punch headers from an
+/// RTSP `SETUP` response, falling back to `fallback_ip` / `fallback_port` when absent.
+void ParseRtspPunchEndpoint(const RtspResponse& resp,
+                            std::string_view fallback_ip,
+                            std::uint16_t fallback_port,
+                            std::string& out_ip,
+                            std::uint16_t& out_port);
+
 class StreamSession {
 public:
     StreamSession() = default;
@@ -301,14 +309,16 @@ private:
                      std::array<std::uint8_t, 16> ri_key,
                      std::unique_ptr<pal::net::UdpSocket> prebound_sock,
                      bool bridged_udp_punch,
-                     std::string punch_target_ip);
+                     std::string punch_target_ip,
+                     std::uint16_t punch_target_port = 0);
     void VideoLoop(std::string host_address,
                    std::uint16_t video_port,
                    std::string ping_payload,
                    ResolvedStreamProfile profile,
                    std::unique_ptr<pal::net::UdpSocket> prebound_sock,
                    bool bridged_udp_punch,
-                   std::string punch_target_ip);
+                   std::string punch_target_ip,
+                   std::uint16_t punch_target_port = 0);
     void VideoDecodeLoop(ResolvedStreamProfile profile);
     void AudioLoop(std::string host_address,
                    std::uint16_t audio_port,
@@ -316,7 +326,8 @@ private:
                    int channels,
                    std::unique_ptr<pal::net::UdpSocket> prebound_sock,
                    bool bridged_udp_punch,
-                   std::string punch_target_ip);
+                   std::string punch_target_ip,
+                   std::uint16_t punch_target_port = 0);
 
     mutable std::mutex state_mu_;
     StreamStats stats_;

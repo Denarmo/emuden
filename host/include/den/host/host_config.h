@@ -26,6 +26,7 @@ struct HostConfig {
     bool expose_steam_library = true;
     bool auto_approve_lan_pin = true;
     bool enable_parent_lan_bridge = true;
+    bool enable_internet_streaming = true;
     int config_version = 2;
     int max_bitrate_kbps = 120000;
     int target_fps_cap = 120;

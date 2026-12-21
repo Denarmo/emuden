@@ -401,6 +401,8 @@ struct HostServer::Impl {
 
         SOCKET enet_sock = INVALID_SOCKET;
         std::uint16_t enet_port = 0;
+        std::string enet_external_ip;
+        std::uint16_t enet_external_port = 0;
         std::mutex enet_peer_mutex;
         sockaddr_in peer_addr{};
         bool peer_connected = false;
@@ -964,15 +966,22 @@ struct HostServer::Impl {
         std::string effective_client_ip = client_ip;
         std::uint16_t punch_client_port = 0;
         bool has_emuden_client_ip = false;
+        bool is_wan_client = false;
         const NetworkEndpoint rtsp_net = NetworkSnapshot();
         if (client_ip == "127.0.0.1" || client_ip == rtsp_net.ip) {
             if (const auto ip_it = req.headers.find("x-emuden-client-ip"); ip_it != req.headers.end()) {
                 const std::string cand_ip = Trim(ip_it->second);
                 in_addr parsed_ip{};
-                if (!cand_ip.empty() && inet_pton(AF_INET, cand_ip.c_str(), &parsed_ip) == 1 &&
-                    streaming::IsPrivateOrLoopbackIpv4(ntohl(parsed_ip.s_addr))) {
-                    effective_client_ip = cand_ip;
-                    has_emuden_client_ip = true;
+                if (!cand_ip.empty() && inet_pton(AF_INET, cand_ip.c_str(), &parsed_ip) == 1) {
+                    const std::uint32_t host_ip = ntohl(parsed_ip.s_addr);
+                    const bool is_priv = streaming::IsPrivateOrLoopbackIpv4(host_ip);
+                    const bool is_authed_wan =
+                        !is_priv && parent_bridge && parent_bridge->HasBridgedClientIp(cand_ip);
+                    if (is_priv || is_authed_wan) {
+                        effective_client_ip = cand_ip;
+                        has_emuden_client_ip = true;
+                        is_wan_client = is_authed_wan;
+                    }
                 }
             }
             if (const auto port_it = req.headers.find("x-emuden-client-port"); port_it != req.headers.end()) {
@@ -988,6 +997,13 @@ struct HostServer::Impl {
         } else {
             effective_client_ip = session->client_ip;
         }
+        if (!is_wan_client && !effective_client_ip.empty()) {
+            in_addr parsed_eff{};
+            if (inet_pton(AF_INET, effective_client_ip.c_str(), &parsed_eff) == 1 &&
+                !streaming::IsPrivateOrLoopbackIpv4(ntohl(parsed_eff.s_addr))) {
+                is_wan_client = true;
+            }
+        }
 
         if (req.method == "OPTIONS") {
             return BuildRtspOkResponse(req.cseq, {{"Public", "OPTIONS, DESCRIBE, SETUP, ANNOUNCE, PLAY"}});
@@ -1002,32 +1018,42 @@ struct HostServer::Impl {
             if (low_target.find("audio") != std::string::npos) {
                 if (!session->audio) {
                     session->audio = std::make_unique<AudioCapturePipeline>();
-                    (void)session->audio->ReservePort(0, effective_client_ip);
+                    (void)session->audio->ReservePort(0, effective_client_ip, is_wan_client);
                 }
                 if (punch_client_port != 0) {
                     session->audio->SetClientEndpoint(effective_client_ip, punch_client_port);
                 }
                 const std::uint16_t port = session->audio->BoundPort();
-                return BuildRtspOkResponse(
-                    req.cseq,
-                    {{"Session", session->rtsp_session_id},
-                     {"Transport", std::format("unicast;server_port={}", port)},
-                     {"X-SS-Ping-Payload", "454D5544454E4155"}});
+                std::vector<std::pair<std::string, std::string>> hdrs = {
+                    {"Session", session->rtsp_session_id},
+                    {"Transport", std::format("unicast;server_port={}", port)},
+                    {"X-SS-Ping-Payload", "454D5544454E4155"},
+                };
+                if (is_wan_client && session->audio->ExternalPort() != 0 && !session->audio->ExternalIp().empty()) {
+                    hdrs.emplace_back("X-EmuDEN-Host-IP", session->audio->ExternalIp());
+                    hdrs.emplace_back("X-EmuDEN-Host-Port", std::to_string(session->audio->ExternalPort()));
+                }
+                return BuildRtspOkResponse(req.cseq, hdrs);
             }
             if (low_target.find("video") != std::string::npos) {
                 if (!session->video) {
                     session->video = std::make_unique<VideoCapturePipeline>();
-                    (void)session->video->ReservePort(0, effective_client_ip);
+                    (void)session->video->ReservePort(0, effective_client_ip, is_wan_client);
                 }
                 if (punch_client_port != 0) {
                     session->video->SetClientEndpoint(effective_client_ip, punch_client_port);
                 }
                 const std::uint16_t port = session->video->BoundPort();
-                return BuildRtspOkResponse(
-                    req.cseq,
-                    {{"Session", session->rtsp_session_id},
-                     {"Transport", std::format("unicast;server_port={}", port)},
-                     {"X-SS-Ping-Payload", "454D5544454E5649"}});
+                std::vector<std::pair<std::string, std::string>> hdrs = {
+                    {"Session", session->rtsp_session_id},
+                    {"Transport", std::format("unicast;server_port={}", port)},
+                    {"X-SS-Ping-Payload", "454D5544454E5649"},
+                };
+                if (is_wan_client && session->video->ExternalPort() != 0 && !session->video->ExternalIp().empty()) {
+                    hdrs.emplace_back("X-EmuDEN-Host-IP", session->video->ExternalIp());
+                    hdrs.emplace_back("X-EmuDEN-Host-Port", std::to_string(session->video->ExternalPort()));
+                }
+                return BuildRtspOkResponse(req.cseq, hdrs);
             }
             // Control channel
             if (punch_client_port != 0 && !effective_client_ip.empty()) {
@@ -1047,11 +1073,16 @@ struct HostServer::Impl {
                     }
                 }
             }
-            return BuildRtspOkResponse(
-                req.cseq,
-                {{"Session", session->rtsp_session_id},
-                 {"Transport", std::format("unicast;server_port={}", session->enet_port)},
-                 {"X-SS-Connect-Data", std::to_string(session->connect_data)}});
+            std::vector<std::pair<std::string, std::string>> ctrl_hdrs = {
+                {"Session", session->rtsp_session_id},
+                {"Transport", std::format("unicast;server_port={}", session->enet_port)},
+                {"X-SS-Connect-Data", std::to_string(session->connect_data)},
+            };
+            if (is_wan_client && session->enet_external_port != 0 && !session->enet_external_ip.empty()) {
+                ctrl_hdrs.emplace_back("X-EmuDEN-Host-IP", session->enet_external_ip);
+                ctrl_hdrs.emplace_back("X-EmuDEN-Host-Port", std::to_string(session->enet_external_port));
+            }
+            return BuildRtspOkResponse(req.cseq, ctrl_hdrs);
         }
         if (req.method == "ANNOUNCE") {
             const RtspAnnounceParams sdp = ParseAnnounceSdp(req.body);
@@ -1434,10 +1465,26 @@ struct HostServer::Impl {
                              {"client_ip", JsonString(c.client_ip)},
                              {"bridge_port", JsonNumber(c.bridge_port)},
                              {"connected", JsonBool(c.connected)},
+                             {"is_wan", JsonBool(c.is_wan)},
                          }));
                      }
                  }
                  return arr;
+             }()},
+            {"internet_streaming",
+             [&] {
+                 const WanRendezvousStatus ws = parent_bridge ? parent_bridge->WanStatus() : WanRendezvousStatus{};
+                 return JsonObject({
+                     {"enabled", JsonBool(ws.enabled)},
+                     {"gdrive_ready", JsonBool(ws.gdrive_ready)},
+                     {"published", JsonBool(ws.published)},
+                     {"wan_ip", JsonString(ws.wan_ip)},
+                     {"wan_port", JsonNumber(ws.wan_port)},
+                     {"wan_port_upnp", JsonNumber(ws.wan_port_upnp)},
+                     {"nat_type", JsonString(ws.nat_type)},
+                     {"wan_clients", JsonNumber(ws.wan_clients)},
+                     {"last_error", JsonString(ws.last_error)},
+                 });
              }()},
         });
         return WriteJson(root) + "\n";
@@ -1675,6 +1722,12 @@ Status HostServer::Start() {
             getsockname(cs, reinterpret_cast<sockaddr*>(&ca), &clen);
             sess->enet_sock = cs;
             sess->enet_port = ntohs(ca.sin_port);
+            if (impl_->parent_bridge && impl_->parent_bridge->HasAnyWanClient()) {
+                if (auto stun = ProbeStunOnWinSocket(static_cast<std::uintptr_t>(cs), 350); stun && stun->ok) {
+                    sess->enet_external_ip = stun->mapped.ip_string;
+                    sess->enet_external_port = stun->mapped.port;
+                }
+            }
             Impl::ActiveSession* raw_sess = sess.get();
             {
                 std::lock_guard lock(impl_->session_mutex);
@@ -1849,9 +1902,12 @@ Status HostServer::Start() {
 
     impl_->rtsp_thread = std::thread(&Impl::RunRtspLoop, impl_.get());
     impl_->mdns_thread = std::thread(&Impl::RunMdnsResponderLoop, impl_.get());
-    if (impl_->config.enable_parent_lan_bridge) {
+    if (impl_->config.enable_parent_lan_bridge || impl_->config.enable_internet_streaming) {
         impl_->parent_bridge = std::make_unique<ParentLanBridge>();
-        impl_->parent_bridge->Start(impl_->BuildBridgeAdvertisement(), impl_->config.extra_parent_subnets, true);
+        impl_->parent_bridge->ConfigureInternetRendezvous(impl_->user_data_dir,
+                                                          impl_->config.enable_internet_streaming);
+        impl_->parent_bridge->Start(impl_->BuildBridgeAdvertisement(), impl_->config.extra_parent_subnets,
+                                    impl_->config.enable_parent_lan_bridge);
     }
     impl_->watchdog_thread = std::thread([this] {
         while (!impl_->stop_requested.load()) {

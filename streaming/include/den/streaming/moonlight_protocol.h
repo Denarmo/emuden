@@ -41,6 +41,7 @@ struct DiscoveredHost {
     std::uint16_t rom_port = 0;
     bool paired = false;
     bool auto_pair_lan = false;
+    bool is_wan = false;
 };
 
 struct ServerInfo {

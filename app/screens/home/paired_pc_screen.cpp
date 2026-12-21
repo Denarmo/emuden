@@ -362,14 +362,28 @@ void StartNetworkProbeForHost(const streaming::HostProfile& host, bool apply_set
     Svc().jobs->Run(
         "artemis.probe",
         [host, caps, stream_cfg, metrics_out, profile_out](Job&) {
-            const streaming::BridgedHostEndpoint bridge_ep = streaming::ResolveHostForBridge(host);
+            streaming::BridgedHostEndpoint bridge_ep = streaming::ResolveHostForBridge(host);
             streaming::ProbeConfig cfg;
             cfg.host_address = bridge_ep.active ? bridge_ep.address : host.address;
             cfg.port = bridge_ep.active && bridge_ep.http_port != 0 ? bridge_ep.http_port : host.http_port;
             *metrics_out = streaming::ProbeHostNetwork(cfg);
+            if (!metrics_out->probe_succeeded && !bridge_ep.active &&
+                streaming::ReverseHostBridge::Global().IsGoogleDriveReady()) {
+                bridge_ep = streaming::ReverseHostBridge::Global().ConnectHostViaWan(host, 8000);
+                if (bridge_ep.active) {
+                    cfg.host_address = bridge_ep.address;
+                    cfg.port = bridge_ep.http_port != 0 ? bridge_ep.http_port : host.http_port;
+                    *metrics_out = streaming::ProbeHostNetwork(cfg);
+                }
+            }
             if (bridge_ep.active && bridge_ep.rtt_ms > 0.0) {
                 metrics_out->min_rtt_ms = std::max(metrics_out->min_rtt_ms, bridge_ep.rtt_ms);
                 metrics_out->avg_rtt_ms = std::max(metrics_out->avg_rtt_ms, bridge_ep.rtt_ms);
+            }
+            if (bridge_ep.active && bridge_ep.is_wan) {
+                metrics_out->is_lan = false;
+                const double rtt_s = std::max(0.010, metrics_out->avg_rtt_ms / 1000.0);
+                metrics_out->estimated_mbps = std::min(metrics_out->estimated_mbps, std::clamp(0.8 / rtt_s, 6.0, 50.0));
             }
             *profile_out = streaming::SelectOptimalProfile(*metrics_out, caps, stream_cfg);
             return Status{};
@@ -413,6 +427,13 @@ void RefreshPairedHostApps(const streaming::HostProfile& host) {
                 return Status{};
             }
             auto fetched = streaming::FetchAppList(host, *id);
+            if (!fetched && !streaming::ResolveHostForBridge(host).active &&
+                streaming::ReverseHostBridge::Global().IsGoogleDriveReady()) {
+                const auto wan_ep = streaming::ReverseHostBridge::Global().ConnectHostViaWan(host, 8000);
+                if (wan_ep.active) {
+                    fetched = streaming::FetchAppList(host, *id);
+                }
+            }
             if (!fetched) {
                 *error_out = fetched.error();
                 return Status{};
@@ -478,7 +499,11 @@ void LaunchPairedHostApp(const streaming::HostProfile& host, int app_id, const s
 }
 
 std::string HostStatusSummary(const streaming::HostProfile& host) {
+    const streaming::BridgedHostEndpoint b_ep = streaming::ResolveHostForBridge(host);
     std::string line = host.address;
+    if (b_ep.active && b_ep.is_wan) {
+        line += "  \xC2\xB7  Internet";
+    }
     if (host.last_rtt_ms > 0.0) {
         line += std::format("  \xC2\xB7  {:.1f} ms", host.last_rtt_ms);
     }

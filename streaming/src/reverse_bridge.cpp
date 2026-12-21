@@ -6,15 +6,21 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <map>
 #include <utility>
 
 #include "den/base/files.h"
+#include "den/base/hash.h"
 #include "den/base/json.h"
 #include "den/base/log.h"
+#include "den/platform/device.h"
 #include "den/platform/pal.h"
+#include "den/streaming/gdrive_rendezvous.h"
+#include "den/streaming/stun.h"
 #include "den/streaming/udp_reliable.h"
 
 namespace den::streaming {
@@ -66,6 +72,7 @@ struct BridgedHostAnnouncement {
     std::string unique_id;
     std::string address;
     std::string client_observed_ip;
+    std::string wan_token;
     std::uint16_t http_port = 0;
     std::uint16_t https_port = 0;
     std::uint16_t rtsp_port = 0;
@@ -75,6 +82,7 @@ struct BridgedHostAnnouncement {
     bool is_apollo = true;
     bool virtual_display_ready = false;
     bool auto_pair_lan = true;
+    bool is_wan = false;
 };
 
 std::optional<BridgedHostAnnouncement> ParseAnnouncementJson(std::string_view text) {
@@ -107,6 +115,7 @@ std::optional<BridgedHostAnnouncement> ParseAnnouncementJson(std::string_view te
     a.unique_id = Trim(parsed->String("unique_id"));
     a.address = Trim(parsed->String("address"));
     a.client_observed_ip = Trim(parsed->String("client_observed_ip"));
+    a.wan_token = Trim(parsed->String("wan_token"));
     a.http_port = u16val("http_port", 47989);
     a.https_port = u16val("https_port", 47984);
     a.rtsp_port = u16val("rtsp_port", 48010);
@@ -116,6 +125,7 @@ std::optional<BridgedHostAnnouncement> ParseAnnouncementJson(std::string_view te
     a.is_apollo = bval("is_apollo", true);
     a.virtual_display_ready = bval("virtual_display_ready", false);
     a.auto_pair_lan = bval("auto_pair_lan", true);
+    a.is_wan = bval("is_wan", false);
     if (a.host_name.empty()) {
         a.host_name = a.address.empty() ? std::string("EmuDEN Host") : a.address;
     }
@@ -295,6 +305,7 @@ struct ReverseHostBridge::Impl {
         std::string client_lan_ip;
         std::string host_punch_ip;
         bool sibling_nat = false;
+        bool is_wan = false;
         std::uint16_t local_http = 0;
         std::uint16_t local_https = 0;
         std::uint16_t local_rtsp = 0;
@@ -374,6 +385,7 @@ struct ReverseHostBridge::Impl {
             out_entry.client_lan_ip = client_lan_ip;
             out_entry.host_punch_ip = host_punch_ip;
             out_entry.sibling_nat = !host_punch_ip.empty();
+            out_entry.is_wan = info.is_wan;
             out_entry.local_http = http_listener->Port();
             out_entry.local_https = https_listener->Port();
             out_entry.local_rtsp = rtsp_listener->Port();
@@ -556,11 +568,32 @@ struct ReverseHostBridge::Impl {
     std::thread beacon_thread;
     std::thread accept_thread;
     std::thread sibling_thread;
+    std::thread wan_thread;
 
     std::mutex test_probe_mutex;
     std::vector<pal::net::Address> test_probe_targets;
 
+    struct WanPunchTarget {
+        pal::net::Address addr{};
+        std::string token;
+        double expires_s = 0.0;
+        double last_sent_s = 0.0;
+    };
+
+    mutable std::mutex wan_mutex;
+    std::condition_variable wan_cv;
+    std::filesystem::path gdrive_data_dir;
+    bool wan_wake_requested = false;
+    bool wan_force_same_ip = false;
+    std::string wan_requested_uid;
+    std::string wan_requested_addr;
+    std::atomic<bool> wan_stun_refresh_requested{false};
+    std::string client_wan_ip;
+    std::uint16_t client_wan_port = 0;
+    std::vector<WanPunchTarget> wan_targets;
+
     mutable std::mutex mutex;
+    std::condition_variable entry_cv;
     std::vector<ActiveEntry> entries;
     std::vector<std::shared_ptr<TunnelState>> tunnels;
     std::function<void()> on_change;
@@ -599,6 +632,7 @@ struct ReverseHostBridge::Impl {
             });
             entries.push_back(entry);
         }
+        entry_cv.notify_all();
         NotifyChanged();
     }
 
@@ -627,6 +661,8 @@ struct ReverseHostBridge::Impl {
 
     void StopAll() {
         stop.store(true, std::memory_order_release);
+        wan_cv.notify_all();
+        entry_cv.notify_all();
         std::vector<std::shared_ptr<TunnelState>> to_join;
         {
             std::lock_guard lock(mutex);
@@ -636,6 +672,9 @@ struct ReverseHostBridge::Impl {
                 to_join.push_back(t);
             }
             tunnels.clear();
+        }
+        if (wan_thread.joinable()) {
+            wan_thread.join();
         }
         if (beacon_thread.joinable()) {
             beacon_thread.join();
@@ -835,12 +874,40 @@ struct ReverseHostBridge::Impl {
 
         bool has_peer = false;
         bool mux_ready = false;
+        bool peer_is_wan = false;
+        std::string peer_wan_token;
         pal::net::Address peer{};
         std::string observed_client_ip;
         std::uint64_t active_tid = 0;
         UdpReliableLink link(1);
         std::vector<uint8_t> rx_buf;
         std::unique_ptr<MultiplexSession> mux;
+
+        struct ActiveStunProbe {
+            pal::net::Address server{};
+            StunTransactionId txn{};
+            std::optional<StunMappedAddress> answer;
+        };
+        std::vector<ActiveStunProbe> stun_probes;
+        double last_stun_sent = -1000.0;
+
+        auto send_stun_probes = [&](double now) {
+            const auto servers = ResolveStunServerAddresses();
+            if (servers.empty()) {
+                return;
+            }
+            stun_probes.clear();
+            const std::size_t n = std::min<std::size_t>(servers.size(), 2);
+            for (std::size_t i = 0; i < n; ++i) {
+                ActiveStunProbe p;
+                p.server = servers[i];
+                p.txn = GenerateStunTransactionId();
+                const auto pkt = BuildStunBindingRequest(p.txn);
+                sibling_sock->SendTo(p.server, pkt);
+                stun_probes.push_back(std::move(p));
+            }
+            last_stun_sent = now;
+        };
 
         auto drop_sibling = [&] {
             if (has_peer && peer.ip != 0 && peer.port != 0) {
@@ -852,6 +919,8 @@ struct ReverseHostBridge::Impl {
             }
             has_peer = false;
             mux_ready = false;
+            peer_is_wan = false;
+            peer_wan_token.clear();
             peer = {};
             observed_client_ip.clear();
             active_tid = 0;
@@ -859,26 +928,68 @@ struct ReverseHostBridge::Impl {
             mux.reset();
         };
 
-        auto send_punch = [&](const pal::net::Address& dst, std::uint32_t session_id) {
-            std::string body = "{\"proto\":1";
+        auto send_punch = [&](const pal::net::Address& dst,
+                              std::uint32_t session_id,
+                              bool wan_mode = false,
+                              std::string_view wan_token = {}) {
+            JsonValue obj = JsonObject({{"proto", JsonNumber(1)}});
             if (session_id != 0) {
-                body += ",\"session_id\":" + std::to_string(session_id);
+                obj.members.emplace_back("session_id", JsonNumber(static_cast<double>(session_id)));
             }
-            body += "}";
-            const std::string pkt = std::string(kEmudenClientPunchPrefix) + body;
+            if (wan_mode) {
+                obj.members.emplace_back("wan_mode", JsonBool(true));
+            }
+            if (!wan_token.empty()) {
+                obj.members.emplace_back("wan_token", JsonString(std::string(wan_token)));
+            }
+            const std::string pkt = std::string(kEmudenClientPunchPrefix) + WriteJson(obj);
             sibling_sock->SendTo(dst, std::span<const std::uint8_t>(
                                           reinterpret_cast<const std::uint8_t*>(pkt.data()), pkt.size()));
+        };
+
+        auto match_wan_target_token = [&](std::string_view token, double now) -> bool {
+            if (token.empty()) {
+                return false;
+            }
+            std::lock_guard lock(wan_mutex);
+            for (const WanPunchTarget& t : wan_targets) {
+                if (now <= t.expires_s + 10.0 && ConstantTimeTokenEquals(token, t.token)) {
+                    return true;
+                }
+            }
+            return !peer_wan_token.empty() && ConstantTimeTokenEquals(token, peer_wan_token);
         };
 
         auto drain_udp = [&](double now) -> bool {
             bool did_work = false;
             while (auto dg = sibling_sock->Receive()) {
                 did_work = true;
-                if (!IsPrivateOrLoopbackIpv4(dg->from.ip) || dg->from.port == 0) {
+                if (dg->from.port == 0) {
                     continue;
                 }
+                if (IsStunPacket(dg->data)) {
+                    for (ActiveStunProbe& p : stun_probes) {
+                        StunMappedAddress mapped;
+                        if (ParseStunBindingResponse(dg->data, &p.txn, mapped)) {
+                            p.answer = mapped;
+                            {
+                                std::lock_guard lock(wan_mutex);
+                                client_wan_ip = mapped.ip_string;
+                                client_wan_port = mapped.port;
+                            }
+                            wan_cv.notify_all();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                const bool is_priv = IsPrivateOrLoopbackIpv4(dg->from.ip);
                 if (UdpReliableLink::IsReliablePacket(dg->data)) {
                     if (!has_peer) {
+                        continue;
+                    }
+                    if (!is_priv && dg->from.ip != peer.ip) {
                         continue;
                     }
                     if (!link.OnDatagram(dg->data, now)) {
@@ -904,17 +1015,24 @@ struct ReverseHostBridge::Impl {
                     if (!ann) {
                         continue;
                     }
+                    const bool is_wan_pkt = !is_priv || ann->is_wan;
+                    if (is_wan_pkt && !match_wan_target_token(ann->wan_token, now)) {
+                        continue; // Reject unauthorized public/WAN host punch packets.
+                    }
                     if (ann->session_id == 0) {
                         // Phase 1 punch probe from host: echo unicast so host allocates session_id + observed IP.
-                        send_punch(dg->from, 0);
+                        send_punch(dg->from, 0, is_wan_pkt, is_wan_pkt ? std::string_view(ann->wan_token) : std::string_view{});
                         continue;
                     }
                     // Phase 2 punch with session_id + observed IP: echo ack and prepare UdpReliableLink.
-                    send_punch(dg->from, ann->session_id);
+                    send_punch(dg->from, ann->session_id, is_wan_pkt,
+                               is_wan_pkt ? std::string_view(ann->wan_token) : std::string_view{});
                     if (!has_peer || link.SessionId() != ann->session_id) {
                         drop_sibling();
                         has_peer = true;
                         mux_ready = false;
+                        peer_is_wan = is_wan_pkt;
+                        peer_wan_token = is_wan_pkt ? ann->wan_token : std::string();
                         peer = dg->from;
                         observed_client_ip = ann->client_observed_ip;
                         active_tid = next_tunnel_id.fetch_add(1, std::memory_order_relaxed);
@@ -922,8 +1040,8 @@ struct ReverseHostBridge::Impl {
                         link.QueueSend({}); // Keepalive/SYN trigger via PollOutgoing
                         mux = std::make_unique<MultiplexSession>();
                         mux->last_rx_time = now;
-                        log::Info("artemis", "[SiblingBridge] Punched UDP link to {} (session={}, client_wan={})",
-                                  peer.ToString(), ann->session_id,
+                        log::Info("artemis", "[{}] Punched UDP link to {} (session={}, client_ip={})",
+                                  peer_is_wan ? "WanBridge" : "SiblingBridge", peer.ToString(), ann->session_id,
                                   observed_client_ip.empty() ? std::string("<local>") : observed_client_ip);
                     } else {
                         peer = dg->from;
@@ -948,6 +1066,36 @@ struct ReverseHostBridge::Impl {
             const double now = pal::NowSeconds();
             bool did_work = drain_udp(now);
 
+            // Handle STUN probe refresh requests (and keepalive every 25s when on WAN).
+            if (wan_stun_refresh_requested.exchange(false, std::memory_order_acq_rel) ||
+                (has_peer && peer_is_wan && now - last_stun_sent >= 25.0)) {
+                send_stun_probes(now);
+                did_work = true;
+            }
+
+            // Fire outbound WAN punches for active Google Drive targets when no peer is up yet.
+            if (!has_peer) {
+                std::vector<WanPunchTarget> to_send;
+                {
+                    std::lock_guard lock(wan_mutex);
+                    for (auto it = wan_targets.begin(); it != wan_targets.end();) {
+                        if (now >= it->expires_s) {
+                            it = wan_targets.erase(it);
+                            continue;
+                        }
+                        if (now - it->last_sent_s >= 0.12) {
+                            it->last_sent_s = now;
+                            to_send.push_back(*it);
+                        }
+                        ++it;
+                    }
+                }
+                for (const WanPunchTarget& t : to_send) {
+                    send_punch(t.addr, 0, true, t.token);
+                    did_work = true;
+                }
+            }
+
             // Handle any explicit test probe requests cleanly on this socket thread.
             {
                 std::vector<pal::net::Address> probes;
@@ -970,6 +1118,9 @@ struct ReverseHostBridge::Impl {
                     if (!mux_ready) {
                         if (frame.type == BridgeFrameType::Hello) {
                             if (auto hello = ParseHelloPayload(frame.payload)) {
+                                if (peer_is_wan) {
+                                    hello->is_wan = true;
+                                }
                                 const std::string host_wan_ip = pal::net::Address{peer.ip, 0}.ToString();
                                 const std::string eff_client_ip =
                                     !observed_client_ip.empty() ? observed_client_ip
@@ -977,10 +1128,12 @@ struct ReverseHostBridge::Impl {
                                                                           : PickClientLanIpForSender(peer.ip));
                                 ActiveEntry entry;
                                 if (mux && mux->Init(active_tid, *hello, host_wan_ip, eff_client_ip, host_wan_ip, entry)) {
+                                    entry.is_wan = peer_is_wan || hello->is_wan;
                                     mux_ready = true;
                                     RegisterActiveEntry(entry);
                                     log::Info("artemis",
-                                              "[SiblingBridge] Host '{}' ({}) bridged via {} (http={}, https={}, rtsp={}, rom={})",
+                                              "[{}] Host '{}' ({}) bridged via {} (http={}, https={}, rtsp={}, rom={})",
+                                              entry.is_wan ? "WanBridge" : "SiblingBridge",
                                               entry.info.host_name, entry.info.address, peer.ToString(),
                                               entry.local_http, entry.local_https, entry.local_rtsp, entry.local_rom);
                                     continue;
@@ -1051,6 +1204,196 @@ struct ReverseHostBridge::Impl {
         }
         drop_sibling();
     }
+
+    std::string ReadLocalSelfHostUniqueId(const std::filesystem::path& data_dir) const {
+        if (data_dir.empty()) {
+            return {};
+        }
+        const auto text = ReadTextFile(data_dir / "host" / "host_config.json");
+        if (!text) {
+            return {};
+        }
+        const auto parsed = ParseJson(*text);
+        if (!parsed || parsed->kind != JsonValue::Kind::Object) {
+            return {};
+        }
+        return Trim(parsed->String("unique_id"));
+    }
+
+    std::string ReadOrBuildClientId(const std::filesystem::path& data_dir, std::string& out_name) const {
+        const pal::DeviceFacts facts = pal::GetDeviceFacts();
+        out_name = !facts.device_name.empty() ? facts.device_name
+                                              : (!facts.model.empty() ? facts.model : pal::GetCaps().os);
+        if (!data_dir.empty()) {
+            if (const auto uid = ReadTextFile(data_dir / "streaming" / "unique_id.txt")) {
+                const std::string cleaned = Trim(*uid);
+                if (!cleaned.empty()) {
+                    return cleaned;
+                }
+            }
+        }
+        return std::format("emuden-{:016x}", Fnv1a(FNV_OFFSET, out_name.data(), out_name.size()));
+    }
+
+    bool HasActiveEntryFor(std::string_view uid, std::string_view lan_ip) const {
+        std::lock_guard lock(mutex);
+        for (const ActiveEntry& e : entries) {
+            if (!uid.empty() && e.info.unique_id == uid) {
+                return true;
+            }
+            if (!lan_ip.empty() && (e.info.address == lan_ip || e.peer_ip == lan_ip)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void RunWanClientLoop() {
+        // Brief startup grace period so direct LAN / sibling-NAT connects first when at home.
+        {
+            std::unique_lock lock(wan_mutex);
+            wan_cv.wait_for(lock, std::chrono::milliseconds(1500),
+                            [&] { return stop.load(std::memory_order_acquire) || wan_wake_requested; });
+        }
+
+        while (!stop.load(std::memory_order_acquire)) {
+            std::filesystem::path data_dir;
+            std::string req_uid;
+            std::string req_addr;
+            bool force_same_wan = false;
+            {
+                std::lock_guard lock(wan_mutex);
+                data_dir = gdrive_data_dir;
+                req_uid = wan_requested_uid;
+                req_addr = wan_requested_addr;
+                force_same_wan = wan_force_same_ip;
+                wan_wake_requested = false;
+                wan_force_same_ip = false;
+                wan_requested_uid.clear();
+                wan_requested_addr.clear();
+            }
+
+            if (!data_dir.empty() && sibling_sock) {
+                GoogleDriveRendezvousConfig cfg;
+                cfg.data_dir = data_dir;
+                GoogleDriveRendezvousClient drive(std::move(cfg));
+
+                if (drive.IsAvailable()) {
+                    const std::string self_host_uid = ReadLocalSelfHostUniqueId(data_dir);
+                    const bool explicit_req = !req_uid.empty() || !req_addr.empty();
+                    const bool already_connected = [&] {
+                        std::lock_guard lock(mutex);
+                        return !entries.empty();
+                    }();
+
+                    if (explicit_req || !already_connected) {
+                        auto hosts = drive.ListOnlineHosts(240);
+                        if (hosts && !hosts->empty()) {
+                            // Filter candidates: skip our own local PC host and already-bridged hosts.
+                            std::vector<WanHostRecord> targets;
+                            for (WanHostRecord& h : *hosts) {
+                                if (!self_host_uid.empty() && h.unique_id == self_host_uid) {
+                                    continue;
+                                }
+                                if (HasActiveEntryFor(h.unique_id, h.lan_ip)) {
+                                    continue;
+                                }
+                                if (explicit_req) {
+                                    const bool uid_match = !req_uid.empty() && h.unique_id == req_uid;
+                                    const bool addr_match = !req_addr.empty() &&
+                                                            (h.lan_ip == req_addr || h.wan_ip == req_addr);
+                                    if (!uid_match && !addr_match) {
+                                        continue;
+                                    }
+                                }
+                                targets.push_back(std::move(h));
+                            }
+
+                            if (!targets.empty()) {
+                                // Obtain our own live STUN public IP:port on `sibling_sock`.
+                                {
+                                    std::lock_guard lock(wan_mutex);
+                                    client_wan_ip.clear();
+                                    client_wan_port = 0;
+                                }
+                                wan_stun_refresh_requested.store(true, std::memory_order_release);
+
+                                std::string my_wan_ip;
+                                std::uint16_t my_wan_port = 0;
+                                {
+                                    std::unique_lock lock(wan_mutex);
+                                    wan_cv.wait_for(lock, std::chrono::milliseconds(850), [&] {
+                                        return stop.load(std::memory_order_acquire) ||
+                                               (!client_wan_ip.empty() && client_wan_port != 0);
+                                    });
+                                    my_wan_ip = client_wan_ip;
+                                    my_wan_port = client_wan_port;
+                                }
+
+                                if (!my_wan_ip.empty() && my_wan_port != 0 && !stop.load(std::memory_order_acquire)) {
+                                    std::string client_name;
+                                    const std::string client_id = ReadOrBuildClientId(data_dir, client_name);
+                                    for (const WanHostRecord& h : targets) {
+                                        if (stop.load(std::memory_order_acquire)) {
+                                            break;
+                                        }
+                                        // Same public WAN IP means same home router; skip automatic hairpinning
+                                        // unless the caller explicitly asked to connect after LAN failed.
+                                        if (!force_same_wan && my_wan_ip == h.wan_ip) {
+                                            continue;
+                                        }
+                                        WanClientKnock knock;
+                                        knock.target_host_uid = h.unique_id;
+                                        knock.client_id = client_id;
+                                        knock.client_name = client_name;
+                                        knock.wan_ip = my_wan_ip;
+                                        knock.wan_port = my_wan_port;
+                                        knock.wan_token = h.wan_token;
+
+                                        if (const auto st = drive.WriteKnock(knock); !st) {
+                                            log::Warn("artemis", "[WanBridge] Could not write Google Drive knock for '{}': {}",
+                                                      h.host_name, st.error());
+                                            continue;
+                                        }
+
+                                        const auto parsed_ip = pal::net::Address::Parse(h.wan_ip);
+                                        if (!parsed_ip) {
+                                            continue;
+                                        }
+                                        const double now_s = pal::NowSeconds();
+                                        {
+                                            std::lock_guard lock(wan_mutex);
+                                            auto add_target = [&](std::uint16_t port) {
+                                                if (port == 0) {
+                                                    return;
+                                                }
+                                                pal::net::Address dst{parsed_ip->ip, port};
+                                                std::erase_if(wan_targets, [&](const WanPunchTarget& wt) {
+                                                    return wt.addr == dst;
+                                                });
+                                                wan_targets.push_back({dst, h.wan_token, now_s + 14.0, now_s - 1.0});
+                                            };
+                                            add_target(h.wan_port);
+                                            if (h.wan_port_upnp != 0 && h.wan_port_upnp != h.wan_port) {
+                                                add_target(h.wan_port_upnp);
+                                            }
+                                        }
+                                        log::Info("artemis",
+                                                  "[WanBridge] Knocked Google Drive for '{}' ({}:{}, client={}:{})",
+                                                  h.host_name, h.wan_ip, h.wan_port, my_wan_ip, my_wan_port);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::unique_lock lock(wan_mutex);
+            wan_cv.wait_for(lock, std::chrono::seconds(45),
+                            [&] { return stop.load(std::memory_order_acquire) || wan_wake_requested; });
+        }
+    }
 };
 
 ReverseHostBridge& ReverseHostBridge::Global() {
@@ -1110,6 +1453,7 @@ Status ReverseHostBridge::Start() {
     impl_->accept_thread = std::thread([this] { impl_->RunAcceptLoop(); });
     if (impl_->sibling_sock) {
         impl_->sibling_thread = std::thread([this] { impl_->RunSiblingLoop(); });
+        impl_->wan_thread = std::thread([this] { impl_->RunWanClientLoop(); });
     }
     running_.store(true, std::memory_order_release);
     log::Info("artemis", "[ReverseBridge] Listening (udp_beacon={}, tcp_bridge={}, sibling_udp={})",
@@ -1127,11 +1471,88 @@ void ReverseHostBridge::Stop() {
     active_sibling_port_.store(0, std::memory_order_release);
 }
 
+void ReverseHostBridge::ConfigureGoogleDrive(std::filesystem::path data_dir) {
+    if (!impl_) {
+        return;
+    }
+    {
+        std::lock_guard lock(impl_->wan_mutex);
+        impl_->gdrive_data_dir = std::move(data_dir);
+        impl_->wan_wake_requested = true;
+    }
+    impl_->wan_cv.notify_all();
+}
+
+void ReverseHostBridge::TriggerWanDiscovery() {
+    if (!impl_) {
+        return;
+    }
+    {
+        std::lock_guard lock(impl_->wan_mutex);
+        impl_->wan_wake_requested = true;
+    }
+    impl_->wan_cv.notify_all();
+}
+
+bool ReverseHostBridge::IsGoogleDriveReady() const {
+    if (!impl_) {
+        return false;
+    }
+    std::filesystem::path dir;
+    {
+        std::lock_guard lock(impl_->wan_mutex);
+        dir = impl_->gdrive_data_dir;
+    }
+    if (dir.empty()) {
+        return false;
+    }
+    GoogleDriveRendezvousConfig cfg;
+    cfg.data_dir = std::move(dir);
+    return GoogleDriveRendezvousClient(std::move(cfg)).IsAvailable();
+}
+
+BridgedHostEndpoint ReverseHostBridge::ConnectHostViaWan(const HostProfile& host, int timeout_ms) {
+    if (auto existing = ResolveHost(host); existing.active) {
+        return existing;
+    }
+    if (!impl_ || !running_.load(std::memory_order_acquire) || !IsGoogleDriveReady()) {
+        return {};
+    }
+    {
+        std::lock_guard lock(impl_->wan_mutex);
+        impl_->wan_requested_uid = host.unique_id;
+        impl_->wan_requested_addr = host.address;
+        impl_->wan_force_same_ip = true;
+        impl_->wan_wake_requested = true;
+    }
+    impl_->wan_cv.notify_all();
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(std::clamp(timeout_ms, 500, 15000));
+    while (!impl_->stop.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        if (auto ep = ResolveHost(host); ep.active) {
+            return ep;
+        }
+        std::unique_lock lock(impl_->mutex);
+        impl_->entry_cv.wait_until(lock, std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(200)));
+    }
+    return ResolveHost(host);
+}
+
 void ReverseHostBridge::TriggerSiblingProbeToForTest(const pal::net::Address& target) {
     if (impl_) {
         std::lock_guard lock(impl_->test_probe_mutex);
         impl_->test_probe_targets.push_back(target);
     }
+}
+
+void ReverseHostBridge::RegisterWanHostForTest(const pal::net::Address& target, std::string wan_token) {
+    if (!impl_) {
+        return;
+    }
+    const double now_s = pal::NowSeconds();
+    std::lock_guard lock(impl_->wan_mutex);
+    impl_->wan_targets.push_back({target, std::move(wan_token), now_s + 10.0, now_s - 1.0});
 }
 
 std::vector<DiscoveredHost> ReverseHostBridge::ListDiscoveredHosts() const {
@@ -1152,6 +1573,7 @@ std::vector<DiscoveredHost> ReverseHostBridge::ListDiscoveredHosts() const {
         d.is_emuden_host = e.info.is_emuden_host;
         d.rom_port = e.info.rom_port != 0 ? e.info.rom_port : e.local_rom;
         d.auto_pair_lan = e.info.auto_pair_lan;
+        d.is_wan = e.is_wan;
         out.push_back(std::move(d));
     }
     return out;
@@ -1170,6 +1592,7 @@ BridgedHostEndpoint ReverseHostBridge::ResolveByKey(std::string_view unique_id,
                 BridgedHostEndpoint ep;
                 ep.active = true;
                 ep.sibling_nat = e.sibling_nat;
+                ep.is_wan = e.is_wan;
                 ep.address = "127.0.0.1";
                 ep.http_port = e.local_http;
                 ep.https_port = e.local_https;

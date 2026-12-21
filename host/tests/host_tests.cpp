@@ -1210,4 +1210,92 @@ TEST_CASE("EvaluateHostCursorVisibility restores cursor on UAC overlay, desktop 
     arrow[7] = 255;
     CHECK(CursorBgraHasVisiblePixels(arrow));
 }
+
+TEST_CASE("ParentLanBridge WAN token auth rejects invalid token, bridges HTTP on valid token, and disables rom_port") {
+    pal::net::SetLoopbackOnly(true);
+
+    WinHttpServer http_srv;
+    REQUIRE(http_srv.Start(
+        0, false, {}, {},
+        [](const HttpServerRequest& req) {
+            if (req.path == "/serverinfo") {
+                ServerInfoParams p;
+                p.hostname = "WAN-HOST";
+                p.unique_id = "wan-uid-9";
+                p.https_port = 47984;
+                p.local_ip = "192.168.68.56";
+                p.auto_pair_lan = true;
+                return HttpServerResponse::Text(200, "application/xml", BuildServerInfoXml(p));
+            }
+            return HttpServerResponse::Text(404, "text/plain", "Not found");
+        }).ok);
+
+    auto rom_srv_res = pal::net::ListenTcp(0);
+    REQUIRE(rom_srv_res.ok());
+    auto rom_srv = rom_srv_res.take();
+
+    ParentLanBridge host_bridge;
+    const std::string good_token = "0123456789abcdef0123456789abcdef";
+    const std::string bad_token = "ffffffffffffffffffffffffffffffff";
+    host_bridge.SetActiveWanTokenForTest(good_token);
+
+    ParentBridgeHostAdvertisement adv;
+    adv.host_name = "WAN-HOST";
+    adv.unique_id = "wan-uid-9";
+    adv.local_ip = "192.168.68.56";
+    adv.target_connect_ip = "127.0.0.1";
+    adv.http_port = http_srv.Port();
+    adv.https_port = 47984;
+    adv.rtsp_port = 48010;
+    adv.rom_port = rom_srv->Port();
+    adv.auto_pair_lan = true;
+    host_bridge.Start(adv, {}, false, 0);
+    const double s0 = pal::NowSeconds();
+    while (host_bridge.SiblingPort() == 0 && pal::NowSeconds() - s0 < 2.0) {
+        pal::SleepMs(5);
+    }
+    REQUIRE(host_bridge.SiblingPort() != 0);
+
+    // 1. Client with WRONG wan_token must be rejected by ParentLanBridge.
+    streaming::ReverseHostBridge bad_client(0, 0, 0);
+    REQUIRE(bad_client.Start().ok);
+    bad_client.RegisterWanHostForTest(pal::net::Address::Loopback(host_bridge.SiblingPort()), bad_token);
+    pal::SleepMs(350);
+    CHECK_FALSE(bad_client.ResolveByKey("wan-uid-9", {}, {}).active);
+    CHECK_FALSE(host_bridge.HasAnyWanClient());
+    bad_client.Stop();
+
+    // 2. Client with VALID wan_token completes WAN UDP bridge and proxies HTTP while omitting rom_port.
+    streaming::ReverseHostBridge good_client(0, 0, 0);
+    REQUIRE(good_client.Start().ok);
+    good_client.RegisterWanHostForTest(pal::net::Address::Loopback(host_bridge.SiblingPort()), good_token);
+    host_bridge.RegisterWanPunchTargetForTest("127.0.0.1", good_client.SiblingPort(), good_token);
+
+    streaming::BridgedHostEndpoint ep;
+    const double t0 = pal::NowSeconds();
+    while (pal::NowSeconds() - t0 < 3.0) {
+        ep = good_client.ResolveByKey("wan-uid-9", {}, {});
+        if (ep.active) {
+            break;
+        }
+        pal::SleepMs(10);
+    }
+    REQUIRE(ep.active);
+    CHECK(ep.is_wan);
+    CHECK(ep.rom_port == 0);
+    CHECK(host_bridge.HasAnyWanClient());
+    CHECK(host_bridge.HasBridgedWanClientIp("127.0.0.1"));
+
+    const pal::HttpResponse resp = pal::artemis::PlainHttpGet(
+        std::format("http://{}:{}/serverinfo?uniqueid=0123456789abcdef&uuid=3333", ep.address, ep.http_port), 5);
+    REQUIRE(resp.ok());
+    const auto info = streaming::ParseServerInfoXml(resp.body);
+    REQUIRE(info.ok());
+    CHECK(info.value().hostname == "WAN-HOST");
+    CHECK(info.value().unique_id == "wan-uid-9");
+
+    host_bridge.Stop();
+    good_client.Stop();
+    http_srv.Stop();
+}
 #endif

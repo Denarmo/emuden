@@ -125,4 +125,7 @@ std::vector<Interface> LocalInterfaces();
 /// `192.168.1.0/24`) detected via TTL-limited probes outside local interface subnets.
 std::vector<std::uint32_t> DetectParentLanSlash24s();
 
+/// Resolves a numeric IPv4 literal or DNS hostname to an IPv4 address in host byte order.
+std::optional<std::uint32_t> ResolveIpv4(std::string_view host);
+
 } // namespace den::pal::net

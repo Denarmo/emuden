@@ -84,6 +84,11 @@ struct LocalHostSummary {
     int lan_roms = 0;
     bool pending_pair = false;
     std::string pending_client;
+    bool wan_enabled = false;
+    bool wan_gdrive_ready = false;
+    bool wan_published = false;
+    std::string wan_nat_type;
+    std::string wan_error;
 };
 
 LocalHostSummary ParseLocalHostStatus(std::string_view json_text) {
@@ -112,6 +117,13 @@ LocalHostSummary ParseLocalHostStatus(std::string_view json_text) {
     if (const JsonValue* p = parsed->Find("pending_pair"); p && p->kind == JsonValue::Kind::Object) {
         s.pending_pair = bval(*p, "active");
         s.pending_client = p->String("client_address");
+    }
+    if (const JsonValue* w = parsed->Find("internet_streaming"); w && w->kind == JsonValue::Kind::Object) {
+        s.wan_enabled = bval(*w, "enabled");
+        s.wan_gdrive_ready = bval(*w, "gdrive_ready");
+        s.wan_published = bval(*w, "published");
+        s.wan_nat_type = w->String("nat_type");
+        s.wan_error = w->String("last_error");
     }
     return s;
 }
@@ -153,7 +165,11 @@ void BumpUiRevision() {
 
 void StartDiscoverJob() {
     auto found = std::make_shared<std::vector<streaming::DiscoveredHost>>();
-    Svc().stage->Toast("Scanning LAN for EmuDEN Host, Apollo & Sunshine PCs...", 2.0f);
+    streaming::ReverseHostBridge::Global().TriggerWanDiscovery();
+    const bool has_gdrive = streaming::ReverseHostBridge::Global().IsGoogleDriveReady();
+    Svc().stage->Toast(has_gdrive ? "Scanning local network and Google Drive for streaming PCs..."
+                                  : "Scanning LAN for EmuDEN Host, Apollo & Sunshine PCs...",
+                       2.0f);
     Svc().jobs->Run(
         "artemis.discover",
         [found](Job&) {
@@ -166,10 +182,12 @@ void StartDiscoverJob() {
                 UiState().discovered = *found;
                 ++UiState().revision;
             }
-            if (found->empty()) {
-                Svc().stage->Toast("No PCs found on LAN. Use Add PC by IP address.", 3.0f);
+            const auto bridged = streaming::ReverseHostBridge::Global().ListDiscoveredHosts();
+            const std::size_t total = found->size() + bridged.size();
+            if (total == 0) {
+                Svc().stage->Toast("No PCs found yet. Use Add PC by IP or sign in to Google Drive.", 3.0f);
             } else {
-                Svc().stage->Toast(std::format("Found {} streaming PC(s) on LAN.", found->size()), 2.5f);
+                Svc().stage->Toast(std::format("Found {} streaming PC(s).", total), 2.5f);
             }
             RebuildTop();
         });
@@ -325,7 +343,7 @@ public:
         std::vector<ui::RowSpec> top_rows;
         top_rows.push_back(ActionRow(
             "artemis.discover", Tr("artemis.discover_lan"), StartDiscoverJob,
-            "Looks for EmuDEN Host, Apollo, Sunshine, and GeForce PCs on your network"));
+            "Looks for streaming PCs on your local network and via Google Drive"));
         top_rows.push_back(ActionRow(
             "artemis.add_ip", Tr("artemis.add_ip"),
             [] {
@@ -407,6 +425,31 @@ public:
                     return std::format("{} Steam game{} · {} LAN ROM{}", sg, sg == 1 ? "" : "s", lr,
                                        lr == 1 ? "" : "s");
                 }));
+
+            if (hs.running) {
+                std::string wan_val = "Off";
+                std::string wan_desc = "Uses your Google Drive sync account so other devices can stream away from home.";
+                if (hs.wan_enabled) {
+                    if (hs.wan_published) {
+                        wan_val = hs.wan_nat_type.empty() || hs.wan_nat_type == "unknown"
+                                      ? "Ready (Google Drive)"
+                                      : std::format("Ready (Google Drive · {})", hs.wan_nat_type);
+                    } else if (hs.wan_gdrive_ready) {
+                        wan_val = "Connecting...";
+                        if (!hs.wan_error.empty()) {
+                            wan_desc = hs.wan_error;
+                        }
+                    } else {
+                        wan_val = "Sign in to Google Drive";
+                        wan_desc = "Sign in to Google Drive under Settings > Sync to connect over the internet.";
+                    }
+                }
+                ui::RowSpec wan_row = ValueRow(
+                    "artemis.local_host.internet", "Internet Streaming", [wan_val] { return wan_val; },
+                    [] { RefreshLocalHostStatusJob(); });
+                wan_row.description = wan_desc;
+                host_rows.push_back(std::move(wan_row));
+            }
 
             if (hs.pending_pair) {
                 const std::filesystem::path dir = Svc().data_dir;
@@ -512,6 +555,23 @@ public:
             }
             AddRows(list, std::move(host_rows));
         }
+#else
+        {
+            const bool gd_ready = streaming::ReverseHostBridge::Global().IsGoogleDriveReady();
+            std::vector<ui::RowSpec> wan_rows;
+            ui::RowSpec wan_row = ValueRow(
+                "artemis.internet_status", "Internet Streaming",
+                [gd_ready] { return std::string(gd_ready ? "Ready (Google Drive)" : "Sign in to Google Drive"); },
+                [] {
+                    streaming::ReverseHostBridge::Global().TriggerWanDiscovery();
+                    Svc().stage->Toast("Checking Google Drive for online PCs...", 2.0f);
+                });
+            wan_row.description = gd_ready
+                                      ? "Uses your Google Drive sync account to connect to your PC away from home."
+                                      : "Sign in to Google Drive under Settings > Sync to stream away from home.";
+            wan_rows.push_back(std::move(wan_row));
+            AddRows(list, std::move(wan_rows));
+        }
 #endif
 
         const std::vector<streaming::HostProfile> hosts = artemis::LoadSavedHosts();
@@ -537,7 +597,11 @@ public:
                                            [] { return std::string("Use Discover or Add PC above"); }));
         } else {
             for (const streaming::HostProfile& host : paired_hosts) {
+                const streaming::BridgedHostEndpoint b_ep = streaming::ResolveHostForBridge(host);
                 std::string status = host.address;
+                if (b_ep.active && b_ep.is_wan) {
+                    status += " · Internet";
+                }
                 if (host.last_rtt_ms > 0.0) {
                     status += std::format(" · {:.1f} ms", host.last_rtt_ms);
                 }
@@ -635,6 +699,9 @@ public:
             std::vector<ui::RowSpec> disc_rows;
             for (const streaming::DiscoveredHost& d : discovered) {
                 std::string tag = d.address;
+                if (d.is_wan) {
+                    tag += " · Internet (Google Drive)";
+                }
                 if (d.is_emuden_host) {
                     tag += " · EmuDEN Host";
                 } else if (d.is_apollo) {
@@ -646,9 +713,11 @@ public:
                         StartPairAndAddHost(d.address, d.name, d.http_port, d.https_port, d.rom_port,
                                             d.is_emuden_host, d.auto_pair_lan);
                     });
-                row.description = (d.auto_pair_lan || d.is_emuden_host)
-                                      ? "Select to pair on this network (no PIN required) and add its tab"
-                                      : "Select to pair with a 4-digit PIN and add its tab";
+                row.description = d.is_wan
+                                      ? "Select to pair over the internet via your Google Drive account"
+                                      : ((d.auto_pair_lan || d.is_emuden_host)
+                                             ? "Select to pair on this network (no PIN required) and add its tab"
+                                             : "Select to pair with a 4-digit PIN and add its tab");
                 disc_rows.push_back(std::move(row));
             }
             AddRows(list, std::move(disc_rows));
@@ -707,6 +776,7 @@ DEN_REGISTER_SCREEN("artemis", ArtemisScreen);
 DEN_REGISTER_RAIL(45, "PC Streaming", "artemis");
 DEN_REGISTRAR([](Registry& r) {
     r.AddStartup([] {
+        streaming::ReverseHostBridge::Global().ConfigureGoogleDrive(Svc().data_dir);
         (void)streaming::ReverseHostBridge::Global().Start();
         streaming::ReverseHostBridge::Global().SetOnChange([] { BumpUiRevision(); });
     });

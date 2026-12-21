@@ -26,6 +26,7 @@
 #include "den/streaming/frame_pacer.h"
 #include "den/streaming/network_quality.h"
 #include "den/streaming/reverse_bridge.h"
+#include "den/streaming/stun.h"
 
 namespace den::streaming {
 
@@ -1127,6 +1128,27 @@ void StreamSession::RequestIdrFrame() {
     idr_requested_.store(true, std::memory_order_release);
 }
 
+void ParseRtspPunchEndpoint(const RtspResponse& resp,
+                            std::string_view fallback_ip,
+                            std::uint16_t fallback_port,
+                            std::string& out_ip,
+                            std::uint16_t& out_port) {
+    out_ip = std::string(fallback_ip);
+    out_port = fallback_port;
+    if (const auto it = resp.headers.find("x-emuden-host-ip"); it != resp.headers.end()) {
+        const std::string ip = Trim(it->second);
+        if (!ip.empty() && pal::net::Address::Parse(ip)) {
+            out_ip = ip;
+        }
+    }
+    if (const auto it = resp.headers.find("x-emuden-host-port"); it != resp.headers.end()) {
+        const int p = std::atoi(it->second.c_str());
+        if (p > 0 && p <= 65535) {
+            out_port = static_cast<std::uint16_t>(p);
+        }
+    }
+}
+
 void StreamSession::SetStatus(StreamState state, std::string status_text, std::string error) {
     std::lock_guard lock(state_mu_);
     stats_.state = state;
@@ -1162,7 +1184,15 @@ void StreamSession::RunSession(StreamSessionConfig config) {
     BridgedHostEndpoint bridge_ep = ResolveHostForBridge(host);
     ServerInfo info{};
     const double t_serverinfo = pal::NowSeconds();
-    if (auto si = FetchServerInfo(host, id->unique_id)) {
+    auto si = FetchServerInfo(host, id->unique_id);
+    if (!si && !bridge_ep.active && !stop_requested_.load() && ReverseHostBridge::Global().IsGoogleDriveReady()) {
+        SetStatus(StreamState::Connecting, "Connecting to " + config.host.name + " via Google Drive...");
+        bridge_ep = ReverseHostBridge::Global().ConnectHostViaWan(host, 9000);
+        if (bridge_ep.active && !stop_requested_.load()) {
+            si = FetchServerInfo(host, id->unique_id);
+        }
+    }
+    if (si) {
         info = *si;
         if (!info.unique_id.empty()) {
             host.unique_id = info.unique_id;
@@ -1176,9 +1206,9 @@ void StreamSession::RunSession(StreamSessionConfig config) {
         host.supports_apollo_virtual_display =
             host.supports_apollo_virtual_display || info.supports_apollo_virtual_display;
         host.is_emuden_host = host.is_emuden_host || info.is_emuden_host;
-        log::Info("artemis", "/serverinfo completed in {:.1f} ms (https_port={}, vd={}, currentgame={}, bridged={})",
+        log::Info("artemis", "/serverinfo completed in {:.1f} ms (https_port={}, vd={}, currentgame={}, bridged={}, wan={})",
                   (pal::NowSeconds() - t_serverinfo) * 1000.0, host.https_port,
-                  host.supports_apollo_virtual_display, info.current_game_id, bridge_ep.active);
+                  host.supports_apollo_virtual_display, info.current_game_id, bridge_ep.active, bridge_ep.is_wan);
     } else {
         log::Warn("artemis", "/serverinfo failed in {:.1f} ms (continuing with saved host): {}",
                   (pal::NowSeconds() - t_serverinfo) * 1000.0, si.error());
@@ -1218,6 +1248,15 @@ void StreamSession::RunSession(StreamSessionConfig config) {
     if (bridge_ep.active && bridge_ep.rtt_ms > 0.0) {
         metrics.min_rtt_ms = std::max(metrics.min_rtt_ms, bridge_ep.rtt_ms);
         metrics.avg_rtt_ms = std::max(metrics.avg_rtt_ms, bridge_ep.rtt_ms);
+    }
+    if (bridge_ep.active && bridge_ep.is_wan) {
+        metrics.is_lan = false;
+        const double rtt_s = std::max(0.010, metrics.avg_rtt_ms / 1000.0);
+        const double wan_est = std::clamp(0.8 / rtt_s, 6.0, 50.0);
+        metrics.estimated_mbps = std::min(metrics.estimated_mbps, wan_est);
+        if (keepalive_timeout_s_.load(std::memory_order_acquire) < 10.0) {
+            keepalive_timeout_s_.store(10.0, std::memory_order_release);
+        }
     }
     StreamSettings settings = config.settings;
     if (settings.codec == Codec::DenWave && !host.is_emuden_host) {
@@ -1315,16 +1354,19 @@ void StreamSession::RunSession(StreamSessionConfig config) {
         rtsp_ep.host = host.address;
     }
 
-    const bool bridged_punch = bridge_ep.active && !bridge_ep.client_lan_ip.empty();
+    const bool bridged_punch = bridge_ep.active && (!bridge_ep.client_lan_ip.empty() || bridge_ep.is_wan);
     std::unique_ptr<pal::net::UdpSocket> pre_audio_sock;
     std::unique_ptr<pal::net::UdpSocket> pre_video_sock;
     std::unique_ptr<pal::net::UdpSocket> pre_control_sock;
+    StunMappedAddress audio_ext{};
+    StunMappedAddress video_ext{};
+    StunMappedAddress ctrl_ext{};
     if (bridged_punch) {
         auto a_res = pal::net::OpenUdp(0, false);
         auto v_res = pal::net::OpenUdp(0, false);
         auto c_res = pal::net::OpenUdp(0, false);
         if (!a_res || !v_res || !c_res) {
-            return fail("[UDP] Could not pre-bind client UDP sockets for cross-router NAT punch.");
+            return fail("[UDP] Could not pre-bind client UDP sockets for NAT punch.");
         }
         pre_audio_sock = a_res.take();
         pre_video_sock = v_res.take();
@@ -1332,6 +1374,35 @@ void StreamSession::RunSession(StreamSessionConfig config) {
         pre_video_sock->SetReceiveBufferSize(4 * 1024 * 1024);
         pre_audio_sock->SetReceiveBufferSize(512 * 1024);
         pre_control_sock->SetReceiveBufferSize(512 * 1024);
+
+        // Over the internet, routers rewrite ephemeral UDP source ports: discover each media
+        // socket's actual STUN-mapped external IP:port in parallel before RTSP SETUP.
+        if (bridge_ep.is_wan) {
+            const auto stun_servers = ResolveStunServerAddresses();
+            if (!stun_servers.empty()) {
+                std::thread t_a([&] {
+                    if (const auto r = ProbeStunOnUdpSocket(*pre_audio_sock, 450, stun_servers); r.ok) {
+                        audio_ext = r.mapped;
+                    }
+                });
+                std::thread t_v([&] {
+                    if (const auto r = ProbeStunOnUdpSocket(*pre_video_sock, 450, stun_servers); r.ok) {
+                        video_ext = r.mapped;
+                    }
+                });
+                std::thread t_c([&] {
+                    if (const auto r = ProbeStunOnUdpSocket(*pre_control_sock, 450, stun_servers); r.ok) {
+                        ctrl_ext = r.mapped;
+                    }
+                });
+                t_a.join();
+                t_v.join();
+                t_c.join();
+                log::Info("artemis", "[WanMedia] Client STUN media ports: audio={}:{}, video={}:{}, ctrl={}:{}",
+                          audio_ext.ip_string, audio_ext.port, video_ext.ip_string, video_ext.port,
+                          ctrl_ext.ip_string, ctrl_ext.port);
+            }
+        }
     }
 
     const std::string base_rtsp = std::format("rtsp://{}:{}", rtsp_ep.host, rtsp_ep.port);
@@ -1366,7 +1437,8 @@ void StreamSession::RunSession(StreamSessionConfig config) {
     }
 
     auto make_setup_headers = [&](std::string_view session_id, std::uint16_t fallback_port,
-                                  const std::unique_ptr<pal::net::UdpSocket>& pre_sock) {
+                                  const std::unique_ptr<pal::net::UdpSocket>& pre_sock,
+                                  const StunMappedAddress& ext) {
         const std::uint16_t local_p = pre_sock ? pre_sock->Port() : fallback_port;
         std::vector<std::pair<std::string, std::string>> h;
         if (!session_id.empty()) {
@@ -1374,14 +1446,18 @@ void StreamSession::RunSession(StreamSessionConfig config) {
         }
         h.emplace_back("Transport", std::format("unicast;X-GS-ClientPort={}-{}", local_p, local_p + 1));
         if (bridged_punch && pre_sock) {
-            h.emplace_back("X-EmuDEN-Client-IP", bridge_ep.client_lan_ip);
-            h.emplace_back("X-EmuDEN-Client-Port", std::to_string(local_p));
+            const std::string adv_ip = !ext.ip_string.empty() ? ext.ip_string : bridge_ep.client_lan_ip;
+            const std::uint16_t adv_port = ext.port != 0 ? ext.port : local_p;
+            if (!adv_ip.empty()) {
+                h.emplace_back("X-EmuDEN-Client-IP", adv_ip);
+            }
+            h.emplace_back("X-EmuDEN-Client-Port", std::to_string(adv_port));
         }
         return h;
     };
 
     auto setup_audio = rtsp_step("RTSP SETUP audio", "SETUP", base_rtsp + "/streamid=audio/0/0",
-                                 make_setup_headers({}, 50000, pre_audio_sock));
+                                 make_setup_headers({}, 50000, pre_audio_sock, audio_ext));
     if (!setup_audio) {
         return fail(setup_audio.error());
     }
@@ -1394,7 +1470,7 @@ void StreamSession::RunSession(StreamSessionConfig config) {
                                        : "";
 
     auto setup_video = rtsp_step("RTSP SETUP video", "SETUP", base_rtsp + "/streamid=video/0/0",
-                                 make_setup_headers(rtsp_session, 50002, pre_video_sock));
+                                 make_setup_headers(rtsp_session, 50002, pre_video_sock, video_ext));
     if (!setup_video) {
         return fail(setup_video.error());
     }
@@ -1405,7 +1481,7 @@ void StreamSession::RunSession(StreamSessionConfig config) {
                                        : "";
 
     auto setup_ctrl = rtsp_step("RTSP SETUP control", "SETUP", base_rtsp + "/streamid=control/13/0",
-                                make_setup_headers(rtsp_session, 50004, pre_control_sock));
+                                make_setup_headers(rtsp_session, 50004, pre_control_sock, ctrl_ext));
     if (!setup_ctrl) {
         return fail(setup_ctrl.error());
     }
@@ -1433,18 +1509,31 @@ void StreamSession::RunSession(StreamSessionConfig config) {
     }
 
     // 5. Spawn Control, Video, and Audio threads.
-    const std::string sibling_punch_ip = bridge_ep.sibling_nat ? bridge_ep.host_punch_ip : std::string();
+    const std::string base_punch_ip =
+        (bridge_ep.sibling_nat || bridge_ep.is_wan) ? bridge_ep.host_punch_ip : std::string();
+    std::string ctrl_punch_ip, video_punch_ip, audio_punch_ip;
+    std::uint16_t ctrl_punch_port = control_port;
+    std::uint16_t video_punch_port = video_port;
+    std::uint16_t audio_punch_port = audio_port;
+    ParseRtspPunchEndpoint(*setup_ctrl, base_punch_ip, control_port, ctrl_punch_ip, ctrl_punch_port);
+    ParseRtspPunchEndpoint(*setup_video, base_punch_ip, video_port, video_punch_ip, video_punch_port);
+    ParseRtspPunchEndpoint(*setup_audio, base_punch_ip, audio_port, audio_punch_ip, audio_punch_port);
+
     SetStatus(StreamState::Connecting, "Connecting A/V & control channels...");
-    log::Info("artemis", "Starting A/V & control channels (ctrl={}, video={}, audio={}, punch={}, sibling='{}')",
-              control_port, video_port, audio_port, bridged_punch, sibling_punch_ip);
+    log::Info("artemis",
+              "Starting A/V & control channels (ctrl={}->{}:{}, video={}->{}:{}, audio={}->{}:{}, punch={}, wan={})",
+              control_port, ctrl_punch_ip, ctrl_punch_port, video_port, video_punch_ip, video_punch_port,
+              audio_port, audio_punch_ip, audio_punch_port, bridged_punch, bridge_ep.is_wan);
     control_thread_ = std::thread(&StreamSession::ControlLoop, this, rtsp_ep.host, control_port,
-                                  connect_data, ri_key, std::move(pre_control_sock), bridged_punch, sibling_punch_ip);
+                                  connect_data, ri_key, std::move(pre_control_sock), bridged_punch,
+                                  ctrl_punch_ip, ctrl_punch_port);
     video_decode_thread_ = std::thread(&StreamSession::VideoDecodeLoop, this, profile);
     video_thread_ = std::thread(&StreamSession::VideoLoop, this, rtsp_ep.host, video_port,
-                                video_ping, profile, std::move(pre_video_sock), bridged_punch, sibling_punch_ip);
+                                video_ping, profile, std::move(pre_video_sock), bridged_punch,
+                                video_punch_ip, video_punch_port);
     audio_thread_ = std::thread(&StreamSession::AudioLoop, this, rtsp_ep.host, audio_port,
                                 audio_ping, profile.audio_channels, std::move(pre_audio_sock), bridged_punch,
-                                sibling_punch_ip);
+                                audio_punch_ip, audio_punch_port);
 }
 
 void StreamSession::ControlLoop(std::string host_address,
@@ -1453,7 +1542,8 @@ void StreamSession::ControlLoop(std::string host_address,
                                 std::array<std::uint8_t, 16> ri_key,
                                 std::unique_ptr<pal::net::UdpSocket> prebound_sock,
                                 bool bridged_udp_punch,
-                                std::string punch_target_ip) {
+                                std::string punch_target_ip,
+                                std::uint16_t punch_target_port) {
     const auto dst = pal::net::Address::Parse(host_address);
     if (!dst) {
         const std::string err = "[ENet control] Invalid control host IP: " + host_address;
@@ -1466,7 +1556,7 @@ void StreamSession::ControlLoop(std::string host_address,
     std::optional<pal::net::Address> sibling_punch_dst;
     if (bridged_udp_punch && !punch_target_ip.empty()) {
         if (auto p = pal::net::Address::Parse(punch_target_ip)) {
-            sibling_punch_dst = pal::net::Address{p->ip, control_port};
+            sibling_punch_dst = pal::net::Address{p->ip, punch_target_port != 0 ? punch_target_port : control_port};
         }
     }
     std::unique_ptr<pal::net::UdpSocket> sock = std::move(prebound_sock);
@@ -1783,7 +1873,8 @@ void StreamSession::VideoLoop(std::string host_address,
                               ResolvedStreamProfile profile,
                               std::unique_ptr<pal::net::UdpSocket> prebound_sock,
                               bool bridged_udp_punch,
-                              std::string punch_target_ip) {
+                              std::string punch_target_ip,
+                              std::uint16_t punch_target_port) {
     const auto dst = pal::net::Address::Parse(host_address);
     if (!dst) {
         const std::string err = "[Video] Invalid video host IP: " + host_address;
@@ -1797,7 +1888,7 @@ void StreamSession::VideoLoop(std::string host_address,
     std::optional<pal::net::Address> sibling_punch_dst;
     if (bridged_udp_punch && !punch_target_ip.empty()) {
         if (auto p = pal::net::Address::Parse(punch_target_ip)) {
-            sibling_punch_dst = pal::net::Address{p->ip, video_port};
+            sibling_punch_dst = pal::net::Address{p->ip, punch_target_port != 0 ? punch_target_port : video_port};
         }
     }
     std::unique_ptr<pal::net::UdpSocket> sock = std::move(prebound_sock);
@@ -2083,7 +2174,8 @@ void StreamSession::AudioLoop(std::string host_address,
                               int channels,
                               std::unique_ptr<pal::net::UdpSocket> prebound_sock,
                               bool bridged_udp_punch,
-                              std::string punch_target_ip) {
+                              std::string punch_target_ip,
+                              std::uint16_t punch_target_port) {
     const auto dst = pal::net::Address::Parse(host_address);
     if (!dst) {
         return;
@@ -2093,7 +2185,7 @@ void StreamSession::AudioLoop(std::string host_address,
     std::optional<pal::net::Address> sibling_punch_dst;
     if (bridged_udp_punch && !punch_target_ip.empty()) {
         if (auto p = pal::net::Address::Parse(punch_target_ip)) {
-            sibling_punch_dst = pal::net::Address{p->ip, audio_port};
+            sibling_punch_dst = pal::net::Address{p->ip, punch_target_port != 0 ? punch_target_port : audio_port};
         }
     }
     std::unique_ptr<pal::net::UdpSocket> sock = std::move(prebound_sock);

@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -88,13 +89,14 @@ bool IsPrivateOrLoopbackIpv4(std::uint32_t ip_host_order);
 struct BridgedHostEndpoint {
     bool active = false;
     bool sibling_nat = false;
+    bool is_wan = false;
     std::string address; // "127.0.0.1" when active
     std::uint16_t http_port = 0;
     std::uint16_t https_port = 0;
     std::uint16_t rtsp_port = 0;
     std::uint16_t rom_port = 0;
-    std::string client_lan_ip; // Client's observed parent-LAN IPv4 for host UDP NAT punch
-    std::string host_punch_ip; // Host's observed parent-LAN IPv4 for symmetric sibling-NAT punch
+    std::string client_lan_ip; // Client's observed parent-LAN or WAN IPv4 for host UDP NAT punch
+    std::string host_punch_ip; // Host's observed parent-LAN or WAN IPv4 for symmetric NAT punch
     double rtt_ms = -1.0;
 };
 
@@ -128,8 +130,24 @@ public:
         return active_sibling_port_.load(std::memory_order_acquire);
     }
 
+    /// Configures Google Drive internet rendezvous using `data_dir` (same account as `emuden.sync.gdrive`).
+    void ConfigureGoogleDrive(std::filesystem::path data_dir);
+
+    /// Wakes the background Google Drive WAN discovery loop immediately.
+    void TriggerWanDiscovery();
+
+    /// Actively attempts to discover, knock, and punch a WAN bridge to `host` via Google Drive,
+    /// blocking up to `timeout_ms` (run on a worker thread / Job).
+    BridgedHostEndpoint ConnectHostViaWan(const HostProfile& host, int timeout_ms = 8000);
+
+    /// True if `emuden.sync.gdrive` credentials are present locally for internet streaming.
+    bool IsGoogleDriveReady() const;
+
     /// Sends one sibling-NAT punch probe directly to `target` (used by unit tests).
     void TriggerSiblingProbeToForTest(const pal::net::Address& target);
+
+    /// Registers an authorized WAN target + token and sends WAN punches to `target` (used by tests).
+    void RegisterWanHostForTest(const pal::net::Address& target, std::string wan_token);
 
     /// Host entries discovered via the reverse bridge (pointing at local `127.0.0.1` ports).
     std::vector<DiscoveredHost> ListDiscoveredHosts() const;

@@ -106,7 +106,7 @@ public:
     VideoCapturePipeline(const VideoCapturePipeline&) = delete;
     VideoCapturePipeline& operator=(const VideoCapturePipeline&) = delete;
 
-    Status ReservePort(std::uint16_t bind_port = 0, std::string_view client_ip = {});
+    Status ReservePort(std::uint16_t bind_port = 0, std::string_view client_ip = {}, bool probe_stun = false);
     Status Start(const VideoStreamParams& params);
     void Stop();
 
@@ -119,6 +119,10 @@ public:
     std::uint16_t BoundPort() const {
         return bound_port_.load();
     }
+    std::string ExternalIp() const;
+    std::uint16_t ExternalPort() const {
+        return external_port_.load();
+    }
     bool Running() const {
         return running_.load();
     }
@@ -129,6 +133,7 @@ private:
     std::unique_ptr<Impl> impl_;
     std::atomic<bool> running_{false};
     std::atomic<std::uint16_t> bound_port_{0};
+    std::atomic<std::uint16_t> external_port_{0};
 };
 
 } // namespace den::host

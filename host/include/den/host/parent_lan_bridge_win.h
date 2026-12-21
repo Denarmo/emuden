@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -17,7 +18,14 @@
 #include <string_view>
 #include <vector>
 
+#include "den/streaming/stun.h"
+
 namespace den::host {
+
+/// Probes STUN directly on an already-bound Windows UDP `SOCKET` handle (cast to `std::uintptr_t`)
+/// before a receive loop starts on it.
+std::optional<streaming::StunProbeResult> ProbeStunOnWinSocket(std::uintptr_t raw_socket,
+                                                               int timeout_ms = 400);
 
 struct Ipv4Subnet {
     std::uint32_t network = 0; // host order (masked with `mask`)
@@ -58,6 +66,19 @@ struct BridgedClientStatus {
     std::string client_ip;
     std::uint16_t bridge_port = 0;
     bool connected = false;
+    bool is_wan = false;
+};
+
+struct WanRendezvousStatus {
+    bool enabled = false;
+    bool gdrive_ready = false;
+    bool published = false;
+    std::string wan_ip;
+    std::uint16_t wan_port = 0;
+    std::uint16_t wan_port_upnp = 0;
+    std::string nat_type = "unknown";
+    int wan_clients = 0;
+    std::string last_error;
 };
 
 class ParentLanBridge {
@@ -68,7 +89,11 @@ public:
     ParentLanBridge(const ParentLanBridge&) = delete;
     ParentLanBridge& operator=(const ParentLanBridge&) = delete;
 
-    /// Starts parent-LAN discovery & outbound reverse-bridge workers.
+    /// Configures Google Drive internet rendezvous using the same `emuden.sync.gdrive` account
+    /// stored under `user_data_dir`. Call before `Start()`.
+    void ConfigureInternetRendezvous(std::filesystem::path user_data_dir, bool enabled = true);
+
+    /// Starts parent-LAN discovery, sibling-NAT UDP hole-punching, and Google Drive WAN workers.
     void Start(ParentBridgeHostAdvertisement adv,
                std::vector<std::string> extra_parent_subnets = {},
                bool enable_scanner = true,
@@ -84,10 +109,17 @@ public:
     /// Sends one sibling-NAT host punch packet to `client_ip:port` (used in tests).
     void SendSiblingPunchToForTest(std::string client_ip, std::uint16_t port);
 
+    /// Configures a deterministic WAN punch token and enqueues an outbound WAN punch (for tests).
+    void SetActiveWanTokenForTest(std::string wan_token);
+    void RegisterWanPunchTargetForTest(std::string client_ip, std::uint16_t port, std::string wan_token);
+
     std::uint16_t SiblingPort() const;
     std::vector<std::string> ParentSubnets() const;
     std::vector<BridgedClientStatus> BridgedClients() const;
     bool HasBridgedClientIp(std::string_view ip) const;
+    bool HasBridgedWanClientIp(std::string_view ip) const;
+    bool HasAnyWanClient() const;
+    WanRendezvousStatus WanStatus() const;
 
 private:
     struct Impl;

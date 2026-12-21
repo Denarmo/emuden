@@ -28,7 +28,9 @@
 #include "den/base/log.h"
 #include "den/platform/net.h"
 #include "den/platform/pal.h"
+#include "den/streaming/gdrive_rendezvous.h"
 #include "den/streaming/reverse_bridge.h"
+#include "den/streaming/stun.h"
 #include "den/streaming/udp_reliable.h"
 
 namespace den::host {
@@ -79,7 +81,9 @@ bool WouldBlockError(int err) {
 
 std::string BuildHostAnnouncementJson(const ParentBridgeHostAdvertisement& a,
                                       std::uint32_t session_id = 0,
-                                      std::string_view client_observed_ip = {}) {
+                                      std::string_view client_observed_ip = {},
+                                      bool is_wan = false,
+                                      std::string_view wan_token = {}) {
     JsonValue obj = JsonObject({
         {"host_name", JsonString(a.host_name)},
         {"unique_id", JsonString(a.unique_id)},
@@ -87,11 +91,12 @@ std::string BuildHostAnnouncementJson(const ParentBridgeHostAdvertisement& a,
         {"http_port", JsonNumber(a.http_port)},
         {"https_port", JsonNumber(a.https_port)},
         {"rtsp_port", JsonNumber(a.rtsp_port)},
-        {"rom_port", JsonNumber(a.rom_port)},
+        {"rom_port", JsonNumber(is_wan ? 0 : a.rom_port)},
         {"is_emuden_host", JsonBool(true)},
         {"is_apollo", JsonBool(true)},
         {"virtual_display_ready", JsonBool(a.virtual_display_ready)},
         {"auto_pair_lan", JsonBool(a.auto_pair_lan)},
+        {"is_wan", JsonBool(is_wan)},
     });
     if (session_id != 0) {
         obj.members.emplace_back("session_id", JsonNumber(static_cast<double>(session_id)));
@@ -99,7 +104,146 @@ std::string BuildHostAnnouncementJson(const ParentBridgeHostAdvertisement& a,
     if (!client_observed_ip.empty()) {
         obj.members.emplace_back("client_observed_ip", JsonString(std::string(client_observed_ip)));
     }
+    if (!wan_token.empty()) {
+        obj.members.emplace_back("wan_token", JsonString(std::string(wan_token)));
+    }
     return WriteJson(obj);
+}
+
+// Lightweight best-effort UPnP IGD UDP port mapping (fails fast & silently if unsupported).
+bool TryUpnpAddUdpMapping(const std::string& local_ip,
+                          std::uint16_t internal_port,
+                          std::uint16_t external_port) {
+    if (local_ip.empty() || local_ip == "127.0.0.1" || internal_port == 0 || external_port == 0) {
+        return false;
+    }
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == INVALID_SOCKET) {
+        return false;
+    }
+    struct Closer {
+        SOCKET fd;
+        ~Closer() { closesocket(fd); }
+    } closer{s};
+    DWORD rcv_tmo = 650;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_tmo), sizeof(rcv_tmo));
+
+    static constexpr const char* kSearch =
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        "MAN: \"ssdp:discover\"\r\n"
+        "MX: 1\r\n"
+        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(1900);
+    inet_pton(AF_INET, "239.255.255.250", &dst.sin_addr);
+    sendto(s, kSearch, static_cast<int>(std::strlen(kSearch)), 0,
+           reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+
+    std::string location;
+    std::array<char, 2048> buf{};
+    for (int tries = 0; tries < 4 && location.empty(); ++tries) {
+        sockaddr_in from{};
+        int flen = sizeof(from);
+        const int n = recvfrom(s, buf.data(), static_cast<int>(buf.size() - 1), 0,
+                               reinterpret_cast<sockaddr*>(&from), &flen);
+        if (n <= 0) {
+            break;
+        }
+        buf[static_cast<std::size_t>(n)] = '\0';
+        const std::string_view resp(buf.data(), static_cast<std::size_t>(n));
+        std::size_t pos = 0;
+        while (pos < resp.size()) {
+            const std::size_t eol = resp.find('\n', pos);
+            const std::string_view line = resp.substr(pos, eol == std::string_view::npos ? resp.size() - pos : eol - pos);
+            if (line.size() > 9 && ToLower(line.substr(0, 9)) == "location:") {
+                location = Trim(line.substr(9));
+                break;
+            }
+            if (eol == std::string_view::npos) {
+                break;
+            }
+            pos = eol + 1;
+        }
+    }
+    if (location.empty() || (!location.starts_with("http://") && !location.starts_with("https://"))) {
+        return false;
+    }
+
+    pal::HttpRequest desc_req;
+    desc_req.url = location;
+    desc_req.timeout_seconds = 2;
+    const pal::HttpResponse desc = pal::HttpGet(desc_req);
+    if (!desc.ok() || desc.body.empty()) {
+        return false;
+    }
+
+    std::string service_type;
+    std::string control_path;
+    for (const char* st : {"urn:schemas-upnp-org:service:WANIPConnection:1",
+                           "urn:schemas-upnp-org:service:WANIPConnection:2",
+                           "urn:schemas-upnp-org:service:WANPPPConnection:1"}) {
+        const std::size_t st_pos = desc.body.find(st);
+        if (st_pos == std::string::npos) {
+            continue;
+        }
+        const std::size_t end_svc = desc.body.find("</service>", st_pos);
+        const std::string_view block = desc.body.substr(
+            st_pos, end_svc == std::string::npos ? desc.body.size() - st_pos : end_svc - st_pos);
+        const std::size_t c1 = block.find("<controlURL>");
+        const std::size_t c2 = c1 == std::string_view::npos ? std::string_view::npos : block.find("</controlURL>", c1);
+        if (c1 != std::string_view::npos && c2 != std::string_view::npos) {
+            service_type = st;
+            control_path = Trim(block.substr(c1 + 12, c2 - (c1 + 12)));
+            break;
+        }
+    }
+    if (service_type.empty() || control_path.empty()) {
+        return false;
+    }
+
+    std::string control_url = control_path;
+    if (!control_url.starts_with("http://") && !control_url.starts_with("https://")) {
+        const std::size_t scheme_end = location.find("://");
+        const std::size_t host_end = location.find('/', scheme_end + 3);
+        const std::string origin = host_end == std::string::npos ? location : location.substr(0, host_end);
+        if (!control_url.empty() && control_url.front() == '/') {
+            control_url = origin + control_url;
+        } else {
+            control_url = origin + "/" + control_url;
+        }
+    }
+
+    const std::string soap = std::format(
+        "<?xml version=\"1.0\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+        "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+        "<s:Body>"
+        "<u:AddPortMapping xmlns:u=\"{}\">"
+        "<NewRemoteHost></NewRemoteHost>"
+        "<NewExternalPort>{}</NewExternalPort>"
+        "<NewProtocol>UDP</NewProtocol>"
+        "<NewInternalPort>{}</NewInternalPort>"
+        "<NewInternalClient>{}</NewInternalClient>"
+        "<NewEnabled>1</NewEnabled>"
+        "<NewPortMappingDescription>EmuDEN Streaming</NewPortMappingDescription>"
+        "<NewLeaseDuration>3600</NewLeaseDuration>"
+        "</u:AddPortMapping>"
+        "</s:Body></s:Envelope>",
+        service_type, external_port, internal_port, local_ip);
+
+    pal::HttpRequest add_req;
+    add_req.url = control_url;
+    add_req.method = "POST";
+    add_req.headers = {
+        {"Content-Type", "text/xml; charset=\"utf-8\""},
+        {"SOAPAction", std::format("\"{}#AddPortMapping\"", service_type)},
+    };
+    add_req.body = soap;
+    add_req.timeout_seconds = 2;
+    const pal::HttpResponse add_resp = pal::HttpGet(add_req);
+    return add_resp.ok();
 }
 
 /// Shared host-side stream multiplexer (connects whitelisted local ports to TCP/UDP bridge frames).
@@ -137,10 +281,16 @@ struct HostForwardMux {
     template <typename QueueFn>
     void HandleFrame(streaming::BridgeFrame& frame,
                      const ParentBridgeHostAdvertisement& adv,
-                     QueueFn&& queue_frame) {
+                     QueueFn&& queue_frame,
+                     bool is_wan = false) {
         auto is_allowed_port = [&](std::uint16_t port) -> bool {
-            return port != 0 && (port == adv.http_port || port == adv.https_port ||
-                                 port == adv.rtsp_port || port == adv.rom_port);
+            if (port == 0) {
+                return false;
+            }
+            if (port == adv.http_port || port == adv.https_port || port == adv.rtsp_port) {
+                return true;
+            }
+            return !is_wan && port == adv.rom_port;
         };
 
         switch (frame.type) {
@@ -491,6 +641,23 @@ struct ParentLanBridge::Impl {
     std::atomic<std::uint16_t> active_sibling_port{0};
     std::thread scanner_thread;
     std::thread sibling_thread;
+    std::thread wan_thread;
+
+    std::filesystem::path gdrive_data_dir;
+    bool enable_wan_rendezvous = false;
+    mutable std::mutex wan_mutex;
+    std::string active_wan_token;
+    WanRendezvousStatus wan_status;
+    std::atomic<bool> wan_stun_refresh_requested{false};
+
+    struct PendingWanPunch {
+        std::string ip_str;
+        std::uint16_t port = 0;
+        std::string token;
+        std::chrono::steady_clock::time_point expires{};
+        std::chrono::steady_clock::time_point last_sent{};
+    };
+    std::vector<PendingWanPunch> pending_wan_punches;
 
     std::mutex test_punch_mutex;
     std::vector<std::pair<std::string, std::uint16_t>> test_punch_targets;
@@ -539,6 +706,9 @@ struct ParentLanBridge::Impl {
 
     void StopAll() {
         stop.store(true, std::memory_order_release);
+        if (wan_thread.joinable()) {
+            wan_thread.join();
+        }
         if (scanner_thread.joinable()) {
             scanner_thread.join();
         }
@@ -782,6 +952,8 @@ struct ParentLanBridge::Impl {
             std::uint32_t session_id = 0;
             bool handshake_acked = false;
             bool hello_queued = false;
+            bool is_wan = false;
+            std::string wan_token;
             streaming::UdpReliableLink link{1};
             std::vector<std::uint8_t> rx_buf;
             HostForwardMux mux;
@@ -792,17 +964,58 @@ struct ParentLanBridge::Impl {
         std::random_device rd;
         std::uint32_t seq_seed = static_cast<std::uint32_t>(rd()) | 1u;
 
+        struct ActiveStunProbe {
+            pal::net::Address server{};
+            streaming::StunTransactionId txn{};
+            std::optional<streaming::StunMappedAddress> answer;
+        };
+        std::vector<ActiveStunProbe> stun_probes;
+        auto last_stun_sent = std::chrono::steady_clock::now() - std::chrono::seconds(60);
+
+        auto send_stun_probes = [&](const std::chrono::steady_clock::time_point now_tp) {
+            const auto servers = streaming::ResolveStunServerAddresses();
+            if (servers.empty()) {
+                return;
+            }
+            stun_probes.clear();
+            const std::size_t n = std::min<std::size_t>(servers.size(), 2);
+            for (std::size_t i = 0; i < n; ++i) {
+                ActiveStunProbe p;
+                p.server = servers[i];
+                p.txn = streaming::GenerateStunTransactionId();
+                const auto pkt = streaming::BuildStunBindingRequest(p.txn);
+                sockaddr_in dst{};
+                dst.sin_family = AF_INET;
+                dst.sin_addr.s_addr = htonl(p.server.ip);
+                dst.sin_port = htons(p.server.port);
+                sendto(udp, reinterpret_cast<const char*>(pkt.data()), static_cast<int>(pkt.size()), 0,
+                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+                stun_probes.push_back(std::move(p));
+            }
+            last_stun_sent = now_tp;
+        };
+
         auto make_peer_key = [](std::uint32_t ip_host, std::uint16_t port) -> std::uint64_t {
             return (static_cast<std::uint64_t>(ip_host) << 16) | port;
         };
 
         auto update_client_status = [&] {
             std::vector<BridgedClientStatus> list;
+            int wan_count = 0;
             for (const auto& [k, sp] : peers) {
-                list.push_back({sp.ip_str, sp.port, sp.handshake_acked});
+                list.push_back({sp.ip_str, sp.port, sp.handshake_acked, sp.is_wan});
+                if (sp.handshake_acked && sp.is_wan) {
+                    ++wan_count;
+                }
             }
-            std::lock_guard lock(workers_mutex);
-            sibling_clients = std::move(list);
+            {
+                std::lock_guard lock(workers_mutex);
+                sibling_clients = std::move(list);
+            }
+            {
+                std::lock_guard lock(wan_mutex);
+                wan_status.wan_clients = wan_count;
+            }
         };
 
         auto queue_hello_if_ready = [&](SiblingPeer& sp, const ParentBridgeHostAdvertisement& cur_adv) {
@@ -810,23 +1023,27 @@ struct ParentLanBridge::Impl {
                 return;
             }
             sp.hello_queued = true;
-            const std::string hello_json = BuildHostAnnouncementJson(cur_adv, sp.session_id, sp.ip_str);
+            const std::string hello_json =
+                BuildHostAnnouncementJson(cur_adv, sp.session_id, sp.ip_str, sp.is_wan, sp.wan_token);
             const auto frame = streaming::EncodeBridgeFrame(
                 streaming::BridgeFrameType::Hello, 0,
                 std::span<const std::uint8_t>(
                     reinterpret_cast<const std::uint8_t*>(hello_json.data()), hello_json.size()));
             sp.link.QueueSend(frame);
-            log::Info("host", "ParentLanBridge sibling UDP bridge established with {}:{} (session={})",
-                      sp.ip_str, sp.port, sp.session_id);
+            log::Info("host", "ParentLanBridge {} UDP bridge established with {}:{} (session={})",
+                      sp.is_wan ? "WAN" : "sibling", sp.ip_str, sp.port, sp.session_id);
             update_client_status();
         };
 
         auto send_host_punch = [&](const sockaddr_in& dst,
                                    const ParentBridgeHostAdvertisement& cur_adv,
                                    std::uint32_t sid,
-                                   std::string_view obs_ip) {
+                                   std::string_view obs_ip,
+                                   bool is_wan = false,
+                                   std::string_view wan_token = {}) {
             const std::string pkt =
-                std::string(streaming::kEmudenHostPunchPrefix) + BuildHostAnnouncementJson(cur_adv, sid, obs_ip);
+                std::string(streaming::kEmudenHostPunchPrefix) +
+                BuildHostAnnouncementJson(cur_adv, sid, obs_ip, is_wan, wan_token);
             sendto(udp, pkt.data(), static_cast<int>(pkt.size()), 0,
                    reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
         };
@@ -839,8 +1056,51 @@ struct ParentLanBridge::Impl {
             const auto now = std::chrono::steady_clock::now();
             const double now_s = pal::NowSeconds();
             const ParentBridgeHostAdvertisement cur_adv = SnapshotAdv();
+            std::string cur_wan_token;
+            {
+                std::lock_guard lock(wan_mutex);
+                cur_wan_token = active_wan_token;
+            }
 
-            // 0. Drain any test punch targets.
+            // 0a. Keep our UDP NAT mapping fresh via STUN when WAN rendezvous is active.
+            if (enable_wan_rendezvous) {
+                const bool refresh_now = wan_stun_refresh_requested.exchange(false, std::memory_order_acq_rel);
+                if (refresh_now || now - last_stun_sent >= std::chrono::seconds(25)) {
+                    send_stun_probes(now);
+                    did_work = true;
+                }
+            }
+
+            // 0b. Fire outbound WAN punch bursts for fresh Google Drive knocks (and test targets).
+            {
+                std::lock_guard lock(wan_mutex);
+                for (auto it = pending_wan_punches.begin(); it != pending_wan_punches.end();) {
+                    if (now >= it->expires) {
+                        it = pending_wan_punches.erase(it);
+                        continue;
+                    }
+                    in_addr ia{};
+                    if (inet_pton(AF_INET, it->ip_str.c_str(), &ia) == 1 && it->port != 0) {
+                        const std::uint64_t pk = make_peer_key(ntohl(ia.s_addr), it->port);
+                        if (auto pit = peers.find(pk); pit != peers.end() && pit->second.handshake_acked) {
+                            it = pending_wan_punches.erase(it);
+                            continue;
+                        }
+                        if (now - it->last_sent >= std::chrono::milliseconds(120)) {
+                            sockaddr_in sa{};
+                            sa.sin_family = AF_INET;
+                            sa.sin_addr = ia;
+                            sa.sin_port = htons(it->port);
+                            send_host_punch(sa, cur_adv, 0, it->ip_str, true, it->token);
+                            it->last_sent = now;
+                            did_work = true;
+                        }
+                    }
+                    ++it;
+                }
+            }
+
+            // 0c. Drain any test punch targets.
             {
                 std::vector<std::pair<std::string, std::uint16_t>> targets;
                 {
@@ -860,7 +1120,7 @@ struct ParentLanBridge::Impl {
                 }
             }
 
-            // 1. Drain incoming sibling UDP datagrams.
+            // 1. Drain incoming sibling/WAN UDP datagrams.
             bool peers_changed = false;
             while (true) {
                 sockaddr_in from{};
@@ -873,10 +1133,37 @@ struct ParentLanBridge::Impl {
                 did_work = true;
                 const std::uint32_t from_ip = ntohl(from.sin_addr.s_addr);
                 const std::uint16_t from_port = ntohs(from.sin_port);
-                if (!streaming::IsPrivateOrLoopbackIpv4(from_ip) || from_port == 0) {
+                if (from_port == 0) {
                     continue;
                 }
                 const std::span<const std::uint8_t> dgram(rx.data(), static_cast<std::size_t>(n));
+
+                // Check STUN Binding Responses from public STUN servers before private-IP checks.
+                if (streaming::IsStunPacket(dgram)) {
+                    for (ActiveStunProbe& p : stun_probes) {
+                        streaming::StunMappedAddress mapped;
+                        if (streaming::ParseStunBindingResponse(dgram, &p.txn, mapped)) {
+                            p.answer = mapped;
+                            bool symmetric = false;
+                            for (const ActiveStunProbe& other : stun_probes) {
+                                if (other.answer &&
+                                    (other.answer->port != mapped.port || other.answer->ip != mapped.ip)) {
+                                    symmetric = true;
+                                }
+                            }
+                            std::lock_guard lock(wan_mutex);
+                            wan_status.wan_ip = mapped.ip_string;
+                            wan_status.wan_port = mapped.port;
+                            if (wan_status.nat_type != "upnp") {
+                                wan_status.nat_type = symmetric ? "symmetric" : "cone";
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                const bool is_private_ip = streaming::IsPrivateOrLoopbackIpv4(from_ip);
                 const std::uint64_t key = make_peer_key(from_ip, from_port);
 
                 if (streaming::UdpReliableLink::IsReliablePacket(dgram)) {
@@ -886,7 +1173,8 @@ struct ParentLanBridge::Impl {
                     }
                     SiblingPeer& sp = it->second;
                     if (!sp.link.OnDatagram(dgram, now_s)) {
-                        log::Info("host", "ParentLanBridge sibling peer {}:{} reset/closed", sp.ip_str, sp.port);
+                        log::Info("host", "ParentLanBridge {} peer {}:{} reset/closed",
+                                  sp.is_wan ? "WAN" : "sibling", sp.ip_str, sp.port);
                         peers.erase(it);
                         peers_changed = true;
                         continue;
@@ -906,11 +1194,25 @@ struct ParentLanBridge::Impl {
                     continue;
                 }
                 std::uint32_t client_sid = 0;
+                std::string client_wan_token;
+                bool client_requests_wan = !is_private_ip;
                 if (const auto parsed = ParseJson(msg.substr(streaming::kEmudenClientPunchPrefix.size()));
                     parsed && parsed->kind == JsonValue::Kind::Object) {
                     if (const JsonValue* sv = parsed->Find("session_id");
                         sv && sv->kind == JsonValue::Kind::Number && sv->number > 0.0) {
                         client_sid = static_cast<std::uint32_t>(sv->number);
+                    }
+                    client_wan_token = Trim(parsed->String("wan_token"));
+                    if (const JsonValue* wm = parsed->Find("wan_mode"); wm && wm->kind == JsonValue::Kind::Bool && wm->boolean) {
+                        client_requests_wan = true;
+                    }
+                }
+
+                // Public WAN peers (or explicit wan_mode peers) MUST authenticate with the active
+                // random token exchanged privately via the user's Google Drive account.
+                if (client_requests_wan) {
+                    if (cur_wan_token.empty() || !streaming::ConstantTimeTokenEquals(client_wan_token, cur_wan_token)) {
+                        continue;
                     }
                 }
 
@@ -918,14 +1220,20 @@ struct ParentLanBridge::Impl {
                 if (it == peers.end() ||
                     (client_sid == 0 && it->second.handshake_acked &&
                      now - it->second.last_rx > std::chrono::seconds(4))) {
-                    const std::string connect_ip = !cur_adv.target_connect_ip.empty()
-                                                       ? cur_adv.target_connect_ip
-                                                       : (!cur_adv.local_ip.empty() ? cur_adv.local_ip
-                                                                                    : std::string("127.0.0.1"));
+                    std::string connect_ip = !cur_adv.target_connect_ip.empty()
+                                                 ? cur_adv.target_connect_ip
+                                                 : (!cur_adv.local_ip.empty() ? cur_adv.local_ip
+                                                                              : std::string("127.0.0.1"));
+                    if (client_requests_wan && !cur_adv.local_ip.empty() && cur_adv.local_ip != "127.0.0.1" &&
+                        cur_adv.target_connect_ip.empty()) {
+                        connect_ip = cur_adv.local_ip;
+                    }
                     SiblingPeer& sp = peers[key];
                     sp.addr = from;
                     sp.ip_str = pal::net::Address{from_ip, 0}.ToString();
                     sp.port = from_port;
+                    sp.is_wan = client_requests_wan;
+                    sp.wan_token = client_requests_wan ? cur_wan_token : std::string();
                     sp.session_id = (seq_seed += 0x9E37u);
                     if (sp.session_id == 0) {
                         sp.session_id = 1;
@@ -947,7 +1255,7 @@ struct ParentLanBridge::Impl {
                     sp.handshake_acked = true;
                     queue_hello_if_ready(sp, cur_adv);
                 } else {
-                    send_host_punch(sp.addr, cur_adv, sp.session_id, sp.ip_str);
+                    send_host_punch(sp.addr, cur_adv, sp.session_id, sp.ip_str, sp.is_wan, sp.wan_token);
                 }
             }
 
@@ -958,7 +1266,8 @@ struct ParentLanBridge::Impl {
                     const auto rst = sp.link.BuildRstPacket();
                     sendto(udp, reinterpret_cast<const char*>(rst.data()), static_cast<int>(rst.size()), 0,
                            reinterpret_cast<const sockaddr*>(&sp.addr), sizeof(sp.addr));
-                    log::Info("host", "ParentLanBridge sibling peer {}:{} timed out", sp.ip_str, sp.port);
+                    log::Info("host", "ParentLanBridge {} peer {}:{} timed out",
+                              sp.is_wan ? "WAN" : "sibling", sp.ip_str, sp.port);
                     it = peers.erase(it);
                     peers_changed = true;
                     continue;
@@ -968,9 +1277,10 @@ struct ParentLanBridge::Impl {
                 bool proto_err = false;
                 while (streaming::TryDecodeBridgeFrame(sp.rx_buf, frame, &proto_err)) {
                     did_work = true;
-                    sp.mux.HandleFrame(frame, cur_adv, [&](const std::vector<std::uint8_t>& out) {
-                        sp.link.QueueSend(out);
-                    });
+                    sp.mux.HandleFrame(
+                        frame, cur_adv,
+                        [&](const std::vector<std::uint8_t>& out) { sp.link.QueueSend(out); },
+                        sp.is_wan);
                 }
                 if (proto_err) {
                     it = peers.erase(it);
@@ -1044,6 +1354,137 @@ struct ParentLanBridge::Impl {
         peers.clear();
         update_client_status();
         closesocket(udp);
+    }
+
+    void RunWanRendezvousLoop() {
+        streaming::GoogleDriveRendezvousConfig cfg;
+        cfg.data_dir = gdrive_data_dir;
+        streaming::GoogleDriveRendezvousClient drive(std::move(cfg));
+
+        auto sleep_interruptible = [&](int total_ms) {
+            for (int elapsed = 0; elapsed < total_ms && !stop.load(std::memory_order_acquire); elapsed += 150) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min(150, total_ms - elapsed)));
+            }
+        };
+
+        std::string last_pub_ip;
+        std::uint16_t last_pub_port = 0;
+        std::uint16_t upnp_mapped_port = 0;
+        std::string upnp_attempted_ip;
+        auto last_publish = std::chrono::steady_clock::now() - std::chrono::seconds(300);
+        auto last_knock_poll = std::chrono::steady_clock::now() - std::chrono::seconds(30);
+
+        while (!stop.load(std::memory_order_acquire)) {
+            if (!drive.IsAvailable()) {
+                {
+                    std::lock_guard lock(wan_mutex);
+                    wan_status.enabled = true;
+                    wan_status.gdrive_ready = false;
+                    wan_status.published = false;
+                    wan_status.last_error = "Sign in to Google Drive sync to stream over the internet.";
+                }
+                sleep_interruptible(10000);
+                continue;
+            }
+
+            const ParentBridgeHostAdvertisement cur_adv = SnapshotAdv();
+            std::string wan_ip;
+            std::uint16_t wan_port = 0;
+            std::string nat_type;
+            std::string cur_token;
+            {
+                std::lock_guard lock(wan_mutex);
+                wan_status.enabled = true;
+                wan_status.gdrive_ready = true;
+                wan_ip = wan_status.wan_ip;
+                wan_port = wan_status.wan_port;
+                nat_type = wan_status.nat_type;
+                cur_token = active_wan_token;
+            }
+
+            if (wan_ip.empty() || wan_port == 0) {
+                wan_stun_refresh_requested.store(true, std::memory_order_release);
+                sleep_interruptible(600);
+                continue;
+            }
+
+            // Optional best-effort UPnP IGD UDP mapping once per local IP.
+            const std::uint16_t local_sib_port = active_sibling_port.load(std::memory_order_acquire);
+            if (local_sib_port != 0 && !cur_adv.local_ip.empty() && cur_adv.local_ip != "127.0.0.1" &&
+                upnp_attempted_ip != cur_adv.local_ip) {
+                upnp_attempted_ip = cur_adv.local_ip;
+                if (TryUpnpAddUdpMapping(cur_adv.local_ip, local_sib_port, local_sib_port)) {
+                    upnp_mapped_port = local_sib_port;
+                    std::lock_guard lock(wan_mutex);
+                    wan_status.wan_port_upnp = upnp_mapped_port;
+                    wan_status.nat_type = "upnp";
+                    nat_type = "upnp";
+                    log::Info("host", "UPnP IGD mapped UDP port {} for internet streaming.", upnp_mapped_port);
+                }
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            const bool endpoint_changed = (wan_ip != last_pub_ip || wan_port != last_pub_port);
+            if (endpoint_changed || now - last_publish >= std::chrono::seconds(90)) {
+                streaming::WanHostRecord rec;
+                rec.unique_id = cur_adv.unique_id;
+                rec.host_name = cur_adv.host_name;
+                rec.wan_ip = wan_ip;
+                rec.wan_port = wan_port;
+                rec.wan_port_upnp = upnp_mapped_port;
+                rec.lan_ip = cur_adv.local_ip;
+                rec.http_port = cur_adv.http_port;
+                rec.https_port = cur_adv.https_port;
+                rec.rtsp_port = cur_adv.rtsp_port;
+                rec.virtual_display = cur_adv.virtual_display_ready;
+                rec.wan_token = cur_token;
+                rec.nat_type = nat_type;
+
+                const auto pub = drive.PublishHost(rec);
+                if (pub) {
+                    last_pub_ip = wan_ip;
+                    last_pub_port = wan_port;
+                    last_publish = now;
+                    std::lock_guard lock(wan_mutex);
+                    wan_status.published = true;
+                    wan_status.last_error.clear();
+                    log::Info("host", "Published internet streaming presence to Google Drive ({}:{}, nat={}).",
+                              wan_ip, wan_port, nat_type);
+                } else {
+                    std::lock_guard lock(wan_mutex);
+                    wan_status.last_error = pub.error();
+                    last_publish = now - std::chrono::seconds(60); // retry in ~30s
+                }
+            }
+
+            if (now - last_knock_poll >= std::chrono::seconds(4)) {
+                last_knock_poll = now;
+                auto knocks = drive.PollKnocksForHost(cur_adv.unique_id, 45);
+                if (knocks) {
+                    for (const streaming::WanClientKnock& k : *knocks) {
+                        if (!streaming::ConstantTimeTokenEquals(k.wan_token, cur_token)) {
+                            continue;
+                        }
+                        log::Info("host", "Google Drive knock from '{}' ({}:{}) — punching WAN UDP bridge.",
+                                  k.client_name.empty() ? k.client_id : k.client_name, k.wan_ip, k.wan_port);
+                        wan_stun_refresh_requested.store(true, std::memory_order_release);
+                        std::lock_guard lock(wan_mutex);
+                        std::erase_if(pending_wan_punches, [&](const PendingWanPunch& p) {
+                            return p.ip_str == k.wan_ip && p.port == k.wan_port;
+                        });
+                        PendingWanPunch p;
+                        p.ip_str = k.wan_ip;
+                        p.port = k.wan_port;
+                        p.token = cur_token;
+                        p.expires = std::chrono::steady_clock::now() + std::chrono::seconds(14);
+                        p.last_sent = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+                        pending_wan_punches.push_back(std::move(p));
+                    }
+                }
+            }
+
+            sleep_interruptible(500);
+        }
     }
 
     std::vector<BridgedClientStatus> BridgedClientsSnapshot(bool include_disconnected) const {
@@ -1226,6 +1667,16 @@ ParentLanBridge::~ParentLanBridge() {
     Stop();
 }
 
+void ParentLanBridge::ConfigureInternetRendezvous(std::filesystem::path user_data_dir, bool enabled) {
+    if (!impl_) {
+        return;
+    }
+    std::lock_guard lock(impl_->wan_mutex);
+    impl_->gdrive_data_dir = std::move(user_data_dir);
+    impl_->enable_wan_rendezvous = enabled;
+    impl_->wan_status.enabled = enabled;
+}
+
 void ParentLanBridge::Start(ParentBridgeHostAdvertisement adv,
                             std::vector<std::string> extra_parent_subnets,
                             bool enable_scanner,
@@ -1241,10 +1692,23 @@ void ParentLanBridge::Start(ParentBridgeHostAdvertisement adv,
         impl_->detected_subnets_text.clear();
         impl_->cached_parent_subnets.clear();
     }
+    {
+        std::lock_guard lock(impl_->wan_mutex);
+        if (impl_->active_wan_token.empty()) {
+            impl_->active_wan_token = streaming::GenerateWanPunchToken();
+        }
+        impl_->wan_status.enabled = impl_->enable_wan_rendezvous;
+        impl_->wan_status.published = false;
+        impl_->wan_status.wan_clients = 0;
+        impl_->pending_wan_punches.clear();
+    }
     if (enable_scanner) {
         impl_->scanner_thread = std::thread([this] { impl_->RunScannerLoop(); });
     }
     impl_->sibling_thread = std::thread([this] { impl_->RunSiblingLoop(); });
+    if (impl_->enable_wan_rendezvous && !impl_->gdrive_data_dir.empty()) {
+        impl_->wan_thread = std::thread([this] { impl_->RunWanRendezvousLoop(); });
+    }
 }
 
 void ParentLanBridge::Stop() {
@@ -1271,6 +1735,29 @@ void ParentLanBridge::SendSiblingPunchToForTest(std::string client_ip, std::uint
         std::lock_guard lock(impl_->test_punch_mutex);
         impl_->test_punch_targets.emplace_back(std::move(client_ip), port);
     }
+}
+
+void ParentLanBridge::SetActiveWanTokenForTest(std::string wan_token) {
+    if (impl_) {
+        std::lock_guard lock(impl_->wan_mutex);
+        impl_->active_wan_token = std::move(wan_token);
+    }
+}
+
+void ParentLanBridge::RegisterWanPunchTargetForTest(std::string client_ip,
+                                                    std::uint16_t port,
+                                                    std::string wan_token) {
+    if (!impl_) {
+        return;
+    }
+    std::lock_guard lock(impl_->wan_mutex);
+    Impl::PendingWanPunch p;
+    p.ip_str = std::move(client_ip);
+    p.port = port;
+    p.token = std::move(wan_token);
+    p.expires = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    p.last_sent = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    impl_->pending_wan_punches.push_back(std::move(p));
 }
 
 std::uint16_t ParentLanBridge::SiblingPort() const {
@@ -1303,6 +1790,134 @@ bool ParentLanBridge::HasBridgedClientIp(std::string_view ip) const {
     const bool in_udp = std::any_of(impl_->sibling_clients.begin(), impl_->sibling_clients.end(),
                                     [&](const BridgedClientStatus& s) { return s.connected && s.client_ip == ip; });
     return in_tcp || in_udp;
+}
+
+bool ParentLanBridge::HasBridgedWanClientIp(std::string_view ip) const {
+    if (!impl_ || ip.empty()) {
+        return false;
+    }
+    std::lock_guard lock(impl_->workers_mutex);
+    return std::any_of(impl_->sibling_clients.begin(), impl_->sibling_clients.end(),
+                       [&](const BridgedClientStatus& s) { return s.connected && s.is_wan && s.client_ip == ip; });
+}
+
+bool ParentLanBridge::HasAnyWanClient() const {
+    if (!impl_) {
+        return false;
+    }
+    std::lock_guard lock(impl_->workers_mutex);
+    return std::any_of(impl_->sibling_clients.begin(), impl_->sibling_clients.end(),
+                       [](const BridgedClientStatus& s) { return s.connected && s.is_wan; });
+}
+
+WanRendezvousStatus ParentLanBridge::WanStatus() const {
+    if (!impl_) {
+        return {};
+    }
+    std::lock_guard lock(impl_->wan_mutex);
+    return impl_->wan_status;
+}
+
+std::optional<streaming::StunProbeResult> ProbeStunOnWinSocket(std::uintptr_t raw_socket, int timeout_ms) {
+    const SOCKET s = static_cast<SOCKET>(raw_socket);
+    if (s == INVALID_SOCKET) {
+        return std::nullopt;
+    }
+    const auto servers = streaming::ResolveStunServerAddresses();
+    if (servers.empty()) {
+        return std::nullopt;
+    }
+    const std::size_t count = std::min<std::size_t>(servers.size(), 2);
+    struct Req {
+        pal::net::Address server;
+        streaming::StunTransactionId txn{};
+        std::array<std::uint8_t, 20> pkt{};
+        std::optional<streaming::StunMappedAddress> answer;
+    };
+    std::vector<Req> reqs(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        reqs[i].server = servers[i];
+        reqs[i].txn = streaming::GenerateStunTransactionId();
+        reqs[i].pkt = streaming::BuildStunBindingRequest(reqs[i].txn);
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_addr.s_addr = htonl(reqs[i].server.ip);
+        dst.sin_port = htons(reqs[i].server.port);
+        sendto(s, reinterpret_cast<const char*>(reqs[i].pkt.data()), static_cast<int>(reqs[i].pkt.size()), 0,
+               reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::milliseconds(std::clamp(timeout_ms, 80, 2000));
+    bool resent = false;
+    std::size_t answered = 0;
+    auto first_answer_at = start;
+    std::array<std::uint8_t, 512> buf{};
+
+    while (std::chrono::steady_clock::now() < deadline && answered < count) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!resent && now - start >= std::chrono::milliseconds(140)) {
+            resent = true;
+            for (const Req& r : reqs) {
+                if (!r.answer) {
+                    sockaddr_in dst{};
+                    dst.sin_family = AF_INET;
+                    dst.sin_addr.s_addr = htonl(r.server.ip);
+                    dst.sin_port = htons(r.server.port);
+                    sendto(s, reinterpret_cast<const char*>(r.pkt.data()), static_cast<int>(r.pkt.size()), 0,
+                           reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+                }
+            }
+        }
+        if (answered >= 1 && now - first_answer_at >= std::chrono::milliseconds(100)) {
+            break;
+        }
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(s, &fds);
+        timeval tv{0, 25000};
+        if (select(0, &fds, nullptr, nullptr, &tv) <= 0) {
+            continue;
+        }
+        sockaddr_in from{};
+        int flen = sizeof(from);
+        const int n = recvfrom(s, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0,
+                               reinterpret_cast<sockaddr*>(&from), &flen);
+        if (n <= 0) {
+            continue;
+        }
+        const std::span<const std::uint8_t> dg(buf.data(), static_cast<std::size_t>(n));
+        if (!streaming::IsStunPacket(dg)) {
+            continue;
+        }
+        for (Req& r : reqs) {
+            if (r.answer) {
+                continue;
+            }
+            streaming::StunMappedAddress mapped;
+            if (streaming::ParseStunBindingResponse(dg, &r.txn, mapped)) {
+                r.answer = mapped;
+                if (answered == 0) {
+                    first_answer_at = std::chrono::steady_clock::now();
+                }
+                ++answered;
+                break;
+            }
+        }
+    }
+
+    streaming::StunProbeResult out;
+    for (const Req& r : reqs) {
+        if (r.answer) {
+            if (!out.ok) {
+                out.ok = true;
+                out.mapped = *r.answer;
+            } else if (r.answer->port != out.mapped.port || r.answer->ip != out.mapped.ip) {
+                out.symmetric_nat = true;
+            }
+        }
+    }
+    return out.ok ? std::optional<streaming::StunProbeResult>(std::move(out)) : std::nullopt;
 }
 
 } // namespace den::host
