@@ -674,18 +674,27 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
     };
 
     // Prefer zero-copy Surface -> AImageReader -> AHardwareBuffer -> EGLImage path.
+    auto reset_codec = [&]() -> bool {
+        if (mc) {
+            AMediaCodec_delete(mc);
+            mc = AMediaCodec_createDecoderByType(mime);
+        }
+        return mc != nullptr;
+    };
+
     std::shared_ptr<AndroidImageReaderHolder> reader_holder;
     media_status_t st = AMEDIA_ERROR_UNKNOWN;
     {
         AImageReader* raw_reader = nullptr;
         ANativeWindow* window = nullptr;
-        if (AImageReader_newWithUsage(eff_w, eff_h, AIMAGE_FORMAT_PRIVATE, 5,
-                                      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, &raw_reader) == AMEDIA_OK &&
+        // Signature: AImageReader_newWithUsage(width, height, format, usage, maxImages, &reader)
+        if (AImageReader_newWithUsage(eff_w, eff_h, AIMAGE_FORMAT_PRIVATE,
+                                      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 6, &raw_reader) == AMEDIA_OK &&
             raw_reader && AImageReader_getWindow(raw_reader, &window) == AMEDIA_OK && window) {
             auto candidate = std::make_shared<AndroidImageReaderHolder>();
             candidate->reader = raw_reader;
             st = configure(window, false, true);
-            if (st != AMEDIA_OK) {
+            if (st != AMEDIA_OK && reset_codec()) {
                 st = configure(window, false, false);
             }
             if (st == AMEDIA_OK) {
@@ -696,20 +705,22 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
         }
     }
 
-    if (st != AMEDIA_OK) {
+    if (st != AMEDIA_OK && reset_codec()) {
         st = configure(nullptr, true, true);
     }
-    if (st != AMEDIA_OK) {
+    if (st != AMEDIA_OK && reset_codec()) {
         st = configure(nullptr, false, true);
     }
-    if (st != AMEDIA_OK) {
+    if (st != AMEDIA_OK && reset_codec()) {
         st = configure(nullptr, true, false);
     }
-    if (st != AMEDIA_OK) {
+    if (st != AMEDIA_OK && reset_codec()) {
         st = configure(nullptr, false, false);
     }
-    if (st != AMEDIA_OK) {
-        AMediaCodec_delete(mc);
+    if (st != AMEDIA_OK || !mc) {
+        if (mc) {
+            AMediaCodec_delete(mc);
+        }
         if (error_out) {
             *error_out = std::string("AMediaCodec_configure failed for ") + mime;
         }

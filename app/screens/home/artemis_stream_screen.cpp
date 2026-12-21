@@ -541,12 +541,9 @@ public:
         gfx::Canvas& canvas = *ctx.canvas;
         canvas.FillRect(area, gfx::Color::Rgb(0x000000));
 
-        // Fetch newest decoded frame if available (keep previous HW owner alive across draw).
+        // Fetch newest decoded frame if available.
         pal::media::DecodedVideoFrame next_frame;
         if (session_.TakeLatestFrame(uploaded_seq_, next_frame)) {
-            if (current_frame_.format == pal::media::VideoPixelFormat::HardwareBuffer) {
-                prev_hw_owner_ = current_frame_.hw.owner;
-            }
             current_frame_ = std::move(next_frame);
             frame_dirty_ = true;
             touch_router_.SetReferenceSize(current_frame_.width, current_frame_.height);
@@ -860,7 +857,9 @@ private:
         if (ext_program_) gl::DeleteProgram(ext_program_);
         tex_ext_ = ext_program_ = 0;
 #endif
+        active_hw_owner_.reset();
         prev_hw_owner_.reset();
+        current_frame_ = {};
         if (tex_y_) gl::DeleteTextures(1, &tex_y_);
         if (tex_uv_) gl::DeleteTextures(1, &tex_uv_);
         if (tex_u_) gl::DeleteTextures(1, &tex_u_);
@@ -903,18 +902,22 @@ private:
                 }
                 auto* ahb = static_cast<AHardwareBuffer*>(current_frame_.hw.native_handle);
                 EGLClientBuffer client = egl_calls_.GetNativeClientBuffer(ahb);
-                const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
-                EGLImageKHR new_img =
-                    egl_calls_.CreateImage(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client, attrs);
-                if (new_img != EGL_NO_IMAGE_KHR) {
-                    gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, tex_ext_);
-                    egl_calls_.ImageTargetTexture2D(GL_TEXTURE_EXTERNAL_OES_ENUM, new_img);
-                    gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, 0);
-                    if (prev_egl_image_ != EGL_NO_IMAGE_KHR) {
-                        egl_calls_.DestroyImage(dpy, prev_egl_image_);
+                if (client) {
+                    const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+                    EGLImageKHR new_img =
+                        egl_calls_.CreateImage(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client, attrs);
+                    if (new_img != EGL_NO_IMAGE_KHR) {
+                        gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, tex_ext_);
+                        egl_calls_.ImageTargetTexture2D(GL_TEXTURE_EXTERNAL_OES_ENUM, new_img);
+                        gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, 0);
+                        if (prev_egl_image_ != EGL_NO_IMAGE_KHR) {
+                            egl_calls_.DestroyImage(dpy, prev_egl_image_);
+                        }
+                        prev_egl_image_ = active_egl_image_;
+                        active_egl_image_ = new_img;
+                        prev_hw_owner_ = active_hw_owner_;
+                        active_hw_owner_ = current_frame_.hw.owner;
                     }
-                    prev_egl_image_ = active_egl_image_;
-                    active_egl_image_ = new_img;
                 }
             }
 #endif
@@ -1234,6 +1237,7 @@ private:
     gl::UInt tex_y_ = 0, tex_uv_ = 0, tex_u_ = 0, tex_v_ = 0, tex_rgba_ = 0;
     gl::Int u_view_ = -1, u_tex_y_ = -1, u_tex_uv_ = -1, u_tex_u_ = -1, u_tex_v_ = -1, u_is_nv12_ = -1;
     gl::Int u_rgba_view_ = -1, u_tex_rgba_ = -1;
+    std::shared_ptr<pal::media::HwFrameOwner> active_hw_owner_;
     std::shared_ptr<pal::media::HwFrameOwner> prev_hw_owner_;
 #if defined(__ANDROID__)
     AndroidEglVideoCalls egl_calls_;
