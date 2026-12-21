@@ -3,14 +3,21 @@
 
 #include "den/platform/media_decode.h"
 
+#include <android/hardware_buffer.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaError.h>
 #include <media/NdkMediaFormat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
+#include <thread>
 
 namespace den::pal::media {
 
@@ -52,10 +59,49 @@ void AppendLe64(std::vector<std::uint8_t>& out, std::uint64_t v) {
     }
 }
 
+struct AndroidImageReaderHolder {
+    AImageReader* reader = nullptr;
+    ~AndroidImageReaderHolder() {
+        if (reader) {
+            AImageReader_delete(reader);
+            reader = nullptr;
+        }
+    }
+};
+
+struct AndroidHwFrameOwner final : HwFrameOwner {
+    std::shared_ptr<AndroidImageReaderHolder> reader_holder;
+    AImage* image = nullptr;
+    std::atomic<int> fence_fd{-1};
+
+    AndroidHwFrameOwner(std::shared_ptr<AndroidImageReaderHolder> holder, AImage* img, int fd)
+        : reader_holder(std::move(holder)), image(img), fence_fd(fd) {}
+
+    ~AndroidHwFrameOwner() override {
+        const int fd = fence_fd.exchange(-1, std::memory_order_acq_rel);
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (image) {
+            AImage_delete(image);
+            image = nullptr;
+        }
+        // reader_holder destroys after image is deleted.
+    }
+
+    int TakeAcquireFenceFd() override {
+        return fence_fd.exchange(-1, std::memory_order_acq_rel);
+    }
+};
+
 class AndroidVideoDecoder final : public VideoDecoder {
 public:
-    AndroidVideoDecoder(VideoCodec codec, AMediaCodec* mc, int width, int height)
-        : codec_(codec), mc_(mc), width_(width), height_(height) {
+    AndroidVideoDecoder(VideoCodec codec,
+                        AMediaCodec* mc,
+                        int width,
+                        int height,
+                        std::shared_ptr<AndroidImageReaderHolder> reader_holder = nullptr)
+        : codec_(codec), mc_(mc), reader_holder_(std::move(reader_holder)), width_(width), height_(height) {
         RefreshOutputFormat();
     }
 
@@ -66,6 +112,14 @@ public:
             AMediaCodec_delete(mc_);
             mc_ = nullptr;
         }
+        if (reader_holder_ && reader_holder_->reader) {
+            AImage* stale = nullptr;
+            while (AImageReader_acquireNextImage(reader_holder_->reader, &stale) == AMEDIA_OK && stale) {
+                AImage_delete(stale);
+                stale = nullptr;
+            }
+        }
+        reader_holder_.reset();
     }
 
     VideoCodec Codec() const override {
@@ -102,18 +156,26 @@ public:
                     break;
                 }
 
-                std::size_t buf_cap = 0;
-                const std::uint8_t* raw =
-                    AMediaCodec_getOutputBuffer(mc_, static_cast<std::size_t>(out_idx), &buf_cap);
-                if (raw && info.size > 0 && static_cast<std::size_t>(info.offset) < buf_cap) {
-                    const std::size_t avail = std::min<std::size_t>(
-                        static_cast<std::size_t>(info.size), buf_cap - static_cast<std::size_t>(info.offset));
-                    if (ExtractFrame(raw + info.offset, avail, static_cast<std::uint64_t>(info.presentationTimeUs),
-                                     out_frame)) {
+                if (reader_holder_ && reader_holder_->reader) {
+                    const std::uint64_t pts = static_cast<std::uint64_t>(std::max<int64_t>(0, info.presentationTimeUs));
+                    AMediaCodec_releaseOutputBuffer(mc_, static_cast<std::size_t>(out_idx), true);
+                    if (AcquireLatestSurfaceFrame(pts, out_frame)) {
                         got_frame = true;
                     }
+                } else {
+                    std::size_t buf_cap = 0;
+                    const std::uint8_t* raw =
+                        AMediaCodec_getOutputBuffer(mc_, static_cast<std::size_t>(out_idx), &buf_cap);
+                    if (raw && info.size > 0 && static_cast<std::size_t>(info.offset) < buf_cap) {
+                        const std::size_t avail = std::min<std::size_t>(
+                            static_cast<std::size_t>(info.size), buf_cap - static_cast<std::size_t>(info.offset));
+                        if (ExtractFrame(raw + info.offset, avail, static_cast<std::uint64_t>(info.presentationTimeUs),
+                                         out_frame)) {
+                            got_frame = true;
+                        }
+                    }
+                    AMediaCodec_releaseOutputBuffer(mc_, static_cast<std::size_t>(out_idx), false);
                 }
-                AMediaCodec_releaseOutputBuffer(mc_, static_cast<std::size_t>(out_idx), false);
             }
         };
 
@@ -156,6 +218,13 @@ public:
         if (mc_) {
             AMediaCodec_flush(mc_);
         }
+        if (reader_holder_ && reader_holder_->reader) {
+            AImage* stale = nullptr;
+            while (AImageReader_acquireNextImage(reader_holder_->reader, &stale) == AMEDIA_OK && stale) {
+                AImage_delete(stale);
+                stale = nullptr;
+            }
+        }
     }
 
     bool IsHardwareAccelerated() const override {
@@ -163,10 +232,80 @@ public:
     }
 
     std::string BackendName() const override {
-        return "Android AMediaCodec";
+        return (reader_holder_ && reader_holder_->reader) ? "Android AMediaCodec (Zero-Copy)"
+                                                          : "Android AMediaCodec";
     }
 
 private:
+    bool AcquireLatestSurfaceFrame(std::uint64_t pts_us, DecodedVideoFrame& out) {
+        if (!reader_holder_ || !reader_holder_->reader) {
+            return false;
+        }
+        AImage* img = nullptr;
+        int fence_fd = -1;
+        media_status_t st = AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
+        for (int tries = 0; tries < 6; ++tries) {
+            st = AImageReader_acquireLatestImageAsync(reader_holder_->reader, &img, &fence_fd);
+            if (st == AMEDIA_OK && img) {
+                break;
+            }
+            if (st != AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        if (st != AMEDIA_OK || !img) {
+            return false;
+        }
+
+        AHardwareBuffer* ahb = nullptr;
+        if (AImage_getHardwareBuffer(img, &ahb) != AMEDIA_OK || !ahb) {
+            if (fence_fd >= 0) {
+                close(fence_fd);
+            }
+            AImage_delete(img);
+            return false;
+        }
+
+        AHardwareBuffer_Desc desc{};
+        AHardwareBuffer_describe(ahb, &desc);
+        int buf_w = desc.width > 0 ? static_cast<int>(desc.width) : std::max(1, width_);
+        int buf_h = desc.height > 0 ? static_cast<int>(desc.height) : std::max(1, height_);
+
+        AImageCropRect crop{};
+        int cl = 0, ct = 0, cr = std::min(buf_w, crop_width_ > 0 ? crop_width_ : width_),
+            cb = std::min(buf_h, crop_height_ > 0 ? crop_height_ : height_);
+        if (AImage_getCropRect(img, &crop) == AMEDIA_OK && crop.right > crop.left && crop.bottom > crop.top) {
+            cl = std::clamp<int>(crop.left, 0, buf_w);
+            ct = std::clamp<int>(crop.top, 0, buf_h);
+            cr = std::clamp<int>(crop.right, cl + 1, buf_w);
+            cb = std::clamp<int>(crop.bottom, ct + 1, buf_h);
+        } else if (crop_width_ > 0 && crop_height_ > 0) {
+            cl = std::clamp(crop_left_, 0, buf_w);
+            ct = std::clamp(crop_top_, 0, buf_h);
+            cr = std::clamp(crop_left_ + crop_width_, cl + 1, buf_w);
+            cb = std::clamp(crop_top_ + crop_height_, ct + 1, buf_h);
+        }
+
+        out.width = std::max(2, cr - cl);
+        out.height = std::max(2, cb - ct);
+        out.pts_us = pts_us;
+        out.format = VideoPixelFormat::HardwareBuffer;
+        out.y_plane.clear();
+        out.uv_plane.clear();
+        out.u_plane.clear();
+        out.v_plane.clear();
+        out.rgba_plane.clear();
+        out.hw.native_handle = ahb;
+        out.hw.buffer_width = buf_w;
+        out.hw.buffer_height = buf_h;
+        out.hw.crop_left = cl;
+        out.hw.crop_top = ct;
+        out.hw.crop_right = cr;
+        out.hw.crop_bottom = cb;
+        out.hw.owner = std::make_shared<AndroidHwFrameOwner>(reader_holder_, img, fence_fd);
+        return true;
+    }
     void RefreshOutputFormat() {
         if (!mc_) {
             return;
@@ -381,6 +520,7 @@ private:
 
     VideoCodec codec_;
     AMediaCodec* mc_ = nullptr;
+    std::shared_ptr<AndroidImageReaderHolder> reader_holder_;
     bool has_output_ = false;
     int width_ = 0;
     int height_ = 0;
@@ -500,13 +640,17 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
     }
 
     const int eff_fps = std::clamp(target_fps > 0 ? target_fps : 60, 30, 240);
-    auto configure = [&](bool with_color_format, bool with_low_latency_extras) -> media_status_t {
+    const int eff_w = std::max(64, width);
+    const int eff_h = std::max(64, height);
+
+    auto configure = [&](ANativeWindow* surface, bool with_color_format,
+                         bool with_low_latency_extras) -> media_status_t {
         AMediaFormat* fmt = AMediaFormat_new();
         AMediaFormat_setString(fmt, AMEDIAFORMAT_KEY_MIME, mime);
-        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, std::max(64, width));
-        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, std::max(64, height));
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_WIDTH, eff_w);
+        AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_HEIGHT, eff_h);
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE,
-                              std::max(width * height * 2, 4 * 1024 * 1024));
+                              std::max(eff_w * eff_h * 2, 4 * 1024 * 1024));
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_FRAME_RATE, eff_fps);
 #ifdef AMEDIAFORMAT_KEY_LOW_LATENCY
         AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_LOW_LATENCY, 1);
@@ -521,23 +665,48 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
             AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-low-latency.enable", 1);
             AMediaFormat_setInt32(fmt, "vendor.qti-ext-dec-picture-order.enable", 1);
         }
-        if (with_color_format) {
+        if (!surface && with_color_format) {
             AMediaFormat_setInt32(fmt, AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatYuv420Flexible);
         }
-        const media_status_t st = AMediaCodec_configure(mc, fmt, nullptr, nullptr, 0);
+        const media_status_t st = AMediaCodec_configure(mc, fmt, surface, nullptr, 0);
         AMediaFormat_delete(fmt);
         return st;
     };
 
-    media_status_t st = configure(true, true);
+    // Prefer zero-copy Surface -> AImageReader -> AHardwareBuffer -> EGLImage path.
+    std::shared_ptr<AndroidImageReaderHolder> reader_holder;
+    media_status_t st = AMEDIA_ERROR_UNKNOWN;
+    {
+        AImageReader* raw_reader = nullptr;
+        ANativeWindow* window = nullptr;
+        if (AImageReader_newWithUsage(eff_w, eff_h, AIMAGE_FORMAT_PRIVATE, 5,
+                                      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, &raw_reader) == AMEDIA_OK &&
+            raw_reader && AImageReader_getWindow(raw_reader, &window) == AMEDIA_OK && window) {
+            auto candidate = std::make_shared<AndroidImageReaderHolder>();
+            candidate->reader = raw_reader;
+            st = configure(window, false, true);
+            if (st != AMEDIA_OK) {
+                st = configure(window, false, false);
+            }
+            if (st == AMEDIA_OK) {
+                reader_holder = std::move(candidate);
+            }
+        } else if (raw_reader) {
+            AImageReader_delete(raw_reader);
+        }
+    }
+
     if (st != AMEDIA_OK) {
-        st = configure(false, true);
+        st = configure(nullptr, true, true);
     }
     if (st != AMEDIA_OK) {
-        st = configure(true, false);
+        st = configure(nullptr, false, true);
     }
     if (st != AMEDIA_OK) {
-        st = configure(false, false);
+        st = configure(nullptr, true, false);
+    }
+    if (st != AMEDIA_OK) {
+        st = configure(nullptr, false, false);
     }
     if (st != AMEDIA_OK) {
         AMediaCodec_delete(mc);
@@ -554,7 +723,7 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
         }
         return nullptr;
     }
-    return std::make_unique<AndroidVideoDecoder>(codec, mc, width, height);
+    return std::make_unique<AndroidVideoDecoder>(codec, mc, width, height, std::move(reader_holder));
 }
 
 std::unique_ptr<OpusAudioDecoder> OpusAudioDecoder::Create(int sample_rate,

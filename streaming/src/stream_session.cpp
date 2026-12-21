@@ -21,6 +21,7 @@
 #include "den/platform/artemis_crypto.h"
 #include "den/platform/net.h"
 #include "den/platform/pal.h"
+#include "den/streaming/denwave.h"
 #include "den/streaming/fec.h"
 #include "den/streaming/frame_pacer.h"
 #include "den/streaming/network_quality.h"
@@ -1097,7 +1098,7 @@ StreamStats StreamSession::Stats() const {
 bool StreamSession::TakeLatestFrame(std::uint64_t& in_out_seq,
                                     pal::media::DecodedVideoFrame& out_frame) {
     std::lock_guard lock(frame_mu_);
-    if (!latest_frame_ready_ || latest_frame_seq_ <= in_out_seq || latest_frame_.y_plane.empty()) {
+    if (!latest_frame_ready_ || latest_frame_seq_ <= in_out_seq || !latest_frame_.HasData()) {
         return false;
     }
     std::swap(out_frame, latest_frame_);
@@ -1174,6 +1175,7 @@ void StreamSession::RunSession(StreamSessionConfig config) {
         }
         host.supports_apollo_virtual_display =
             host.supports_apollo_virtual_display || info.supports_apollo_virtual_display;
+        host.is_emuden_host = host.is_emuden_host || info.is_emuden_host;
         log::Info("artemis", "/serverinfo completed in {:.1f} ms (https_port={}, vd={}, currentgame={}, bridged={})",
                   (pal::NowSeconds() - t_serverinfo) * 1000.0, host.https_port,
                   host.supports_apollo_virtual_display, info.current_game_id, bridge_ep.active);
@@ -1218,6 +1220,10 @@ void StreamSession::RunSession(StreamSessionConfig config) {
         metrics.avg_rtt_ms = std::max(metrics.avg_rtt_ms, bridge_ep.rtt_ms);
     }
     StreamSettings settings = config.settings;
+    if (settings.codec == Codec::DenWave && !host.is_emuden_host) {
+        log::Warn("artemis", "DenWave requires EmuDEN Host; falling back to Auto codec.");
+        settings.codec = Codec::Auto;
+    }
     if (!host.virtual_display) {
         settings.virtual_display = false;
     } else if (host.supports_apollo_virtual_display) {
@@ -1931,22 +1937,40 @@ void StreamSession::VideoLoop(std::string host_address,
 }
 
 void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
-    const pal::media::VideoCodec media_codec =
-        profile.codec == Codec::Av1   ? pal::media::VideoCodec::Av1
-        : profile.codec == Codec::Hevc ? pal::media::VideoCodec::Hevc
-                                       : pal::media::VideoCodec::H264;
-    std::string dec_err;
-    auto decoder = pal::media::VideoDecoder::Create(media_codec, profile.width, profile.height, profile.fps, &dec_err);
-    if (!decoder) {
-        const std::string err = "[Video] Video decoder init failed: " + dec_err;
-        SetStatus(StreamState::Failed, err, err);
-        stop_requested_.store(true, std::memory_order_release);
-        video_queue_cv_.notify_all();
-        return;
+    std::unique_ptr<pal::media::VideoDecoder> hw_decoder;
+    std::unique_ptr<DenWaveDecoder> denwave_decoder;
+    std::string backend_name;
+
+    if (profile.codec == Codec::DenWave) {
+        denwave_decoder = std::make_unique<DenWaveDecoder>();
+        if (!denwave_decoder->Init(profile.width, profile.height)) {
+            const std::string err = "[Video] DenWave decoder init failed.";
+            SetStatus(StreamState::Failed, err, err);
+            stop_requested_.store(true, std::memory_order_release);
+            video_queue_cv_.notify_all();
+            return;
+        }
+        backend_name = "DenWave 4:4:4";
+    } else {
+        const pal::media::VideoCodec media_codec =
+            profile.codec == Codec::Av1   ? pal::media::VideoCodec::Av1
+            : profile.codec == Codec::Hevc ? pal::media::VideoCodec::Hevc
+                                           : pal::media::VideoCodec::H264;
+        std::string dec_err;
+        hw_decoder =
+            pal::media::VideoDecoder::Create(media_codec, profile.width, profile.height, profile.fps, &dec_err);
+        if (!hw_decoder) {
+            const std::string err = "[Video] Video decoder init failed: " + dec_err;
+            SetStatus(StreamState::Failed, err, err);
+            stop_requested_.store(true, std::memory_order_release);
+            video_queue_cv_.notify_all();
+            return;
+        }
+        backend_name = hw_decoder->BackendName();
     }
     {
         std::lock_guard lock(state_mu_);
-        stats_.decoder_backend = decoder->BackendName();
+        stats_.decoder_backend = backend_name;
     }
 
     const double decode_start = pal::NowSeconds();
@@ -1976,13 +2000,36 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             continue;
         }
         if (df.is_idr && need_flush_before_idr && decoded_any_frame) {
-            decoder->Flush();
+            if (denwave_decoder) {
+                denwave_decoder->Reset();
+            } else if (hw_decoder) {
+                hw_decoder->Flush();
+            }
             need_flush_before_idr = false;
         }
 
         const double t0 = pal::NowSeconds();
         bool input_accepted = false;
-        const bool got = decoder->DecodeFrame(df.bitstream, df.timestamp_us, df.is_idr, decoded, &input_accepted);
+        bool got = false;
+        if (denwave_decoder) {
+            int dw = 0, dh = 0;
+            bool kf = false;
+            got = denwave_decoder->DecodeFrame(df.bitstream, dw, dh, decoded.rgba_plane, &kf);
+            input_accepted = got;
+            if (got) {
+                decoded.width = dw;
+                decoded.height = dh;
+                decoded.format = pal::media::VideoPixelFormat::Rgba8;
+                decoded.pts_us = df.timestamp_us;
+                decoded.y_plane.clear();
+                decoded.uv_plane.clear();
+                decoded.u_plane.clear();
+                decoded.v_plane.clear();
+                decoded.hw = {};
+            }
+        } else {
+            got = hw_decoder->DecodeFrame(df.bitstream, df.timestamp_us, df.is_idr, decoded, &input_accepted);
+        }
         if (!input_accepted) {
             log::Warn("artemis", "[Video] Decoder did not accept frame {} ({} bytes); requesting IDR recovery",
                       df.frame_index, df.bitstream.size());
@@ -2002,7 +2049,7 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             if (!logged_first_frame) {
                 logged_first_frame = true;
                 log::Info("artemis", "[Video] First frame decoded in {:.1f} ms ({}x{}, backend={})",
-                          (now - decode_start) * 1000.0, decoded.width, decoded.height, decoder->BackendName());
+                          (now - decode_start) * 1000.0, decoded.width, decoded.height, backend_name);
             }
             {
                 std::lock_guard f_lock(frame_mu_);
@@ -2018,7 +2065,7 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
                                    ? decode_ms
                                    : (stats_.decode_ms * 0.85 + decode_ms * 0.15);
             if (stats_.decoder_backend.empty()) {
-                stats_.decoder_backend = decoder->BackendName();
+                stats_.decoder_backend = backend_name;
             }
             stats_.net_to_glass_ms = stats_.rtt_ms * 0.5 + (df.host_latency_tenth_ms * 0.1) + stats_.decode_ms;
             if (elapsed >= 1.0) {

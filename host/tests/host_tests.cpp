@@ -20,6 +20,7 @@
 #include "den/host/pairing_store.h"
 #include "den/host/steam_catalog.h"
 #include "den/store/document.h"
+#include "den/streaming/denwave.h"
 #include "den/streaming/fec.h"
 #include "den/streaming/lan_rom_client.h"
 #include "den/streaming/moonlight_protocol.h"
@@ -36,6 +37,9 @@
 #include "den/host/virtual_display_win.h"
 #include "den/platform/net.h"
 #include "den/platform/pal.h"
+#include "nvenc_encoder_win.h"
+#include <d3d11.h>
+#include <wrl/client.h>
 #endif
 
 using namespace den;
@@ -584,6 +588,7 @@ TEST_CASE("VideoCapturePipeline emits real AV1 and HEVC IDR frames over UDP to A
     if (codecs_to_test.empty()) {
         codecs_to_test.push_back(streaming::Codec::H264);
     }
+    codecs_to_test.push_back(streaming::Codec::DenWave);
 
     for (const streaming::Codec codec : codecs_to_test) {
         VideoCapturePipeline pipe;
@@ -616,7 +621,7 @@ TEST_CASE("VideoCapturePipeline emits real AV1 and HEVC IDR frames over UDP to A
 
         streaming::ApolloVideoDepacketizer depacketizer(codec, 2);
         bool got_idr = false;
-        std::size_t bitstream_bytes = 0;
+        std::vector<std::uint8_t> idr_bitstream;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
         auto last_ping = std::chrono::steady_clock::now();
 
@@ -632,7 +637,7 @@ TEST_CASE("VideoCapturePipeline emits real AV1 and HEVC IDR frames over UDP to A
                 for (const auto& df : frames) {
                     if (df.is_idr && !df.bitstream.empty()) {
                         got_idr = true;
-                        bitstream_bytes = df.bitstream.size();
+                        idr_bitstream = df.bitstream;
                         break;
                     }
                 }
@@ -657,17 +662,95 @@ TEST_CASE("VideoCapturePipeline emits real AV1 and HEVC IDR frames over UDP to A
 
         INFO("codec=" << streaming::ToString(codec)
                       << " active_codec=" << stats.active_codec
+                      << " backend=" << stats.encoder_backend
                       << " ping_rx=" << stats.client_ping_received
                       << " frames=" << stats.frames_encoded
                       << " packets=" << stats.packets_sent
                       << " last_error=" << stats.last_error);
         CHECK(stats.client_ping_received);
         CHECK(stats.active_codec == streaming::ToString(codec));
+        CHECK_FALSE(stats.encoder_backend.empty());
         CHECK(stats.frames_encoded > 0);
         CHECK(stats.packets_sent > 0);
         REQUIRE(got_idr);
-        CHECK(bitstream_bytes > 0);
+        CHECK_FALSE(idr_bitstream.empty());
+        if (codec == streaming::Codec::DenWave) {
+            CHECK(stats.encoder_backend == "denwave-444");
+            streaming::DenWaveDecoder dec;
+            REQUIRE(dec.Init(1280, 720));
+            int dw = 0, dh = 0;
+            std::vector<std::uint8_t> rgba;
+            REQUIRE(dec.DecodeFrame(idr_bitstream, dw, dh, rgba));
+            CHECK(dw == 1280);
+            CHECK(dh == 720);
+            CHECK(rgba.size() == 1280u * 720u * 4u);
+        }
     }
+}
+
+TEST_CASE("Direct NvEncEncoder initializes 10-bit P010 ring and encodes IDR + P-frame with live bitrate update") {
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL got{};
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                 levels, 2, D3D11_SDK_VERSION, &dev, &got, &ctx))) {
+        WARN("Skipping NVENC test: no hardware D3D11 device.");
+        return;
+    }
+
+    if (!NvEncEncoder::Probe10BitSupport(dev.Get(), streaming::Codec::Auto)) {
+        WARN("Skipping NVENC 10-bit test: nvEncodeAPI64.dll or 10-bit NVENC unavailable on this GPU.");
+        return;
+    }
+
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 4> ring;
+    std::array<ID3D11Texture2D*, 4> ring_ptrs{};
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 1280;
+    td.Height = 720;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_P010;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER;
+    for (std::size_t i = 0; i < ring.size(); ++i) {
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &ring[i]))) {
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &ring[i])));
+        }
+        ring_ptrs[i] = ring[i].Get();
+    }
+
+    NvEncEncoder enc;
+    NvEncConfig cfg;
+    cfg.width = 1280;
+    cfg.height = 720;
+    cfg.fps = 120;
+    cfg.codec = streaming::Codec::Auto;
+    cfg.bitrate_kbps = 50000;
+    cfg.hdr = false;
+    cfg.allow_10bit = true;
+    const Status st = enc.Init(dev.Get(), cfg, true, ring_ptrs);
+    INFO("NvEncEncoder::Init error=" << st.error);
+    REQUIRE(st.ok);
+    CHECK(enc.Active());
+    CHECK(enc.Uses10Bit());
+    CHECK(enc.BackendLabel().find("-nvenc-10b") != std::string::npos);
+
+    std::vector<std::uint8_t> bs0, bs1;
+    bool idr0 = false, idr1 = false;
+    REQUIRE(enc.EncodeSlot(0, 0, 83333, true, bs0, idr0));
+    CHECK(idr0);
+    CHECK_FALSE(bs0.empty());
+
+    CHECK(enc.SetBitrateKbps(70000));
+    REQUIRE(enc.EncodeSlot(1, 83333, 83333, false, bs1, idr1));
+    CHECK_FALSE(bs1.empty());
+    enc.Shutdown();
+    CHECK_FALSE(enc.Active());
 }
 
 TEST_CASE("VirtualDisplayManager detects installed SudoVDA driver") {
@@ -785,6 +868,15 @@ TEST_CASE("ParseAnnounceSdp preserves custom video packetSize") {
     CHECK(parsed.fps == 120);
     CHECK(parsed.packet_size == 1200);
     CHECK(parsed.codec == streaming::Codec::Av1);
+
+    const std::string dw_sdp =
+        "v=0\r\n"
+        "a=x-nv-video[0].clientViewportWd:1920\r\n"
+        "a=x-nv-video[0].clientViewportHt:1080\r\n"
+        "a=x-nv-video[0].maxFPS:120\r\n"
+        "a=x-nv-vqos[0].bitStreamFormat:3\r\n";
+    const RtspAnnounceParams parsed_dw = ParseAnnounceSdp(dw_sdp);
+    CHECK(parsed_dw.codec == streaming::Codec::DenWave);
 }
 
 #ifdef _WIN32

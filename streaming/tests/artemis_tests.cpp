@@ -33,6 +33,7 @@
 #include "den/platform/net.h"
 #include "den/platform/pal.h"
 #include "den/streaming/artemis_ecp.h"
+#include "den/streaming/denwave.h"
 #include "den/streaming/fec_reassembler.h"
 #include "den/streaming/frame_pacer.h"
 #include "den/streaming/moonlight_protocol.h"
@@ -2421,4 +2422,196 @@ TEST_CASE("artemis streaming: StreamSession fails on lost connection and Stop sk
     if (rtsp_thread.joinable()) rtsp_thread.join();
     if (ctrl_thread.joinable()) ctrl_thread.join();
     std::filesystem::remove_all(tmp_dir);
+}
+
+TEST_CASE("denwave: lossless 4:4:4 round-trip, temporal skip, motion pan, intra-refresh, corrupt rejection, and SDP") {
+    auto make_scene = [](int w, int h, int shift_x, int shift_y, bool bgra) {
+        std::vector<std::uint8_t> img(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u, 255u);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const int sx = x + shift_x;
+                const int sy = y + shift_y;
+                std::uint8_t r = static_cast<std::uint8_t>((sx * 3 + sy) & 0xFF);
+                std::uint8_t g = static_cast<std::uint8_t>((sx + sy * 2 + 40) & 0xFF);
+                std::uint8_t b = static_cast<std::uint8_t>(((sx ^ sy) + 90) & 0xFF);
+                // Crisp 1px red-on-black HUD/text grid to verify full 4:4:4 chroma retention.
+                if (x >= 16 && x < 112 && y >= 16 && y < 48) {
+                    const bool stroke = ((x % 6) == 0) || ((y % 6) == 0);
+                    r = stroke ? 255u : 12u;
+                    g = stroke ? 24u : 12u;
+                    b = stroke ? 24u : 18u;
+                }
+                const std::size_t off = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                         static_cast<std::size_t>(x)) * 4u;
+                if (bgra) {
+                    img[off + 0] = b;
+                    img[off + 1] = g;
+                    img[off + 2] = r;
+                    img[off + 3] = 255u;
+                } else {
+                    img[off + 0] = r;
+                    img[off + 1] = g;
+                    img[off + 2] = b;
+                    img[off + 3] = 255u;
+                }
+            }
+        }
+        return img;
+    };
+
+    auto psnr_rgb = [](const std::vector<std::uint8_t>& ref_rgba, const std::vector<std::uint8_t>& dec_rgba) {
+        double mse = 0.0;
+        const std::size_t px = ref_rgba.size() / 4u;
+        for (std::size_t i = 0; i < px; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const double d = static_cast<double>(ref_rgba[i * 4u + c]) -
+                                 static_cast<double>(dec_rgba[i * 4u + c]);
+                mse += d * d;
+            }
+        }
+        mse /= static_cast<double>(px * 3u);
+        return mse <= 1e-9 ? 99.0 : (10.0 * std::log10((255.0 * 255.0) / mse));
+    };
+
+    // 1. Exact lossless 4:4:4 round-trip (fixed_q = 0) for both RGBA and BGRA input.
+    {
+        const int w = 256;
+        const int h = 144;
+        const auto ref_rgba = make_scene(w, h, 0, 0, false);
+        const auto ref_bgra = make_scene(w, h, 0, 0, true);
+
+        DenWaveEncoder enc;
+        DenWaveConfig cfg;
+        cfg.width = w;
+        cfg.height = h;
+        cfg.fps = 60;
+        cfg.fixed_q = 0;
+        cfg.threads = 2;
+        REQUIRE(enc.Init(cfg));
+
+        DenWaveDecoder dec;
+        REQUIRE(dec.Init(w, h, 2));
+
+        std::vector<std::uint8_t> bs;
+        DenWaveFrameStats st{};
+        REQUIRE(enc.EncodeFrame(ref_bgra.data(), w * 4, DenWavePixelOrder::Bgra, true, bs, &st));
+        CHECK(st.is_keyframe);
+        CHECK(IsDenWaveKeyframe(bs));
+
+        int dw = 0, dh = 0;
+        bool is_kf = false;
+        std::vector<std::uint8_t> out_rgba;
+        REQUIRE(dec.DecodeFrame(bs, dw, dh, out_rgba, &is_kf));
+        CHECK(dw == w);
+        CHECK(dh == h);
+        CHECK(is_kf);
+        REQUIRE(out_rgba.size() == ref_rgba.size());
+
+        int max_err = 0;
+        for (std::size_t i = 0; i < ref_rgba.size(); ++i) {
+            max_err = std::max(max_err, std::abs(static_cast<int>(ref_rgba[i]) - static_cast<int>(out_rgba[i])));
+        }
+        CHECK(max_err == 0);
+    }
+
+    // 2. Lossy temporal skip, diamond motion compensation on pan, cyclic intra-refresh, and rate control.
+    {
+        const int w = 320;
+        const int h = 192;
+        DenWaveEncoder enc;
+        DenWaveConfig cfg;
+        cfg.width = w;
+        cfg.height = h;
+        cfg.fps = 60;
+        cfg.target_bitrate_kbps = 25000;
+        cfg.intra_refresh_period = 10;
+        cfg.threads = 2;
+        REQUIRE(enc.Init(cfg));
+
+        DenWaveDecoder dec;
+        REQUIRE(dec.Init(w, h, 2));
+
+        const auto f0 = make_scene(w, h, 0, 0, false);
+        std::vector<std::uint8_t> bs0, bs1, bs2;
+        DenWaveFrameStats st0{}, st1{}, st2{};
+        int dw = 0, dh = 0;
+        std::vector<std::uint8_t> dec0, dec1, dec2;
+
+        REQUIRE(enc.EncodeFrame(f0.data(), w * 4, DenWavePixelOrder::Rgba, true, bs0, &st0));
+        REQUIRE(dec.DecodeFrame(bs0, dw, dh, dec0));
+        CHECK(psnr_rgb(f0, dec0) > 36.0);
+
+        // Identical frame: nearly all tiles skipped (only intra-refresh column refreshes).
+        REQUIRE(enc.EncodeFrame(f0.data(), w * 4, DenWavePixelOrder::Rgba, false, bs1, &st1));
+        CHECK_FALSE(st1.is_keyframe);
+        CHECK(st1.tiles_skipped > (st1.tiles_total * 8) / 10);
+        CHECK(bs1.size() < bs0.size() / 4u);
+        REQUIRE(dec.DecodeFrame(bs1, dw, dh, dec1));
+        CHECK(psnr_rgb(f0, dec1) > 36.0);
+
+        // 4px diagonal pan: motion compensation engages and keeps PSNR crisp.
+        const auto f2 = make_scene(w, h, 4, 2, false);
+        enc.SetTargetBitrateKbps(35000);
+        REQUIRE(enc.EncodeFrame(f2.data(), w * 4, DenWavePixelOrder::Rgba, false, bs2, &st2));
+        CHECK(st2.tiles_inter_mv > 0);
+        REQUIRE(dec.DecodeFrame(bs2, dw, dh, dec2));
+        CHECK(psnr_rgb(f2, dec2) > 35.0);
+
+        // Corrupt / truncated bitstreams are rejected cleanly without crashing.
+        CHECK_FALSE(IsDenWaveKeyframe({}));
+        std::vector<std::uint8_t> bad_magic = bs0;
+        bad_magic[0] = 'X';
+        CHECK_FALSE(dec.DecodeFrame(bad_magic, dw, dh, dec2));
+        std::vector<std::uint8_t> trunc(bs0.begin(), bs0.begin() + 12);
+        CHECK_FALSE(dec.DecodeFrame(trunc, dw, dh, dec2));
+    }
+
+    // 3. 1080p multi-threaded smoke test.
+    {
+        const int w = 1920;
+        const int h = 1080;
+        std::vector<std::uint8_t> hd(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4u, 255u);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::size_t off = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                         static_cast<std::size_t>(x)) * 4u;
+                hd[off + 0] = static_cast<std::uint8_t>((x >> 3) & 0xFF);
+                hd[off + 1] = static_cast<std::uint8_t>((y >> 2) & 0xFF);
+                hd[off + 2] = static_cast<std::uint8_t>(((x + y) >> 4) & 0xFF);
+            }
+        }
+        DenWaveEncoder enc;
+        DenWaveConfig cfg;
+        cfg.width = w;
+        cfg.height = h;
+        cfg.fps = 120;
+        cfg.target_bitrate_kbps = 80000;
+        REQUIRE(enc.Init(cfg));
+        DenWaveDecoder dec;
+        REQUIRE(dec.Init(w, h));
+
+        std::vector<std::uint8_t> bs;
+        REQUIRE(enc.EncodeFrame(hd.data(), w * 4, DenWavePixelOrder::Rgba, true, bs));
+        CHECK(bs.size() < 320u * 1024u);
+        int dw = 0, dh = 0;
+        std::vector<std::uint8_t> out;
+        REQUIRE(dec.DecodeFrame(bs, dw, dh, out));
+        CHECK(dw == w);
+        CHECK(dh == h);
+        CHECK(psnr_rgb(hd, out) > 36.0);
+    }
+
+    // 4. SDP signals bitStreamFormat:3 and chromaSamplingType:1 for DenWave.
+    ResolvedStreamProfile dw_prof;
+    dw_prof.width = 1920;
+    dw_prof.height = 1080;
+    dw_prof.fps = 120;
+    dw_prof.codec = Codec::DenWave;
+    dw_prof.bitrate_kbps = 80000;
+    const std::string sdp = BuildArtemisSdp(dw_prof, "192.168.1.99");
+    CHECK(sdp.find("x-nv-vqos[0].bitStreamFormat:3") != std::string::npos);
+    CHECK(sdp.find("x-nv-video[0].encoderCscMode:3") != std::string::npos);
+    CHECK(sdp.find("x-ss-video[0].chromaSamplingType:1") != std::string::npos);
+    CHECK(ParseCodec("denwave") == Codec::DenWave);
+    CHECK(ToString(Codec::DenWave) == "denwave");
 }

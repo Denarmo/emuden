@@ -35,7 +35,9 @@
 
 #include "den/base/files.h"
 #include "den/base/log.h"
+#include "den/streaming/denwave.h"
 #include "den/streaming/fec.h"
+#include "nvenc_encoder_win.h"
 
 namespace den::host {
 
@@ -221,6 +223,10 @@ struct VideoCapturePipeline::Impl {
     ComPtr<ID3D11Texture2D> cursor_tex;
     ComPtr<ID3D11ShaderResourceView> cursor_srv;
     ComPtr<ID3D11Texture2D> nv12_staging;
+    ComPtr<ID3D11Texture2D> bgra_staging;
+    ComPtr<ID3D11Texture2D> bgra_scaled;
+    ComPtr<ID3D11VideoProcessorOutputView> bgra_scaled_out_view;
+    bool ring_is_p010 = false;
     std::size_t last_good_slot = 0;
 
     RECT output_desktop_rect{};
@@ -265,6 +271,9 @@ struct VideoCapturePipeline::Impl {
     bool mft_caller_alloc = false;
     int async_need_input = 0;
     streaming::Codec active_codec = streaming::Codec::H264;
+    NvEncEncoder nvenc;
+    std::unique_ptr<streaming::DenWaveEncoder> denwave;
+    std::vector<std::uint8_t> encoded_scratch;
 
     std::uint32_t frame_index = 1;
     std::uint16_t rtp_seq = 1;
@@ -281,6 +290,9 @@ struct VideoCapturePipeline::Impl {
     }
 
     void ReleaseMediaResources() {
+        nvenc.Shutdown();
+        denwave.reset();
+        encoded_scratch.clear();
         if (encoder) {
             encoder->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             encoder->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -289,7 +301,11 @@ struct VideoCapturePipeline::Impl {
         codec_api.Reset();
         encoder.Reset();
         dxgi_mgr.Reset();
+        bgra_scaled_out_view.Reset();
+        bgra_scaled.Reset();
+        bgra_staging.Reset();
         nv12_staging.Reset();
+        ring_is_p010 = false;
         cursor_srv.Reset();
         cursor_tex.Reset();
         cursor_raster.Reset();
@@ -350,12 +366,73 @@ struct VideoCapturePipeline::Impl {
         }
     }
 
+    bool CreateNv12Ring(DXGI_FORMAT fmt) {
+        for (std::size_t i = 0; i < kRingSize; ++i) {
+            nv12_out_views[i].Reset();
+            nv12_ring[i].Reset();
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = static_cast<UINT>(params.width);
+        td.Height = static_cast<UINT>(params.height);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = fmt;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER;
+        for (std::size_t i = 0; i < kRingSize; ++i) {
+            if (FAILED(d3d_dev->CreateTexture2D(&td, nullptr, &nv12_ring[i]))) {
+                td.BindFlags = D3D11_BIND_RENDER_TARGET;
+                if (FAILED(d3d_dev->CreateTexture2D(&td, nullptr, &nv12_ring[i]))) {
+                    for (std::size_t j = 0; j < kRingSize; ++j) {
+                        nv12_ring[j].Reset();
+                    }
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool RecreateRingAsNv12() {
+        if (!d3d_dev || !video_dev || !vp_enum) {
+            return false;
+        }
+        if (!CreateNv12Ring(DXGI_FORMAT_NV12)) {
+            return false;
+        }
+        ring_is_p010 = false;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        for (std::size_t i = 0; i < kRingSize; ++i) {
+            if (FAILED(video_dev->CreateVideoProcessorOutputView(nv12_ring[i].Get(), vp_enum.Get(), &ovd,
+                                                                &nv12_out_views[i]))) {
+                return false;
+            }
+        }
+        if (!nv12_staging) {
+            D3D11_TEXTURE2D_DESC st_desc{};
+            st_desc.Width = static_cast<UINT>(params.width);
+            st_desc.Height = static_cast<UINT>(params.height);
+            st_desc.MipLevels = 1;
+            st_desc.ArraySize = 1;
+            st_desc.Format = DXGI_FORMAT_NV12;
+            st_desc.SampleDesc.Count = 1;
+            st_desc.Usage = D3D11_USAGE_STAGING;
+            st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            (void)d3d_dev->CreateTexture2D(&st_desc, nullptr, &nv12_staging);
+        }
+        return true;
+    }
+
     Status CreateCaptureSurfaces(UINT w, UINT h, DXGI_FORMAT fmt) {
         compose_in_view.Reset();
         compose_rtv.Reset();
         compose_bgra.Reset();
         desktop_in_view.Reset();
         desktop_bgra.Reset();
+        bgra_scaled_out_view.Reset();
+        bgra_scaled.Reset();
         for (std::size_t i = 0; i < kRingSize; ++i) {
             nv12_out_views[i].Reset();
         }
@@ -374,7 +451,7 @@ struct VideoCapturePipeline::Impl {
             return Status::Fail("CreateVideoProcessor failed.");
         }
 
-        // Convert full-range sRGB/BT.709 desktop BGRA directly to full-range BT.709 NV12
+        // Convert full-range sRGB/BT.709 desktop BGRA directly to full-range BT.709 NV12/P010
         // to match BuildArtemisSdp (color_range=1) and preserve crisp text edges.
         video_ctx->VideoProcessorSetStreamAutoProcessingMode(vp.Get(), 0, FALSE);
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE vp_cs{};
@@ -388,9 +465,35 @@ struct VideoCapturePipeline::Impl {
 
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
         ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        for (std::size_t i = 0; i < kRingSize; ++i) {
-            if (FAILED(video_dev->CreateVideoProcessorOutputView(nv12_ring[i].Get(), vp_enum.Get(), &ovd,
-                                                                &nv12_out_views[i]))) {
+        if (params.codec == streaming::Codec::DenWave) {
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = static_cast<UINT>(params.width);
+            sd.Height = static_cast<UINT>(params.height);
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_DEFAULT;
+            sd.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (SUCCEEDED(d3d_dev->CreateTexture2D(&sd, nullptr, &bgra_scaled))) {
+                (void)video_dev->CreateVideoProcessorOutputView(
+                    bgra_scaled.Get(), vp_enum.Get(), &ovd, &bgra_scaled_out_view);
+            }
+        } else {
+            bool views_ok = true;
+            for (std::size_t i = 0; i < kRingSize; ++i) {
+                if (!nv12_ring[i] ||
+                    FAILED(video_dev->CreateVideoProcessorOutputView(nv12_ring[i].Get(), vp_enum.Get(), &ovd,
+                                                                     &nv12_out_views[i]))) {
+                    views_ok = false;
+                    break;
+                }
+            }
+            if (!views_ok && ring_is_p010) {
+                log::Warn("host", "D3D11 VideoProcessor does not accept P010 output; falling back to NV12.");
+                views_ok = RecreateRingAsNv12();
+            }
+            if (!views_ok) {
                 return Status::Fail("CreateVideoProcessorOutputView failed.");
             }
         }
@@ -514,37 +617,53 @@ struct VideoCapturePipeline::Impl {
         const DXGI_FORMAT src_fmt =
             dd.ModeDesc.Format != DXGI_FORMAT_UNKNOWN ? dd.ModeDesc.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
 
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = static_cast<UINT>(params.width);
-        td.Height = static_cast<UINT>(params.height);
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_NV12;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER;
-        for (std::size_t i = 0; i < kRingSize; ++i) {
-            if (FAILED(d3d_dev->CreateTexture2D(&td, nullptr, &nv12_ring[i]))) {
-                td.BindFlags = D3D11_BIND_RENDER_TARGET;
-                if (FAILED(d3d_dev->CreateTexture2D(&td, nullptr, &nv12_ring[i]))) {
+        if (params.codec == streaming::Codec::DenWave) {
+            ring_is_p010 = false;
+            D3D11_TEXTURE2D_DESC st_desc{};
+            st_desc.Width = static_cast<UINT>(params.width);
+            st_desc.Height = static_cast<UINT>(params.height);
+            st_desc.MipLevels = 1;
+            st_desc.ArraySize = 1;
+            st_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            st_desc.SampleDesc.Count = 1;
+            st_desc.Usage = D3D11_USAGE_STAGING;
+            st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(d3d_dev->CreateTexture2D(&st_desc, nullptr, &bgra_staging))) {
+                return Status::Fail("CreateTexture2D(BGRA staging) failed for DenWave.");
+            }
+            if (const Status surf_st = CreateCaptureSurfaces(src_w, src_h, src_fmt); !surf_st.ok) {
+                return surf_st;
+            }
+        } else {
+            const bool try_p010 = NvEncEncoder::Probe10BitSupport(d3d_dev.Get(), params.codec);
+            if (try_p010 && CreateNv12Ring(DXGI_FORMAT_P010)) {
+                ring_is_p010 = true;
+            } else {
+                ring_is_p010 = false;
+                if (!CreateNv12Ring(DXGI_FORMAT_NV12)) {
                     return Status::Fail("CreateTexture2D(NV12) failed.");
                 }
             }
-        }
 
-        D3D11_TEXTURE2D_DESC st_desc = td;
-        st_desc.Usage = D3D11_USAGE_STAGING;
-        st_desc.BindFlags = 0;
-        st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        (void)d3d_dev->CreateTexture2D(&st_desc, nullptr, &nv12_staging);
+            D3D11_TEXTURE2D_DESC st_desc{};
+            st_desc.Width = static_cast<UINT>(params.width);
+            st_desc.Height = static_cast<UINT>(params.height);
+            st_desc.MipLevels = 1;
+            st_desc.ArraySize = 1;
+            st_desc.Format = DXGI_FORMAT_NV12;
+            st_desc.SampleDesc.Count = 1;
+            st_desc.Usage = D3D11_USAGE_STAGING;
+            st_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            (void)d3d_dev->CreateTexture2D(&st_desc, nullptr, &nv12_staging);
 
-        if (const Status surf_st = CreateCaptureSurfaces(src_w, src_h, src_fmt); !surf_st.ok) {
-            return surf_st;
-        }
+            if (const Status surf_st = CreateCaptureSurfaces(src_w, src_h, src_fmt); !surf_st.ok) {
+                return surf_st;
+            }
 
-        if (FAILED(MFCreateDXGIDeviceManager(&dxgi_reset_token, &dxgi_mgr)) ||
-            FAILED(dxgi_mgr->ResetDevice(d3d_dev.Get(), dxgi_reset_token))) {
-            return Status::Fail("MFCreateDXGIDeviceManager failed.");
+            if (FAILED(MFCreateDXGIDeviceManager(&dxgi_reset_token, &dxgi_mgr)) ||
+                FAILED(dxgi_mgr->ResetDevice(d3d_dev.Get(), dxgi_reset_token))) {
+                return Status::Fail("MFCreateDXGIDeviceManager failed.");
+            }
         }
 
         static constexpr const char kCursorVsSrc[] =
@@ -1278,6 +1397,63 @@ struct VideoCapturePipeline::Impl {
     }
 
     Status InitEncoder() {
+        if (params.codec == streaming::Codec::DenWave) {
+            auto dw = std::make_unique<streaming::DenWaveEncoder>();
+            streaming::DenWaveConfig cfg;
+            cfg.width = params.width;
+            cfg.height = params.height;
+            cfg.fps = std::max(30, params.fps);
+            cfg.target_bitrate_kbps = params.bitrate_kbps;
+            if (!dw->Init(cfg)) {
+                return Status::Fail("DenWaveEncoder::Init failed.");
+            }
+            denwave = std::move(dw);
+            active_codec = streaming::Codec::DenWave;
+            uses_d3d_input = true;
+            std::lock_guard lock(stats_mutex);
+            stats.active_codec = streaming::ToString(active_codec);
+            stats.encoder_backend = "denwave-444";
+            stats.uses_d3d_input = true;
+            stats.bitrate_kbps = params.bitrate_kbps;
+            stats.fec_percentage = params.fec_percentage;
+            stats.last_error.clear();
+            return {};
+        }
+
+        // Prefer direct NVENC (10-bit P010 + Spatial/Temporal AQ + Intra-Refresh + ULL)
+        // when running on an NVIDIA GPU, falling back cleanly to Media Foundation MFT.
+        {
+            std::array<ID3D11Texture2D*, kRingSize> ring_ptrs{};
+            for (std::size_t i = 0; i < kRingSize; ++i) {
+                ring_ptrs[i] = nv12_ring[i].Get();
+            }
+            NvEncConfig nv_cfg;
+            nv_cfg.width = params.width;
+            nv_cfg.height = params.height;
+            nv_cfg.fps = params.fps;
+            nv_cfg.codec = params.codec;
+            nv_cfg.bitrate_kbps = params.bitrate_kbps;
+            nv_cfg.hdr = params.hdr;
+            nv_cfg.allow_10bit = ring_is_p010;
+            const Status nv_st = nvenc.Init(d3d_dev.Get(), nv_cfg, ring_is_p010, ring_ptrs);
+            if (nv_st.ok) {
+                active_codec = nvenc.ActiveCodec();
+                uses_d3d_input = true;
+                std::lock_guard lock(stats_mutex);
+                stats.active_codec = streaming::ToString(active_codec);
+                stats.encoder_backend = nvenc.BackendLabel();
+                stats.uses_d3d_input = true;
+                stats.bitrate_kbps = params.bitrate_kbps;
+                stats.fec_percentage = params.fec_percentage;
+                stats.last_error.clear();
+                return {};
+            }
+            log::Info("host", "Direct NVENC unavailable ({}); falling back to Media Foundation MFT.", nv_st.error);
+            if (ring_is_p010 && !RecreateRingAsNv12()) {
+                return Status::Fail("Failed recreating NV12 ring for MFT fallback.");
+            }
+        }
+
         std::vector<streaming::Codec> order;
         if (params.codec == streaming::Codec::Auto) {
             order = {streaming::Codec::Av1, streaming::Codec::Hevc, streaming::Codec::H264};
@@ -1310,6 +1486,7 @@ struct VideoCapturePipeline::Impl {
             if (ok) {
                 std::lock_guard lock(stats_mutex);
                 stats.active_codec = streaming::ToString(active_codec);
+                stats.encoder_backend = "mft-" + stats.active_codec;
                 stats.uses_d3d_input = uses_d3d_input;
                 stats.bitrate_kbps = params.bitrate_kbps;
                 stats.fec_percentage = params.fec_percentage;
@@ -1341,6 +1518,7 @@ struct VideoCapturePipeline::Impl {
                 if (ok) {
                     std::lock_guard lock(stats_mutex);
                     stats.active_codec = "h264-sw";
+                    stats.encoder_backend = "mft-h264-sw";
                     stats.uses_d3d_input = uses_d3d_input;
                     stats.bitrate_kbps = params.bitrate_kbps;
                     stats.fec_percentage = params.fec_percentage;
@@ -1807,6 +1985,63 @@ struct VideoCapturePipeline::Impl {
         return true;
     }
 
+    bool EncodeAndEnqueueFrame(std::size_t slot,
+                               std::uint64_t sample_time_100ns,
+                               std::uint64_t duration_100ns,
+                               std::uint16_t latency_tenth_ms,
+                               std::uint32_t ts_90khz) {
+        if (denwave) {
+            if (!bgra_staging) {
+                return false;
+            }
+            const bool want_idr = idr_requested.exchange(false) || (force_idr_burst.load() > 0);
+            if (want_idr && force_idr_burst.load() > 0) {
+                force_idr_burst.fetch_sub(1);
+            }
+            const int new_br = requested_bitrate_kbps.exchange(0);
+            if (new_br > 0) {
+                denwave->SetTargetBitrateKbps(new_br);
+                std::lock_guard lock(stats_mutex);
+                stats.bitrate_kbps = new_br;
+            }
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(d3d_ctx->Map(bgra_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                return false;
+            }
+            streaming::DenWaveFrameStats dw_stats{};
+            const bool ok = denwave->EncodeFrame(
+                static_cast<const std::uint8_t*>(mapped.pData), static_cast<int>(mapped.RowPitch),
+                streaming::DenWavePixelOrder::Bgra, want_idr, encoded_scratch, &dw_stats);
+            d3d_ctx->Unmap(bgra_staging.Get(), 0);
+            if (!ok || encoded_scratch.empty()) {
+                return false;
+            }
+            EnqueueEncodedFrame(encoded_scratch, dw_stats.is_keyframe, latency_tenth_ms, ts_90khz);
+            return true;
+        }
+
+        if (nvenc.Active()) {
+            const bool want_idr = idr_requested.exchange(false) || (force_idr_burst.load() > 0);
+            if (want_idr && force_idr_burst.load() > 0) {
+                force_idr_burst.fetch_sub(1);
+            }
+            const int new_br = requested_bitrate_kbps.exchange(0);
+            if (new_br > 0 && nvenc.SetBitrateKbps(new_br)) {
+                std::lock_guard lock(stats_mutex);
+                stats.bitrate_kbps = new_br;
+            }
+            bool is_idr = false;
+            if (!nvenc.EncodeSlot(slot, sample_time_100ns, duration_100ns, want_idr, encoded_scratch, is_idr) ||
+                encoded_scratch.empty()) {
+                return false;
+            }
+            EnqueueEncodedFrame(encoded_scratch, is_idr, latency_tenth_ms, ts_90khz);
+            return true;
+        }
+
+        return SubmitNv12SampleToMft(slot, sample_time_100ns, duration_100ns, latency_tenth_ms, ts_90khz);
+    }
+
     void RunPingThread() {
         static constexpr char kPunch[] = "EMUDEN_PUNCH_V1";
         std::array<char, 256> buf{};
@@ -2034,42 +2269,73 @@ struct VideoCapturePipeline::Impl {
             const bool fresh_update = desktop_dirty || cursor_changed || !has_converted_frame;
 
             if (has_desktop_frame && fresh_update) {
-                const std::size_t write_slot = has_converted_frame ? ((last_good_slot + 1) % kRingSize) : 0;
-                const bool need_cursor_compose = cursor_visible && cursor_srv && cursor_w > 0 && cursor_h > 0 &&
-                                                 compose_bgra && compose_rtv && compose_in_view;
-                if (!need_cursor_compose && desktop_bgra && desktop_in_view && nv12_out_views[write_slot]) {
-                    // Skip the extra compose_bgra copy when no cursor is visible (active game fast path).
-                    D3D11_VIDEO_PROCESSOR_STREAM stream{};
-                    stream.Enable = TRUE;
-                    stream.pInputSurface = desktop_in_view.Get();
-                    video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
-                    d3d_ctx->Flush();
-                    last_good_slot = write_slot;
-                    has_converted_frame = true;
-                } else if (desktop_bgra && compose_bgra && compose_in_view && nv12_out_views[write_slot]) {
-                    d3d_ctx->CopyResource(compose_bgra.Get(), desktop_bgra.Get());
-                    DrawCursorOverlayGpu();
-                    D3D11_VIDEO_PROCESSOR_STREAM stream{};
-                    stream.Enable = TRUE;
-                    stream.pInputSurface = compose_in_view.Get();
-                    video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
-                    d3d_ctx->Flush();
-                    last_good_slot = write_slot;
-                    has_converted_frame = true;
-                } else if (direct_src_tex && nv12_out_views[write_slot]) {
-                    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
-                    ivd.FourCC = 0;
-                    ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-                    ComPtr<ID3D11VideoProcessorInputView> in_view;
-                    if (SUCCEEDED(video_dev->CreateVideoProcessorInputView(
-                            direct_src_tex.Get(), vp_enum.Get(), &ivd, &in_view))) {
+                if (denwave) {
+                    const bool need_cursor_compose = cursor_visible && cursor_srv && cursor_w > 0 && cursor_h > 0 &&
+                                                     compose_bgra && compose_rtv;
+                    ID3D11Texture2D* src_tex = desktop_bgra.Get();
+                    ID3D11VideoProcessorInputView* src_view = desktop_in_view.Get();
+                    if (need_cursor_compose && desktop_bgra) {
+                        d3d_ctx->CopyResource(compose_bgra.Get(), desktop_bgra.Get());
+                        DrawCursorOverlayGpu();
+                        src_tex = compose_bgra.Get();
+                        src_view = compose_in_view.Get();
+                    }
+                    if (bgra_staging && src_tex) {
+                        if (src_width == static_cast<UINT>(params.width) &&
+                            src_height == static_cast<UINT>(params.height) &&
+                            src_format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                            // 1:1 native 4:4:4 BGRA capture with zero chroma subsampling or scaling pass.
+                            d3d_ctx->CopyResource(bgra_staging.Get(), src_tex);
+                            d3d_ctx->Flush();
+                            has_converted_frame = true;
+                        } else if (bgra_scaled && bgra_scaled_out_view && src_view && vp) {
+                            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                            stream.Enable = TRUE;
+                            stream.pInputSurface = src_view;
+                            video_ctx->VideoProcessorBlt(vp.Get(), bgra_scaled_out_view.Get(), 0, 1, &stream);
+                            d3d_ctx->CopyResource(bgra_staging.Get(), bgra_scaled.Get());
+                            d3d_ctx->Flush();
+                            has_converted_frame = true;
+                        }
+                    }
+                } else {
+                    const std::size_t write_slot = has_converted_frame ? ((last_good_slot + 1) % kRingSize) : 0;
+                    const bool need_cursor_compose = cursor_visible && cursor_srv && cursor_w > 0 && cursor_h > 0 &&
+                                                     compose_bgra && compose_rtv && compose_in_view;
+                    if (!need_cursor_compose && desktop_bgra && desktop_in_view && nv12_out_views[write_slot]) {
+                        // Skip the extra compose_bgra copy when no cursor is visible (active game fast path).
                         D3D11_VIDEO_PROCESSOR_STREAM stream{};
                         stream.Enable = TRUE;
-                        stream.pInputSurface = in_view.Get();
+                        stream.pInputSurface = desktop_in_view.Get();
                         video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
                         d3d_ctx->Flush();
                         last_good_slot = write_slot;
                         has_converted_frame = true;
+                    } else if (desktop_bgra && compose_bgra && compose_in_view && nv12_out_views[write_slot]) {
+                        d3d_ctx->CopyResource(compose_bgra.Get(), desktop_bgra.Get());
+                        DrawCursorOverlayGpu();
+                        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                        stream.Enable = TRUE;
+                        stream.pInputSurface = compose_in_view.Get();
+                        video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
+                        d3d_ctx->Flush();
+                        last_good_slot = write_slot;
+                        has_converted_frame = true;
+                    } else if (direct_src_tex && nv12_out_views[write_slot]) {
+                        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+                        ivd.FourCC = 0;
+                        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                        ComPtr<ID3D11VideoProcessorInputView> in_view;
+                        if (SUCCEEDED(video_dev->CreateVideoProcessorInputView(
+                                direct_src_tex.Get(), vp_enum.Get(), &ivd, &in_view))) {
+                            D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                            stream.Enable = TRUE;
+                            stream.pInputSurface = in_view.Get();
+                            video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
+                            d3d_ctx->Flush();
+                            last_good_slot = write_slot;
+                            has_converted_frame = true;
+                        }
                     }
                 }
                 prev_cursor_visible = cursor_visible;
@@ -2123,7 +2389,7 @@ struct VideoCapturePipeline::Impl {
                     std::chrono::duration_cast<std::chrono::microseconds>(enc_start - acq_done).count();
                 const std::uint16_t tenth_ms = static_cast<std::uint16_t>(std::clamp<long long>(elapsed_us / 100, 1, 500));
                 const std::uint32_t ts90 = static_cast<std::uint32_t>((sample_pts * 9ULL) / 1000ULL);
-                if (SubmitNv12SampleToMft(last_good_slot, sample_pts, real_dur_100ns, tenth_ms, ts90)) {
+                if (EncodeAndEnqueueFrame(last_good_slot, sample_pts, real_dur_100ns, tenth_ms, ts90)) {
                     last_sample_pts = sample_pts;
                     last_encode_time = enc_start;
                     has_encoded_any = true;

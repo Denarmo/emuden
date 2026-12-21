@@ -16,7 +16,27 @@ namespace den::pal::media {
 
 enum class VideoCodec { H264, Hevc, Av1 };
 
-enum class VideoPixelFormat { Nv12, I420 };
+enum class VideoPixelFormat { Nv12, I420, Rgba8, HardwareBuffer };
+
+/// Reference-counted owner for a platform hardware video buffer (e.g. Android AImage/AHardwareBuffer).
+struct HwFrameOwner {
+    virtual ~HwFrameOwner() = default;
+    /// Transfers ownership of the acquire sync fence fd (-1 if none or already taken).
+    virtual int TakeAcquireFenceFd() {
+        return -1;
+    }
+};
+
+struct HwFrameRef {
+    void* native_handle = nullptr; // AHardwareBuffer* on Android
+    int buffer_width = 0;
+    int buffer_height = 0;
+    int crop_left = 0;
+    int crop_top = 0;
+    int crop_right = 0;
+    int crop_bottom = 0;
+    std::shared_ptr<HwFrameOwner> owner;
+};
 
 struct DecodedVideoFrame {
     int width = 0;
@@ -29,6 +49,21 @@ struct DecodedVideoFrame {
     std::vector<std::uint8_t> u_plane;  // Planar U for I420
     std::vector<std::uint8_t> v_plane;  // Planar V for I420
     int uv_stride = 0;
+    std::vector<std::uint8_t> rgba_plane; // Tightly packed RGBA8 for 4:4:4 codecs (DenWave)
+    HwFrameRef hw;
+
+    bool HasData() const {
+        switch (format) {
+        case VideoPixelFormat::HardwareBuffer:
+            return hw.native_handle != nullptr && hw.owner != nullptr;
+        case VideoPixelFormat::Rgba8:
+            return !rgba_plane.empty();
+        case VideoPixelFormat::Nv12:
+        case VideoPixelFormat::I420:
+            return !y_plane.empty();
+        }
+        return false;
+    }
 };
 
 class VideoDecoder {

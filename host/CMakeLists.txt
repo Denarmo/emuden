@@ -10,7 +10,9 @@ if(WIN32)
         DEN_HAS_WINDOWS_HOST=1
         DEN_HOST_VERSION="${PROJECT_VERSION}"
         DEN_HOST_PROTOCOL_VERSION=1)
+    target_include_directories(den_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nvenc")
     if(DEN_BUILD_TESTS AND TARGET den_host_tests)
+        target_include_directories(den_host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
         target_link_libraries(den_host_tests PRIVATE
             opus d3d11 d3dcompiler dxgi gdi32 mf mfplat mfuuid mfreadwrite evr avrt mmdevapi winmm
             ws2_32 iphlpapi secur32 crypt32 ncrypt wtsapi32 userenv advapi32

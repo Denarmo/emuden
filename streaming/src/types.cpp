@@ -158,6 +158,8 @@ std::string ToString(Codec codec) {
         return "hevc";
     case Codec::H264:
         return "h264";
+    case Codec::DenWave:
+        return "denwave";
     }
     return "auto";
 }
@@ -260,6 +262,9 @@ Codec ParseCodec(std::string_view text) {
     }
     if (lower == "h264" || lower == "avc" || lower == "h.264") {
         return Codec::H264;
+    }
+    if (lower == "denwave" || lower == "wavelet" || lower == "dwv1") {
+        return Codec::DenWave;
     }
     return Codec::Auto;
 }

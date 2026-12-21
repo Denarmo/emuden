@@ -17,7 +17,7 @@
 
 namespace den::streaming {
 
-enum class Codec { Auto, Av1, Hevc, H264 };
+enum class Codec { Auto, Av1, Hevc, H264, DenWave };
 
 enum class QualityPreset { Auto, UltraLan, Balanced, LowLatency, Cellular };
 

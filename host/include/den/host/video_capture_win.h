@@ -84,6 +84,7 @@ struct VideoPipelineStats {
     std::uint64_t sender_queue_dropped = 0;
     std::uint64_t packets_sent = 0;
     std::string active_codec;
+    std::string encoder_backend;
     bool client_ping_received = false;
     bool uses_d3d_input = false;
     int bitrate_kbps = 0;

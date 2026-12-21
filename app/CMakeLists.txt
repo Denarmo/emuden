@@ -54,6 +54,8 @@ if(WIN32)
     # The icon Explorer and the taskbar show for emuden.exe.
     target_sources(den_app PRIVATE "${CMAKE_SOURCE_DIR}/shells/windows/emuden.rc")
     target_link_libraries(den_app PRIVATE den_host)
+elseif(ANDROID)
+    target_link_libraries(den_app PRIVATE EGL android)
 endif()
 if(MSVC)
     # No console window; main stays the entry point.

@@ -582,7 +582,9 @@ struct HostServer::Impl {
         sess->height = sdp.height;
         sess->fps = std::min(sdp.fps, config.target_fps_cap);
         sess->codec = sdp.codec;
-        if (sdp.codec == streaming::Codec::Av1 && !hw_probe.hw_av1) {
+        if (sdp.codec == streaming::Codec::DenWave) {
+            sess->codec = streaming::Codec::DenWave;
+        } else if (sdp.codec == streaming::Codec::Av1 && !hw_probe.hw_av1) {
             sess->codec = hw_probe.hw_hevc ? streaming::Codec::Hevc : streaming::Codec::H264;
         } else if (sdp.codec == streaming::Codec::Hevc && !hw_probe.hw_hevc) {
             sess->codec = streaming::Codec::H264;
@@ -1390,6 +1392,7 @@ struct HostServer::Impl {
             {"sender_queue_dropped", JsonNumber(static_cast<double>(vstats.sender_queue_dropped))},
             {"packets_sent", JsonNumber(static_cast<double>(vstats.packets_sent))},
             {"active_codec", JsonString(vstats.active_codec)},
+            {"encoder_backend", JsonString(vstats.encoder_backend)},
             {"client_video_ping", JsonBool(vstats.client_ping_received)},
             {"uses_d3d_input", JsonBool(vstats.uses_d3d_input)},
             {"stream_bitrate_kbps", JsonNumber(vstats.bitrate_kbps)},

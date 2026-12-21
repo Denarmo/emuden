@@ -1593,7 +1593,11 @@ Result<RtspResponse> ParseRtspResponse(std::string_view raw) {
 }
 
 std::string BuildArtemisSdp(const ResolvedStreamProfile& profile, std::string_view client_address) {
-    const int bitstream_format = profile.codec == Codec::Av1 ? 2 : (profile.codec == Codec::Hevc ? 1 : 0);
+    const int bitstream_format = profile.codec == Codec::DenWave ? 3
+                               : profile.codec == Codec::Av1     ? 2
+                               : profile.codec == Codec::Hevc    ? 1
+                                                                 : 0;
+    const int chroma_sampling = profile.codec == Codec::DenWave ? 1 : 0; // 1 = 4:4:4
     const int color_space = profile.hdr ? 2 : 1; // 2 = Rec.2020 (HDR10), 1 = Rec.709
     const int color_range = 1;                   // full range
     const int channel_mask = profile.audio_channels == 8 ? 0xFF
@@ -1631,7 +1635,7 @@ std::string BuildArtemisSdp(const ResolvedStreamProfile& profile, std::string_vi
         "a=x-nv-vqos[0].videoQualityScoreUpdateTime:5000\r\n"
         "a=x-nv-vqos[0].qosTrafficType:5\r\n"
         "a=x-nv-aqos.qosTrafficType:4\r\n"
-        "a=x-ss-video[0].chromaSamplingType:0\r\n"
+        "a=x-ss-video[0].chromaSamplingType:{}\r\n"
         "a=x-ss-video[0].intraRefresh:0\r\n",
         client_address,
         profile.audio_channels, channel_mask,
@@ -1639,7 +1643,7 @@ std::string BuildArtemisSdp(const ResolvedStreamProfile& profile, std::string_vi
         profile.hdr ? 1 : 0, (color_space << 1) | color_range,
         bitstream_format,
         profile.bitrate_kbps, profile.bitrate_kbps,
-        profile.fec_percentage);
+        profile.fec_percentage, chroma_sampling);
 }
 
 MouseDelta ApplyArtemisTrackpad(TrackpadMode mode,

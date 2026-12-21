@@ -186,8 +186,9 @@ private:
             }
             GUID sub{};
             if (SUCCEEDED(type->GetGUID(MF_MT_SUBTYPE, &sub)) &&
-                (sub == MFVideoFormat_NV12 || sub == MFVideoFormat_IYUV)) {
+                (sub == MFVideoFormat_NV12 || sub == MFVideoFormat_P010 || sub == MFVideoFormat_IYUV)) {
                 if (SUCCEEDED(mft_->SetOutputType(0, type.Get(), 0))) {
+                    is_p010_ = (sub == MFVideoFormat_P010);
                     is_nv12_ = (sub == MFVideoFormat_NV12);
                     RefreshOutputDimensions();
                     return true;
@@ -215,6 +216,7 @@ private:
         }
         GUID sub{};
         if (SUCCEEDED(cur->GetGUID(MF_MT_SUBTYPE, &sub))) {
+            is_p010_ = (sub == MFVideoFormat_P010);
             is_nv12_ = (sub == MFVideoFormat_NV12);
         }
     }
@@ -288,6 +290,40 @@ private:
     bool CopyFrame(const BYTE* src, DWORD len, std::uint64_t pts_us, DecodedVideoFrame& out) const {
         const int w = std::max(2, width_ & ~1);
         const int h = std::max(2, height_ & ~1);
+        if (is_p010_) {
+            const int stride_bytes = std::max(w * 2, stride_);
+            const std::size_t y_bytes = static_cast<std::size_t>(stride_bytes) * static_cast<std::size_t>(h);
+            const int half_h = h / 2;
+            if (len < y_bytes + static_cast<std::size_t>(stride_bytes) * static_cast<std::size_t>(half_h)) {
+                return false;
+            }
+            out.width = w;
+            out.height = h;
+            out.pts_us = pts_us;
+            out.format = VideoPixelFormat::Nv12;
+            out.u_plane.clear();
+            out.v_plane.clear();
+            out.y_stride = w;
+            out.uv_stride = w;
+            out.y_plane.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+            out.uv_plane.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(half_h));
+            for (int row = 0; row < h; ++row) {
+                const BYTE* srow = src + static_cast<std::size_t>(row) * static_cast<std::size_t>(stride_bytes);
+                std::uint8_t* drow = out.y_plane.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(w);
+                for (int x = 0; x < w; ++x) {
+                    drow[x] = srow[x * 2 + 1];
+                }
+            }
+            const BYTE* uv_src = src + y_bytes;
+            for (int row = 0; row < half_h; ++row) {
+                const BYTE* srow = uv_src + static_cast<std::size_t>(row) * static_cast<std::size_t>(stride_bytes);
+                std::uint8_t* drow = out.uv_plane.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(w);
+                for (int x = 0; x < w; ++x) {
+                    drow[x] = srow[x * 2 + 1];
+                }
+            }
+            return true;
+        }
         const int stride = std::max(w, stride_);
         const std::size_t y_bytes = static_cast<std::size_t>(stride) * static_cast<std::size_t>(h);
         if (len < y_bytes + static_cast<std::size_t>(stride) * static_cast<std::size_t>(h / 2)) {
@@ -342,6 +378,7 @@ private:
     int height_ = 0;
     int stride_ = 0;
     bool is_nv12_ = true;
+    bool is_p010_ = false;
     std::mutex mu_;
 };
 

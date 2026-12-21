@@ -86,6 +86,8 @@ double CodecEfficiencyFactor(Codec codec) {
     case Codec::H264:
     case Codec::Auto:
         return 1.0;
+    case Codec::DenWave:
+        return 1.15;
     }
     return 1.0;
 }

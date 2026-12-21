@@ -418,7 +418,15 @@ RtspAnnounceParams ParseAnnounceSdp(std::string_view sdp) {
         } else if (key == "x-nv-video[0].dynamicRangeMode") {
             out.hdr = (num == 1);
         } else if (key == "x-nv-vqos[0].bitStreamFormat") {
-            out.codec = num == 2 ? streaming::Codec::Av1 : (num == 1 ? streaming::Codec::Hevc : streaming::Codec::H264);
+            if (num == 3) {
+                out.codec = streaming::Codec::DenWave;
+            } else if (num == 2) {
+                out.codec = streaming::Codec::Av1;
+            } else if (num == 1) {
+                out.codec = streaming::Codec::Hevc;
+            } else {
+                out.codec = streaming::Codec::H264;
+            }
         } else if ((key == "x-nv-vqos[0].bw.maximumBitrateKbps" || key == "x-ml-video.configuredBitrateKbps") &&
                    num > 0) {
             out.bitrate_kbps = std::clamp(num, 1000, 250000);

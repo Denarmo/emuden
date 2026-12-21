@@ -53,22 +53,30 @@ ui::RowSpec SettingRow(const std::string& system, const plugins::SettingSpec& sp
         row = ToggleRow(key, spec.label, [get] { return get() == "true"; },
                         [set](bool on) { set(on ? "true" : "false"); });
     } else if (spec.type == "choice" && !spec.choices.empty()) {
+        std::vector<std::pair<std::string, std::string>> choices = spec.choices;
+        if (system == "pcstream" && spec.key == "codec") {
+            const bool has_denwave = std::any_of(
+                choices.begin(), choices.end(), [](const auto& c) { return c.first == "denwave"; });
+            if (!has_denwave) {
+                choices.emplace_back("denwave", "DenWave (4:4:4 Wavelet)");
+            }
+        }
         std::vector<std::string> labels;
-        for (const auto& [value, label] : spec.choices) {
+        for (const auto& [value, label] : choices) {
             labels.push_back(label.empty() ? value : label);
         }
         row = ChoiceRow(
             key, spec.label, std::move(labels),
-            [get, spec] {
+            [get, choices] {
                 const std::string value = get();
-                for (std::size_t i = 0; i < spec.choices.size(); ++i) {
-                    if (spec.choices[i].first == value) {
+                for (std::size_t i = 0; i < choices.size(); ++i) {
+                    if (choices[i].first == value) {
                         return static_cast<int>(i);
                     }
                 }
                 return 0;
             },
-            [set, spec](int index) { set(spec.choices[static_cast<std::size_t>(index)].first); });
+            [set, choices](int index) { set(choices[static_cast<std::size_t>(index)].first); });
     } else if (spec.type == "range" && spec.max > spec.min) {
         const bool whole = spec.step == static_cast<double>(static_cast<long long>(spec.step));
         const bool auto_zero = system == "pcstream" && spec.key == "bitrate";

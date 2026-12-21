@@ -38,6 +38,13 @@
 #include "den/streaming/stream_session.h"
 #include "den/streaming/types.h"
 
+#if defined(__ANDROID__)
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <android/hardware_buffer.h>
+#include <unistd.h>
+#endif
+
 namespace den::app {
 
 namespace artemis {
@@ -53,6 +60,107 @@ namespace {
 constexpr float MENU_CORNER = 64.0f;
 constexpr gl::Enum GL_RG8_FMT = 0x822Bu;
 constexpr gl::Enum GL_RG_FMT = 0x8227u;
+#if defined(__ANDROID__)
+constexpr gl::Enum GL_TEXTURE_EXTERNAL_OES_ENUM = 0x8D65u;
+
+struct AndroidEglVideoCalls {
+    PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC GetNativeClientBuffer = nullptr;
+    PFNEGLCREATEIMAGEKHRPROC CreateImage = nullptr;
+    PFNEGLDESTROYIMAGEKHRPROC DestroyImage = nullptr;
+    PFNEGLCREATESYNCKHRPROC CreateSync = nullptr;
+    PFNEGLDESTROYSYNCKHRPROC DestroySync = nullptr;
+    PFNEGLWAITSYNCKHRPROC WaitSync = nullptr;
+    void (*ImageTargetTexture2D)(gl::Enum, void*) = nullptr;
+    bool loaded = false;
+    bool available = false;
+
+    bool EnsureLoaded() {
+        if (loaded) {
+            return available;
+        }
+        loaded = true;
+        const auto get = [](auto& fn, const char* name) {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(eglGetProcAddress(name));
+            return fn != nullptr;
+        };
+        available = get(GetNativeClientBuffer, "eglGetNativeClientBufferANDROID") &&
+                    get(CreateImage, "eglCreateImageKHR") &&
+                    get(DestroyImage, "eglDestroyImageKHR") &&
+                    get(ImageTargetTexture2D, "glEGLImageTargetTexture2DOES");
+        get(CreateSync, "eglCreateSyncKHR");
+        get(DestroySync, "eglDestroySyncKHR");
+        get(WaitSync, "eglWaitSyncKHR");
+        return available;
+    }
+};
+
+gl::UInt CompileExternalOesProgram() {
+    static constexpr const char* kVsSrc =
+        "#version 300 es\n"
+        "precision highp float;\n"
+        "in vec2 a_pos;\n"
+        "in vec2 a_uv;\n"
+        "uniform vec2 u_view;\n"
+        "out vec2 v_uv;\n"
+        "void main() {\n"
+        "    v_uv = a_uv;\n"
+        "    gl_Position = vec4(a_pos.x / u_view.x * 2.0 - 1.0, 1.0 - a_pos.y / u_view.y * 2.0, 0.0, 1.0);\n"
+        "}\n";
+    static constexpr const char* kFsSrc =
+        "#version 300 es\n"
+        "#extension GL_OES_EGL_image_external_essl3 : require\n"
+        "precision highp float;\n"
+        "in vec2 v_uv;\n"
+        "uniform samplerExternalOES u_tex_ext;\n"
+        "out vec4 o_color;\n"
+        "void main() {\n"
+        "    o_color = vec4(texture(u_tex_ext, v_uv).rgb, 1.0);\n"
+        "}\n";
+    auto compile = [](gl::Enum type, const char* src) -> gl::UInt {
+        const gl::UInt sh = gl::CreateShader(type);
+        gl::ShaderSource(sh, 1, &src, nullptr);
+        gl::CompileShader(sh);
+        gl::Int ok = 0;
+        gl::GetShaderiv(sh, gl::COMPILE_STATUS, &ok);
+        if (!ok) {
+            gl::DeleteShader(sh);
+            return 0;
+        }
+        return sh;
+    };
+    const gl::UInt vs = compile(gl::VERTEX_SHADER, kVsSrc);
+    const gl::UInt fs = compile(gl::FRAGMENT_SHADER, kFsSrc);
+    if (!vs || !fs) {
+        if (vs) gl::DeleteShader(vs);
+        if (fs) gl::DeleteShader(fs);
+        return 0;
+    }
+    const gl::UInt prog = gl::CreateProgram();
+    gl::AttachShader(prog, vs);
+    gl::AttachShader(prog, fs);
+    gl::BindAttribLocation(prog, 0, "a_pos");
+    gl::BindAttribLocation(prog, 1, "a_uv");
+    gl::LinkProgram(prog);
+    gl::DeleteShader(vs);
+    gl::DeleteShader(fs);
+    gl::Int ok = 0;
+    gl::GetProgramiv(prog, gl::LINK_STATUS, &ok);
+    if (!ok) {
+        gl::DeleteProgram(prog);
+        return 0;
+    }
+    return prog;
+}
+#endif
+
+constexpr const char* kRgbaFragmentShader = R"(
+in vec2 v_uv;
+uniform sampler2D u_tex_rgba;
+out vec4 o_color;
+void main() {
+    o_color = vec4(texture(u_tex_rgba, v_uv).rgb, 1.0);
+}
+)";
 
 constexpr const char* kYuvVertexShader = R"(
 in vec2 a_pos;
@@ -433,13 +541,18 @@ public:
         gfx::Canvas& canvas = *ctx.canvas;
         canvas.FillRect(area, gfx::Color::Rgb(0x000000));
 
-        // Fetch newest decoded frame if available.
-        if (session_.TakeLatestFrame(uploaded_seq_, current_frame_)) {
+        // Fetch newest decoded frame if available (keep previous HW owner alive across draw).
+        pal::media::DecodedVideoFrame next_frame;
+        if (session_.TakeLatestFrame(uploaded_seq_, next_frame)) {
+            if (current_frame_.format == pal::media::VideoPixelFormat::HardwareBuffer) {
+                prev_hw_owner_ = current_frame_.hw.owner;
+            }
+            current_frame_ = std::move(next_frame);
             frame_dirty_ = true;
             touch_router_.SetReferenceSize(current_frame_.width, current_frame_.height);
         }
 
-        if (!current_frame_.y_plane.empty() && current_frame_.width > 0 && current_frame_.height > 0) {
+        if (current_frame_.HasData() && current_frame_.width > 0 && current_frame_.height > 0) {
             has_first_frame_ = true;
             const gfx::Rect dst = gfx::FitRect(current_frame_.width, current_frame_.height, area);
             last_video_rect_ = dst;
@@ -670,6 +783,12 @@ private:
         u_tex_v_ = gl::GetUniformLocation(program_, "u_tex_v");
         u_is_nv12_ = gl::GetUniformLocation(program_, "u_is_nv12");
 
+        rgba_program_ = device.CreateProgram(kYuvVertexShader, kRgbaFragmentShader, {"a_pos", "a_uv"});
+        if (rgba_program_) {
+            u_rgba_view_ = gl::GetUniformLocation(rgba_program_, "u_view");
+            u_tex_rgba_ = gl::GetUniformLocation(rgba_program_, "u_tex_rgba");
+        }
+
         gl::GenVertexArrays(1, &vao_);
         gl::GenBuffers(1, &vbo_);
         gl::BindVertexArray(vao_);
@@ -685,6 +804,7 @@ private:
         gl::GenTextures(1, &tex_uv_);
         gl::GenTextures(1, &tex_u_);
         gl::GenTextures(1, &tex_v_);
+        gl::GenTextures(1, &tex_rgba_);
         auto setup_tex = [](gl::UInt tid) {
             gl::BindTexture(gl::TEXTURE_2D, tid);
             gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, static_cast<gl::Int>(gl::LINEAR));
@@ -696,6 +816,27 @@ private:
         setup_tex(tex_uv_);
         setup_tex(tex_u_);
         setup_tex(tex_v_);
+        setup_tex(tex_rgba_);
+#if defined(__ANDROID__)
+        if (egl_calls_.EnsureLoaded()) {
+            ext_program_ = CompileExternalOesProgram();
+            if (ext_program_) {
+                u_ext_view_ = gl::GetUniformLocation(ext_program_, "u_view");
+                u_tex_ext_ = gl::GetUniformLocation(ext_program_, "u_tex_ext");
+                gl::GenTextures(1, &tex_ext_);
+                gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, tex_ext_);
+                gl::TexParameteri(GL_TEXTURE_EXTERNAL_OES_ENUM, gl::TEXTURE_MIN_FILTER,
+                                  static_cast<gl::Int>(gl::LINEAR));
+                gl::TexParameteri(GL_TEXTURE_EXTERNAL_OES_ENUM, gl::TEXTURE_MAG_FILTER,
+                                  static_cast<gl::Int>(gl::LINEAR));
+                gl::TexParameteri(GL_TEXTURE_EXTERNAL_OES_ENUM, gl::TEXTURE_WRAP_S,
+                                  static_cast<gl::Int>(gl::CLAMP_TO_EDGE));
+                gl::TexParameteri(GL_TEXTURE_EXTERNAL_OES_ENUM, gl::TEXTURE_WRAP_T,
+                                  static_cast<gl::Int>(gl::CLAMP_TO_EDGE));
+                gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, 0);
+            }
+        }
+#endif
         return true;
     }
 
@@ -703,14 +844,33 @@ private:
         if (!Svc().device) {
             return;
         }
+#if defined(__ANDROID__)
+        const EGLDisplay dpy = eglGetCurrentDisplay();
+        if (dpy != EGL_NO_DISPLAY && egl_calls_.DestroyImage) {
+            if (active_egl_image_ != EGL_NO_IMAGE_KHR) {
+                egl_calls_.DestroyImage(dpy, active_egl_image_);
+                active_egl_image_ = EGL_NO_IMAGE_KHR;
+            }
+            if (prev_egl_image_ != EGL_NO_IMAGE_KHR) {
+                egl_calls_.DestroyImage(dpy, prev_egl_image_);
+                prev_egl_image_ = EGL_NO_IMAGE_KHR;
+            }
+        }
+        if (tex_ext_) gl::DeleteTextures(1, &tex_ext_);
+        if (ext_program_) gl::DeleteProgram(ext_program_);
+        tex_ext_ = ext_program_ = 0;
+#endif
+        prev_hw_owner_.reset();
         if (tex_y_) gl::DeleteTextures(1, &tex_y_);
         if (tex_uv_) gl::DeleteTextures(1, &tex_uv_);
         if (tex_u_) gl::DeleteTextures(1, &tex_u_);
         if (tex_v_) gl::DeleteTextures(1, &tex_v_);
+        if (tex_rgba_) gl::DeleteTextures(1, &tex_rgba_);
         if (vbo_) gl::DeleteBuffers(1, &vbo_);
         if (vao_) gl::DeleteVertexArrays(1, &vao_);
         if (program_) gl::DeleteProgram(program_);
-        tex_y_ = tex_uv_ = tex_u_ = tex_v_ = vbo_ = vao_ = program_ = 0;
+        if (rgba_program_) gl::DeleteProgram(rgba_program_);
+        tex_y_ = tex_uv_ = tex_u_ = tex_v_ = tex_rgba_ = vbo_ = vao_ = program_ = rgba_program_ = 0;
     }
 
     void UploadPlanesIfDirty() {
@@ -720,6 +880,68 @@ private:
         frame_dirty_ = false;
         const int w = current_frame_.width;
         const int h = current_frame_.height;
+
+        if (current_frame_.format == pal::media::VideoPixelFormat::HardwareBuffer) {
+#if defined(__ANDROID__)
+            const EGLDisplay dpy = eglGetCurrentDisplay();
+            if (dpy != EGL_NO_DISPLAY && tex_ext_ && ext_program_ && egl_calls_.available &&
+                current_frame_.hw.native_handle && current_frame_.hw.owner) {
+                const int fence_fd = current_frame_.hw.owner->TakeAcquireFenceFd();
+                if (fence_fd >= 0) {
+                    if (egl_calls_.CreateSync && egl_calls_.WaitSync && egl_calls_.DestroySync) {
+                        const EGLint attrs[] = {EGL_SYNC_NATIVE_FENCE_FD_ANDROID, fence_fd, EGL_NONE};
+                        EGLSyncKHR sync = egl_calls_.CreateSync(dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
+                        if (sync != EGL_NO_SYNC_KHR) {
+                            egl_calls_.WaitSync(dpy, sync, 0);
+                            egl_calls_.DestroySync(dpy, sync);
+                        } else {
+                            close(fence_fd);
+                        }
+                    } else {
+                        close(fence_fd);
+                    }
+                }
+                auto* ahb = static_cast<AHardwareBuffer*>(current_frame_.hw.native_handle);
+                EGLClientBuffer client = egl_calls_.GetNativeClientBuffer(ahb);
+                const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+                EGLImageKHR new_img =
+                    egl_calls_.CreateImage(dpy, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client, attrs);
+                if (new_img != EGL_NO_IMAGE_KHR) {
+                    gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, tex_ext_);
+                    egl_calls_.ImageTargetTexture2D(GL_TEXTURE_EXTERNAL_OES_ENUM, new_img);
+                    gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, 0);
+                    if (prev_egl_image_ != EGL_NO_IMAGE_KHR) {
+                        egl_calls_.DestroyImage(dpy, prev_egl_image_);
+                    }
+                    prev_egl_image_ = active_egl_image_;
+                    active_egl_image_ = new_img;
+                }
+            }
+#endif
+            tex_w_ = w;
+            tex_h_ = h;
+            tex_fmt_ = current_frame_.format;
+            return;
+        }
+
+        if (current_frame_.format == pal::media::VideoPixelFormat::Rgba8) {
+            const bool realloc = (tex_w_ != w || tex_h_ != h || tex_fmt_ != current_frame_.format);
+            gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
+            gl::PixelStorei(gl::UNPACK_ROW_LENGTH, 0);
+            gl::BindTexture(gl::TEXTURE_2D, tex_rgba_);
+            if (realloc) {
+                gl::TexImage2D(gl::TEXTURE_2D, 0, static_cast<gl::Int>(gl::RGBA8), w, h, 0,
+                               gl::RGBA, gl::UNSIGNED_BYTE, current_frame_.rgba_plane.data());
+            } else {
+                gl::TexSubImage2D(gl::TEXTURE_2D, 0, 0, 0, w, h, gl::RGBA, gl::UNSIGNED_BYTE,
+                                  current_frame_.rgba_plane.data());
+            }
+            tex_w_ = w;
+            tex_h_ = h;
+            tex_fmt_ = current_frame_.format;
+            return;
+        }
+
         const int half_w = std::max(1, w / 2);
         const int half_h = std::max(1, h / 2);
         const bool realloc = (tex_w_ != w || tex_h_ != h || tex_fmt_ != current_frame_.format);
@@ -790,15 +1012,63 @@ private:
         const float vh = canvas.Height() * s;
         const float x0 = dst.x * s, y0 = dst.y * s;
         const float x1 = dst.Right() * s, y1 = dst.Bottom() * s;
+        float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+        if (current_frame_.format == pal::media::VideoPixelFormat::HardwareBuffer &&
+            current_frame_.hw.buffer_width > 0 && current_frame_.hw.buffer_height > 0 &&
+            current_frame_.hw.crop_right > current_frame_.hw.crop_left &&
+            current_frame_.hw.crop_bottom > current_frame_.hw.crop_top) {
+            const float bw = static_cast<float>(current_frame_.hw.buffer_width);
+            const float bh = static_cast<float>(current_frame_.hw.buffer_height);
+            u0 = static_cast<float>(current_frame_.hw.crop_left) / bw;
+            v0 = static_cast<float>(current_frame_.hw.crop_top) / bh;
+            u1 = static_cast<float>(current_frame_.hw.crop_right) / bw;
+            v1 = static_cast<float>(current_frame_.hw.crop_bottom) / bh;
+        }
         const float verts[16] = {
-            x0, y0, 0.0f, 0.0f,
-            x1, y0, 1.0f, 0.0f,
-            x0, y1, 0.0f, 1.0f,
-            x1, y1, 1.0f, 1.0f,
+            x0, y0, u0, v0,
+            x1, y0, u1, v0,
+            x0, y1, u0, v1,
+            x1, y1, u1, v1,
         };
 
         gl::Disable(gl::BLEND);
         gl::Disable(gl::SCISSOR_TEST);
+
+        if (current_frame_.format == pal::media::VideoPixelFormat::HardwareBuffer) {
+#if defined(__ANDROID__)
+            if (ext_program_ && tex_ext_ && active_egl_image_ != EGL_NO_IMAGE_KHR) {
+                gl::UseProgram(ext_program_);
+                gl::Uniform2f(u_ext_view_, vw, vh);
+                gl::Uniform1i(u_tex_ext_, 0);
+                gl::ActiveTexture(gl::TEXTURE0);
+                gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, tex_ext_);
+                gl::BindVertexArray(vao_);
+                gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
+                gl::BufferData(gl::ARRAY_BUFFER, sizeof(verts), verts, gl::STREAM_DRAW);
+                gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+                gl::BindTexture(GL_TEXTURE_EXTERNAL_OES_ENUM, 0);
+                gl::BindVertexArray(0);
+            }
+#endif
+            canvas.RestoreState();
+            return;
+        }
+
+        if (current_frame_.format == pal::media::VideoPixelFormat::Rgba8 && rgba_program_) {
+            gl::UseProgram(rgba_program_);
+            gl::Uniform2f(u_rgba_view_, vw, vh);
+            gl::Uniform1i(u_tex_rgba_, 0);
+            gl::ActiveTexture(gl::TEXTURE0);
+            gl::BindTexture(gl::TEXTURE_2D, tex_rgba_);
+            gl::BindVertexArray(vao_);
+            gl::BindBuffer(gl::ARRAY_BUFFER, vbo_);
+            gl::BufferData(gl::ARRAY_BUFFER, sizeof(verts), verts, gl::STREAM_DRAW);
+            gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
+            gl::BindVertexArray(0);
+            canvas.RestoreState();
+            return;
+        }
+
         gl::UseProgram(program_);
         gl::Uniform2f(u_view_, vw, vh);
         gl::Uniform1i(u_tex_y_, 0);
@@ -960,9 +1230,18 @@ private:
     gfx::Rect last_area_{};
     gfx::Rect last_video_rect_{};
 
-    gl::UInt program_ = 0, vao_ = 0, vbo_ = 0;
-    gl::UInt tex_y_ = 0, tex_uv_ = 0, tex_u_ = 0, tex_v_ = 0;
+    gl::UInt program_ = 0, rgba_program_ = 0, vao_ = 0, vbo_ = 0;
+    gl::UInt tex_y_ = 0, tex_uv_ = 0, tex_u_ = 0, tex_v_ = 0, tex_rgba_ = 0;
     gl::Int u_view_ = -1, u_tex_y_ = -1, u_tex_uv_ = -1, u_tex_u_ = -1, u_tex_v_ = -1, u_is_nv12_ = -1;
+    gl::Int u_rgba_view_ = -1, u_tex_rgba_ = -1;
+    std::shared_ptr<pal::media::HwFrameOwner> prev_hw_owner_;
+#if defined(__ANDROID__)
+    AndroidEglVideoCalls egl_calls_;
+    gl::UInt ext_program_ = 0, tex_ext_ = 0;
+    gl::Int u_ext_view_ = -1, u_tex_ext_ = -1;
+    EGLImageKHR active_egl_image_ = EGL_NO_IMAGE_KHR;
+    EGLImageKHR prev_egl_image_ = EGL_NO_IMAGE_KHR;
+#endif
     int tex_w_ = 0, tex_h_ = 0;
     pal::media::VideoPixelFormat tex_fmt_ = pal::media::VideoPixelFormat::Nv12;
 };
