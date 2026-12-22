@@ -385,6 +385,7 @@ struct HostServer::Impl {
         int height = 1080;
         int fps = 60;
         streaming::Codec codec = streaming::Codec::Hevc;
+        int initial_bitrate_kbps = 50000;
         int bitrate_kbps = 50000;
         int fec_percentage = 15;
         int packet_size = 1392;
@@ -592,6 +593,7 @@ struct HostServer::Impl {
             sess->codec = streaming::Codec::H264;
         }
         sess->bitrate_kbps = std::min(sdp.bitrate_kbps, config.max_bitrate_kbps);
+        sess->initial_bitrate_kbps = sess->bitrate_kbps;
         sess->fec_percentage = sdp.fec_percentage;
         sess->audio_channels = sdp.audio_channels;
         sess->hdr = sdp.hdr;
@@ -928,6 +930,15 @@ struct HostServer::Impl {
         if (ptype == 0x0307u || ptype == 0x0302u) { // START_B or REQUEST_IDR_FRAME
             if (sess->video) {
                 sess->video->RequestIdr();
+            }
+        } else if (ptype == 0x0E01u && body.size() >= 4) { // EMUDEN_SET_BITRATE (LE32 kbps; 0 = initial)
+            const int req_kbps = static_cast<int>(ReadLe32(body.data()));
+            const int clamped = req_kbps <= 0
+                                    ? std::min(sess->initial_bitrate_kbps, config.max_bitrate_kbps)
+                                    : std::clamp(req_kbps, 2000, config.max_bitrate_kbps);
+            sess->bitrate_kbps = clamped;
+            if (sess->video) {
+                sess->video->SetTargetBitrateKbps(clamped);
             }
         } else if (ptype == 0x0206u) { // INPUT_DATA
             bool is_mouse_pkt = false;

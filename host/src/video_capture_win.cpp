@@ -1945,6 +1945,8 @@ struct VideoCapturePipeline::Impl {
             codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
             v.ulVal = static_cast<ULONG>(static_cast<double>(new_br) * 1350.0);
             codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
+            std::lock_guard lock(stats_mutex);
+            stats.bitrate_kbps = new_br;
         }
 
         ComPtr<IMFSample> sample;

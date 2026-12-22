@@ -552,11 +552,38 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
     // 0x00000003 (key down) / 0x00000004 (key up)
     if ((inner_type == 0x00000003u || inner_type == 0x00000004u) && rem >= 3) {
         const bool up = (inner_type == 0x00000004u);
-        const std::uint16_t vk = ReadLe16(p + 1);
+        const WORD vk = static_cast<WORD>(ReadLe16(p + 1) & 0xFFu);
+        DWORD flags = up ? KEYEVENTF_KEYUP : 0;
+        switch (vk) {
+        case VK_RMENU:
+        case VK_RCONTROL:
+        case VK_INSERT:
+        case VK_DELETE:
+        case VK_HOME:
+        case VK_END:
+        case VK_PRIOR:
+        case VK_NEXT:
+        case VK_LEFT:
+        case VK_UP:
+        case VK_RIGHT:
+        case VK_DOWN:
+        case VK_LWIN:
+        case VK_RWIN:
+        case VK_APPS:
+        case VK_DIVIDE:
+        case VK_NUMLOCK:
+        case VK_SNAPSHOT:
+        case VK_CANCEL:
+            flags |= KEYEVENTF_EXTENDEDKEY;
+            break;
+        default:
+            break;
+        }
         INPUT in{};
         in.type = INPUT_KEYBOARD;
-        in.ki.wVk = static_cast<WORD>(vk & 0xFFu);
-        in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+        in.ki.wVk = vk;
+        in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        in.ki.dwFlags = flags;
         SendInputReliable(in);
         return;
     }

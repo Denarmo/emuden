@@ -264,6 +264,8 @@ struct StreamStats {
     std::uint64_t packets_recovered_fec = 0;
     std::string decoder_backend;
     bool virtual_display_active = false;
+    bool is_emuden_host = false;
+    FramePacingMode frame_pacing = FramePacingMode::WarpLowLatency;
 };
 
 /// Extracts optional `X-EmuDEN-Host-IP` / `X-EmuDEN-Host-Port` WAN NAT punch headers from an
@@ -298,6 +300,9 @@ public:
     /// Queues an encoded Moonlight input packet (type 0x0206 wrapper is added automatically).
     void SendInputPacket(std::span<const std::uint8_t> input_payload);
     void SendGamepad(const GamepadInputState& state);
+    void SendAltF4();
+    void SetBitrateOverrideKbps(int kbps);
+    void SetFramePacingMode(FramePacingMode mode);
     void RequestIdrFrame();
 
 private:
@@ -334,6 +339,14 @@ private:
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> idr_requested_{false};
+    std::atomic<bool> alt_f4_requested_{false};
+    std::atomic<bool> bitrate_update_pending_{false};
+    std::atomic<int> bitrate_override_kbps_{0};
+    std::atomic<int> initial_bitrate_kbps_{0};
+    std::atomic<int> target_fps_{60};
+    std::atomic<bool> is_emuden_host_{false};
+    std::atomic<FramePacingMode> frame_pacing_mode_{FramePacingMode::WarpLowLatency};
+    double last_frame_take_s_ = -1.0;
     std::atomic<bool> decoder_recovery_requested_{false};
     std::atomic<bool> launch_attempted_{false};
     std::atomic<bool> session_launched_{false};

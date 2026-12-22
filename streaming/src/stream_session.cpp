@@ -995,6 +995,13 @@ void StreamSession::Start(const StreamSessionConfig& config) {
         std::lock_guard lock(stop_mu_);
         stop_requested_.store(false, std::memory_order_release);
         idr_requested_.store(false, std::memory_order_release);
+        alt_f4_requested_.store(false, std::memory_order_release);
+        bitrate_update_pending_.store(false, std::memory_order_release);
+        bitrate_override_kbps_.store(0, std::memory_order_release);
+        initial_bitrate_kbps_.store(0, std::memory_order_release);
+        target_fps_.store(60, std::memory_order_release);
+        is_emuden_host_.store(config.host.is_emuden_host, std::memory_order_release);
+        frame_pacing_mode_.store(config.settings.frame_pacing, std::memory_order_release);
         decoder_recovery_requested_.store(false, std::memory_order_release);
         launch_attempted_.store(false, std::memory_order_release);
         session_launched_.store(false, std::memory_order_release);
@@ -1021,6 +1028,12 @@ void StreamSession::Start(const StreamSessionConfig& config) {
             latest_frame_ = {};
             latest_frame_seq_ = 0;
             latest_frame_ready_ = false;
+            last_frame_take_s_ = -1.0;
+        }
+        {
+            std::lock_guard state_lock(state_mu_);
+            stats_.is_emuden_host = config.host.is_emuden_host;
+            stats_.frame_pacing = config.settings.frame_pacing;
         }
         on_rumble_ = config.on_rumble;
         SetStatus(StreamState::Connecting, "Connecting to " + config.host.name + "...");
@@ -1102,9 +1115,20 @@ bool StreamSession::TakeLatestFrame(std::uint64_t& in_out_seq,
     if (!latest_frame_ready_ || latest_frame_seq_ <= in_out_seq || !latest_frame_.HasData()) {
         return false;
     }
+    const FramePacingMode mode = frame_pacing_mode_.load(std::memory_order_acquire);
+    const double now_s = pal::NowSeconds();
+    if (mode != FramePacingMode::WarpLowLatency && last_frame_take_s_ >= 0.0) {
+        const double fps = static_cast<double>(std::max(30, target_fps_.load(std::memory_order_acquire)));
+        const double interval_s = 1.0 / fps;
+        const double gate_frac = (mode == FramePacingMode::Smooth) ? 0.90 : 0.50;
+        if ((now_s - last_frame_take_s_) < interval_s * gate_frac) {
+            return false;
+        }
+    }
     std::swap(out_frame, latest_frame_);
     latest_frame_ready_ = false;
     in_out_seq = latest_frame_seq_;
+    last_frame_take_s_ = now_s;
     return true;
 }
 
@@ -1122,6 +1146,31 @@ void StreamSession::SendInputPacket(std::span<const std::uint8_t> input_payload)
 void StreamSession::SendGamepad(const GamepadInputState& state) {
     const std::vector<std::uint8_t> pkt = EncodeGamepadPacket(state);
     SendInputPacket(pkt);
+}
+
+void StreamSession::SendAltF4() {
+    if (stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    alt_f4_requested_.store(true, std::memory_order_release);
+}
+
+void StreamSession::SetBitrateOverrideKbps(int kbps) {
+    const int clamped = kbps <= 0 ? 0 : std::clamp(kbps, 2000, 150000);
+    bitrate_override_kbps_.store(clamped, std::memory_order_release);
+    bitrate_update_pending_.store(true, std::memory_order_release);
+    std::lock_guard lock(state_mu_);
+    if (clamped > 0) {
+        stats_.bitrate_kbps = clamped;
+    } else if (const int init = initial_bitrate_kbps_.load(std::memory_order_acquire); init > 0) {
+        stats_.bitrate_kbps = init;
+    }
+}
+
+void StreamSession::SetFramePacingMode(FramePacingMode mode) {
+    frame_pacing_mode_.store(mode, std::memory_order_release);
+    std::lock_guard lock(state_mu_);
+    stats_.frame_pacing = mode;
 }
 
 void StreamSession::RequestIdrFrame() {
@@ -1278,16 +1327,23 @@ void StreamSession::RunSession(StreamSessionConfig config) {
               profile.fps, profile.bitrate_kbps, profile.fec_percentage,
               metrics.min_rtt_ms, metrics.jitter_ms, metrics.packet_loss_pct);
 
+    initial_bitrate_kbps_.store(profile.bitrate_kbps, std::memory_order_release);
+    target_fps_.store(profile.fps, std::memory_order_release);
+    is_emuden_host_.store(host.is_emuden_host, std::memory_order_release);
+    frame_pacing_mode_.store(profile.frame_pacing, std::memory_order_release);
     {
+        const int override_br = bitrate_override_kbps_.load(std::memory_order_acquire);
         std::lock_guard lock(state_mu_);
         stats_.codec = profile.codec;
         stats_.width = profile.width;
         stats_.height = profile.height;
         stats_.target_fps = profile.fps;
-        stats_.bitrate_kbps = profile.bitrate_kbps;
+        stats_.bitrate_kbps = override_br > 0 ? override_br : profile.bitrate_kbps;
         stats_.fec_percentage = profile.fec_percentage;
         stats_.rtt_ms = metrics.min_rtt_ms;
         stats_.virtual_display_active = profile.virtual_display;
+        stats_.is_emuden_host = host.is_emuden_host;
+        stats_.frame_pacing = profile.frame_pacing;
     }
     if (stop_requested_.load()) {
         return;
@@ -1576,6 +1632,8 @@ void StreamSession::ControlLoop(std::string host_address,
     const std::uint32_t connect_id = (static_cast<std::uint32_t>(rd()) | 1u);
 
     bool connected = false;
+    bool alt_f4_held = false;
+    double alt_f4_release_at = 0.0;
     std::uint16_t server_peer_id = 0x0FFFu;
     std::uint8_t outgoing_session_id = 0;
     std::uint16_t next_reliable_seq_ch0 = 1; // CTRL_CHANNEL_GENERIC
@@ -1838,6 +1896,34 @@ void StreamSession::ControlLoop(std::string host_address,
                 const std::array<std::uint8_t, 2> idr_payload = {0x00, 0x00};
                 send_control(0x0302u, idr_payload, 1); // CTRL_CHANNEL_URGENT
             }
+            if (bitrate_update_pending_.exchange(false, std::memory_order_acq_rel) &&
+                is_emuden_host_.load(std::memory_order_acquire)) {
+                const std::uint32_t kbps =
+                    static_cast<std::uint32_t>(std::max(0, bitrate_override_kbps_.load(std::memory_order_acquire)));
+                std::array<std::uint8_t, 4> br_payload = {
+                    static_cast<std::uint8_t>(kbps & 0xFFu),
+                    static_cast<std::uint8_t>((kbps >> 8) & 0xFFu),
+                    static_cast<std::uint8_t>((kbps >> 16) & 0xFFu),
+                    static_cast<std::uint8_t>((kbps >> 24) & 0xFFu),
+                };
+                send_control(0x0E01u, br_payload, 1); // EMUDEN_SET_BITRATE
+            }
+            if (!alt_f4_held && alt_f4_requested_.exchange(false, std::memory_order_acq_rel)) {
+                constexpr std::uint16_t kVkLMenu = 0xA4u;
+                constexpr std::uint16_t kVkF4 = 0x73u;
+                constexpr std::uint8_t kModAlt = 0x04u;
+                send_control(0x0206u, EncodeKeyboardPacket(kVkLMenu, true, kModAlt), 0);
+                send_control(0x0206u, EncodeKeyboardPacket(kVkF4, true, kModAlt), 0);
+                alt_f4_held = true;
+                alt_f4_release_at = now + 0.05;
+            } else if (alt_f4_held && now >= alt_f4_release_at) {
+                constexpr std::uint16_t kVkLMenu = 0xA4u;
+                constexpr std::uint16_t kVkF4 = 0x73u;
+                constexpr std::uint8_t kModAlt = 0x04u;
+                send_control(0x0206u, EncodeKeyboardPacket(kVkF4, false, kModAlt), 0);
+                send_control(0x0206u, EncodeKeyboardPacket(kVkLMenu, false, 0), 0);
+                alt_f4_held = false;
+            }
 
             std::deque<std::vector<std::uint8_t>> to_send;
             {
@@ -1861,6 +1947,13 @@ void StreamSession::ControlLoop(std::string host_address,
     }
 
     if (connected) {
+        if (alt_f4_held) {
+            constexpr std::uint16_t kVkLMenu = 0xA4u;
+            constexpr std::uint16_t kVkF4 = 0x73u;
+            constexpr std::uint8_t kModAlt = 0x04u;
+            send_control(0x0206u, EncodeKeyboardPacket(kVkF4, false, kModAlt), 0);
+            send_control(0x0206u, EncodeKeyboardPacket(kVkLMenu, false, 0), 0);
+        }
         const auto disc = BuildEnetDisconnectPacket(
             server_peer_id, outgoing_session_id, next_sys_reliable_seq++, MonotonicMs16());
         sock->SendTo(peer, disc);

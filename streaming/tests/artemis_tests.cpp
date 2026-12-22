@@ -3034,3 +3034,35 @@ TEST_CASE("rtsp punch endpoint: parses X-EmuDEN-Host-IP and X-EmuDEN-Host-Port w
     CHECK(ip == "192.168.1.10");
     CHECK(port == 47998);
 }
+
+TEST_CASE("stream session live controls: bitrate override, frame pacing, and Alt+F4 wire encoding") {
+    StreamSession sess;
+    sess.SetFramePacingMode(FramePacingMode::Balanced);
+    CHECK(sess.Stats().frame_pacing == FramePacingMode::Balanced);
+    sess.SetFramePacingMode(FramePacingMode::Smooth);
+    CHECK(sess.Stats().frame_pacing == FramePacingMode::Smooth);
+
+    sess.SetBitrateOverrideKbps(25000);
+    CHECK(sess.Stats().bitrate_kbps == 25000);
+    sess.SetBitrateOverrideKbps(500);
+    CHECK(sess.Stats().bitrate_kbps == 2000);
+    sess.SetBitrateOverrideKbps(300000);
+    CHECK(sess.Stats().bitrate_kbps == 150000);
+
+    // Safe to call before or after Start.
+    sess.SendAltF4();
+
+    const auto alt_down = EncodeKeyboardPacket(0xA4u, true, 0x04u);
+    REQUIRE(alt_down.size() == 14);
+    CHECK(alt_down[4] == 0x03);
+    CHECK(alt_down[9] == 0xA4);
+    CHECK(alt_down[10] == 0x00);
+    CHECK(alt_down[11] == 0x04);
+
+    const auto f4_up = EncodeKeyboardPacket(0x73u, false, 0x04u);
+    REQUIRE(f4_up.size() == 14);
+    CHECK(f4_up[4] == 0x04);
+    CHECK(f4_up[9] == 0x73);
+    CHECK(f4_up[10] == 0x00);
+    CHECK(f4_up[11] == 0x04);
+}

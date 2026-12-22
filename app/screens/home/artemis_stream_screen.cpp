@@ -25,6 +25,7 @@
 #include "den/app/frame.h"
 #include "den/app/glyphs.h"
 #include "den/app/pages.h"
+#include "den/app/player_view.h"
 #include "den/app/registry.h"
 #include "den/base/log.h"
 #include "den/gfx/canvas.h"
@@ -58,6 +59,7 @@ std::optional<streaming::HostProfile> FindPairedHost(const std::string& host_id)
 namespace {
 
 constexpr float MENU_CORNER = 64.0f;
+constexpr float MENU_ROW_HEIGHT = 48.0f;
 constexpr gl::Enum GL_RG8_FMT = 0x822Bu;
 constexpr gl::Enum GL_RG_FMT = 0x8227u;
 #if defined(__ANDROID__)
@@ -608,6 +610,162 @@ streaming::UpscalerMode IndexToUpscalerMode(int idx) {
     }
 }
 
+int QualityPresetToIndex(streaming::QualityPreset p) {
+    switch (p) {
+    case streaming::QualityPreset::Auto:
+        return 0;
+    case streaming::QualityPreset::UltraLan:
+        return 1;
+    case streaming::QualityPreset::Balanced:
+        return 2;
+    case streaming::QualityPreset::LowLatency:
+        return 3;
+    case streaming::QualityPreset::Cellular:
+        return 4;
+    }
+    return 0;
+}
+
+streaming::QualityPreset IndexToQualityPreset(int idx) {
+    switch (idx) {
+    case 1:
+        return streaming::QualityPreset::UltraLan;
+    case 2:
+        return streaming::QualityPreset::Balanced;
+    case 3:
+        return streaming::QualityPreset::LowLatency;
+    case 4:
+        return streaming::QualityPreset::Cellular;
+    default:
+        return streaming::QualityPreset::Auto;
+    }
+}
+
+int CodecToIndex(streaming::Codec c) {
+    switch (c) {
+    case streaming::Codec::Auto:
+        return 0;
+    case streaming::Codec::Av1:
+        return 1;
+    case streaming::Codec::Hevc:
+        return 2;
+    case streaming::Codec::H264:
+        return 3;
+    case streaming::Codec::DenWave:
+        return 4;
+    }
+    return 0;
+}
+
+streaming::Codec IndexToCodec(int idx) {
+    switch (idx) {
+    case 1:
+        return streaming::Codec::Av1;
+    case 2:
+        return streaming::Codec::Hevc;
+    case 3:
+        return streaming::Codec::H264;
+    case 4:
+        return streaming::Codec::DenWave;
+    default:
+        return streaming::Codec::Auto;
+    }
+}
+
+int AudioModeToIndex(streaming::AudioMode m) {
+    switch (m) {
+    case streaming::AudioMode::Stereo:
+        return 0;
+    case streaming::AudioMode::Surround51:
+        return 1;
+    case streaming::AudioMode::Surround71:
+        return 2;
+    }
+    return 0;
+}
+
+streaming::AudioMode IndexToAudioMode(int idx) {
+    if (idx == 1) {
+        return streaming::AudioMode::Surround51;
+    }
+    if (idx == 2) {
+        return streaming::AudioMode::Surround71;
+    }
+    return streaming::AudioMode::Stereo;
+}
+
+int FramePacingToIndex(streaming::FramePacingMode m) {
+    switch (m) {
+    case streaming::FramePacingMode::WarpLowLatency:
+        return 0;
+    case streaming::FramePacingMode::Balanced:
+        return 1;
+    case streaming::FramePacingMode::Smooth:
+        return 2;
+    }
+    return 0;
+}
+
+streaming::FramePacingMode IndexToFramePacing(int idx) {
+    if (idx == 1) {
+        return streaming::FramePacingMode::Balanced;
+    }
+    if (idx == 2) {
+        return streaming::FramePacingMode::Smooth;
+    }
+    return streaming::FramePacingMode::WarpLowLatency;
+}
+
+const std::vector<std::string>& ResolutionValues() {
+    static const std::vector<std::string> kVals = {"auto", "native", "2160p", "1440p",
+                                                   "1080p", "720p", "540p", "480p"};
+    return kVals;
+}
+
+const std::vector<std::string>& ResolutionLabels() {
+    static const std::vector<std::string> kLabels = {
+        "Automatic", "Display native", "4K (2160p)", "1440p", "1080p", "720p", "540p", "480p"};
+    return kLabels;
+}
+
+const std::vector<std::string>& FpsValues() {
+    static const std::vector<std::string> kVals = {"auto", "120", "90", "60", "30"};
+    return kVals;
+}
+
+const std::vector<std::string>& FpsLabels() {
+    static const std::vector<std::string> kLabels = {"Automatic", "120 FPS", "90 FPS", "60 FPS", "30 FPS"};
+    return kLabels;
+}
+
+int ValueIndex(const std::vector<std::string>& vals, const std::string& cur) {
+    for (std::size_t i = 0; i < vals.size(); ++i) {
+        if (vals[i] == cur) {
+            return static_cast<int>(i);
+        }
+    }
+    return 0;
+}
+
+bool SettingsRequireRestart(const streaming::StreamSettings& active,
+                            const streaming::StreamSettings& edited,
+                            bool live_bitrate) {
+    if (active.auto_quality != edited.auto_quality ||
+        active.quality_preset != edited.quality_preset ||
+        active.resolution != edited.resolution ||
+        active.fps != edited.fps ||
+        active.codec != edited.codec ||
+        active.hdr != edited.hdr ||
+        active.virtual_display != edited.virtual_display ||
+        active.audio_mode != edited.audio_mode) {
+        return true;
+    }
+    if (!live_bitrate && active.bitrate_kbps != edited.bitrate_kbps) {
+        return true;
+    }
+    return false;
+}
+
 class ArtemisStreamScreen;
 
 ArtemisStreamScreen*& LiveStreamScreen() {
@@ -659,97 +817,92 @@ public:
             BeginStream();
         }
 
+        // Left side menu matching PlayerScreen::BuildMenu.
         Root().axis = ui::Axis::Row;
-        Root().align = ui::Align::Center;
-        Root().justify = ui::Align::Center;
+        Root().align = ui::Align::Stretch;
+        Root().justify = ui::Align::Start;
 
         if (!menu_open_) {
             return;
         }
 
         const ui::Theme& theme = *Svc().theme;
+        const gfx::Rect active_area = menu_area_.w > 0 ? menu_area_ : last_area_;
+        menu_ = PlaceMenu(active_area, false);
+        const bool full_portrait = active_area.w > 0 && active_area.h > active_area.w;
+
         ui::Node* panel = Root().Add(ui::MakeBox(ui::Axis::Column, 10));
         panel->id = "artemis_stream.menu";
-        panel->width = std::min(520.0f, std::max(320.0f, PageWidth() - 48.0f));
-        panel->background = gfx::Color{theme.dialog.r, theme.dialog.g, theme.dialog.b, 232};
-        panel->radius = theme.radius;
-        panel->SetPadding(24, 24);
+        if (full_portrait) {
+            panel->grow = 1;
+        } else {
+            panel->width = menu_.panel.w;
+        }
+        panel->background = theme.dialog;
+        const Services::SafePadding safe = SafeMargins();
+        panel->pad_left = std::max(24.0f, safe.left + 12.0f);
+        panel->pad_right = 24.0f + safe.right;
+        panel->pad_top = std::max(26.0f, safe.top + 10.0f);
+        panel->pad_bottom = std::max(26.0f, safe.bottom + 10.0f);
 
-        panel->Emplace<ui::Label>(app_title_.empty() ? "PC Stream" : app_title_,
-                                  theme.text_heading, gfx::FONT_BOLD);
         const auto stats = session_.Stats();
-        std::string subtitle = host_name_;
-        if (!stats.status_text.empty()) {
-            subtitle += "  \xC2\xB7  " + stats.status_text;
+        menu_built_emuden_host_ = stats.is_emuden_host;
+        const bool main = menu_view_ == MenuView::Main;
+        const std::string title = main ? (app_title_.empty() ? "PC Stream" : app_title_)
+                                       : "Stream settings";
+        std::string subtitle;
+        if (main) {
+            subtitle = host_name_;
+            if (!stats.status_text.empty()) {
+                subtitle += "  \xC2\xB7  " + stats.status_text;
+            }
+            if (stats.virtual_display_active) {
+                subtitle += "  \xC2\xB7  Virtual Display";
+            }
+        } else {
+            subtitle = app_title_.empty() ? host_name_ : app_title_;
         }
-        if (stats.virtual_display_active) {
-            subtitle += "  \xC2\xB7  Virtual Display";
-        }
+        panel->Emplace<ui::Label>(title, theme.text_heading, gfx::FONT_BOLD);
         auto* sub = panel->Emplace<ui::Label>(subtitle, theme.text_small);
         sub->tone = ui::Tone::Dim;
-        sub->pad_bottom = 6;
+        sub->pad_bottom = 8;
 
-        // Non-scrollable column so centered AUTO-height panel preserves full row heights.
-        ui::Node* list = panel->Add(ui::MakeBox(ui::Axis::Column, 8));
+        ui::Node* list = panel->Add(ui::MakeList(6));
         list->id = "artemis_stream.menu_list";
-
-        std::vector<ui::RowSpec> rows;
-        rows.push_back(ActionRow("artemis_stream.resume", "Resume Stream", [this] { SetMenuOpen(false); }));
-
-        rows.push_back(ChoiceRow(
-            "artemis_stream.touch_mode", "Touch Mode",
-            {"Trackpad (Natural)", "Trackpad (Direct)", "Direct Touch"},
-            [this] { return TouchModeToIndex(touch_router_.Mode()); },
-            [this](int idx) {
-                const auto mode = IndexToTouchMode(idx);
-                touch_router_.SetMode(mode);
-                if (Svc().settings) {
-                    Svc().settings->SetString("console.pcstream.trackpad_mode",
-                                              streaming::ToString(mode));
-                }
-            }));
-
-        rows.push_back(ChoiceRow(
-            "artemis_stream.upscaler", "Upscaler",
-            {"Auto (FSR 1)", "FSR 1 (Sharp)", "FSR 1 (Smooth)", "Neural CNN", "Off"},
-            [this] { return UpscalerModeToIndex(upscaler_mode_); },
-            [this](int idx) {
-                upscaler_mode_ = IndexToUpscalerMode(idx);
-                if (Svc().settings) {
-                    Svc().settings->SetString("console.pcstream.upscaler",
-                                              streaming::ToString(upscaler_mode_));
-                }
-            }));
-
-        rows.push_back(ToggleRow(
-            "artemis_stream.perf_hud", "Performance HUD",
-            [this] { return show_perf_hud_; },
-            [this](bool on) {
-                show_perf_hud_ = on;
-                if (Svc().settings) {
-                    Svc().settings->SetBool("console.pcstream.show_perf_hud", on);
-                }
-            }));
-
-        rows.push_back(ActionRow(
-            "artemis_stream.disconnect", "Quit stream",
-            [this] { DisconnectAndLeave(); },
-            "Stops the stream and restores your PC's monitors"));
-
-        AddRows(list, std::move(rows));
-
-        auto* note = panel->Emplace<ui::Label>(
-            "For Apollo monitor switching, run tools/configure_apollo_virtual_display.ps1 on your PC",
-            theme.text_small);
-        note->tone = ui::Tone::Dim;
-        note->pad_top = 4;
+        if (main) {
+            BuildMenuMain(list, stats);
+        } else {
+            BuildMenuSettings(list, stats);
+        }
 
         if (Svc().input && !Svc().input->TouchOnly()) {
             auto* hints = panel->Emplace<HintLine>(
                 Svc().input->ActiveFamily(),
-                std::vector<HintLine::Item>{{input::Nav::Confirm, "Select"}, {input::Nav::Back, "Resume"}});
+                std::vector<HintLine::Item>{{input::Nav::Confirm, "Select"},
+                                            {input::Nav::Back, main ? "Resume" : "Back"}});
             hints->pad_top = 6;
+        } else if (!main) {
+            auto* back = panel->Emplace<ui::Button>("Back", [this] { OnNav(input::Nav::Back); });
+            back->id = "artemis_stream.back";
         }
+    }
+
+    bool OnNav(input::Nav nav) override {
+        if (!menu_open_) {
+            return false;
+        }
+        if (nav == input::Nav::Up || nav == input::Nav::Down) {
+            return WrapMenuFocus(nav);
+        }
+        if (nav != input::Nav::Back) {
+            return false;
+        }
+        if (menu_view_ == MenuView::Settings) {
+            ShowMenuView(MenuView::Main, "artemis_stream.settings");
+        } else {
+            SetMenuOpen(false);
+        }
+        return true;
     }
 
     void OnHide() override {
@@ -785,6 +938,10 @@ public:
         if (stats.state == streaming::StreamState::Streaming) {
             had_stream_ = true;
         }
+        if (menu_open_ && menu_view_ == MenuView::Settings &&
+            stats.is_emuden_host != menu_built_emuden_host_) {
+            Rebuild(true);
+        }
 
         if (!menu_open_ && stats.state == streaming::StreamState::Streaming) {
             FeedGamepad();
@@ -794,15 +951,17 @@ public:
     bool OnEvent(const input::Event& event) override {
         using Type = input::Event::Type;
         if (event.type == Type::Nav && !event.repeat &&
-            (event.nav == input::Nav::Back || event.nav == input::Nav::Menu ||
-             event.nav == input::Nav::Home)) {
-            if (!menu_open_ &&
-                session_.State() == streaming::StreamState::Connecting &&
+            (event.nav == input::Nav::Menu || event.nav == input::Nav::Home)) {
+            SetMenuOpen(!menu_open_);
+            return true;
+        }
+        if (!menu_open_ && event.type == Type::Nav && !event.repeat && event.nav == input::Nav::Back) {
+            if (session_.State() == streaming::StreamState::Connecting &&
                 !had_stream_ && !has_first_frame_) {
                 DisconnectAndLeave();
                 return true;
             }
-            SetMenuOpen(!menu_open_);
+            SetMenuOpen(true);
             return true;
         }
 
@@ -935,44 +1094,362 @@ public:
         }
 
         if (menu_open_) {
-            canvas.FillRect(area, gfx::Color{6, 10, 18, 175});
+            canvas.FillRect(area, ctx.theme->scrim);
+            const MenuLayout layout = PlaceMenu(area, false);
+            const bool size_changed =
+                menu_area_.w != area.w || menu_area_.h != area.h || layout.panel.w != menu_.panel.w;
+            menu_area_ = area;
+            if (size_changed) {
+                Rebuild(true);
+            }
             Page::Draw(ctx, area);
         }
     }
 
 private:
-    void BeginStream() {
-        started_ = true;
-        const std::string host_id = Param("host_id");
-        const int app_id = std::atoi(Param("app_id").c_str());
-        app_title_ = Param("app_title");
-        if (app_title_.empty()) {
-            app_title_ = "Desktop";
-        }
+    enum class MenuView { Main, Settings };
 
-        const auto host = artemis::FindPairedHost(host_id);
-        if (!host) {
-            Svc().stage->Toast("Paired PC not found.", 3.5f);
-            leaving_ = true;
-            GetStage().Pop();
+    static void AddMenuRows(ui::Node* list, std::vector<ui::RowSpec> rows) {
+        for (ui::RowSpec& spec : rows) {
+            const float h = spec.description.empty() ? MENU_ROW_HEIGHT : 0.0f;
+            std::vector<ui::RowSpec> one;
+            one.push_back(std::move(spec));
+            AddRows(list, std::move(one), h);
+        }
+    }
+
+    bool WrapMenuFocus(input::Nav nav) {
+        ui::Node* list = Root().FindById("artemis_stream.menu_list");
+        if (!list || !Focus() || ui::FindFocusTarget(Root(), Focus(), nav)) {
+            return false;
+        }
+        ui::Node* target = nullptr;
+        for (const auto& child : list->Children()) {
+            if (child->focusable && (!target || nav == input::Nav::Up)) {
+                target = child.get();
+            }
+        }
+        if (!target || target == Focus()) {
+            return false;
+        }
+        SetFocus(target);
+        return true;
+    }
+
+    void ShowMenuView(MenuView view, std::string focus = {}) {
+        const bool same = view == menu_view_;
+        menu_view_ = view;
+        focus_after_build_ = std::move(focus);
+        Rebuild(same);
+    }
+
+    void SaveStreamSetting(const char* key, const std::string& value, bool clears_host_preset) {
+        store::Settings* s = Svc().settings;
+        if (!s) {
             return;
         }
-        host_name_ = host->name;
+        s->SetBool("console.pcstream.defaults_v2", true);
+        s->SetString(std::string("console.pcstream.") + key, value);
+        if (clears_host_preset && !host_id_.empty()) {
+            const std::string preset_key = "streaming.host." + host_id_ + ".preset";
+            if (s->Has(preset_key)) {
+                s->Remove(preset_key);
+                s->SetString("console.pcstream.auto_quality", edit_settings_.auto_quality ? "true" : "false");
+                s->SetString("console.pcstream.quality_preset",
+                             streaming::ToString(edit_settings_.quality_preset));
+                s->SetString("console.pcstream.frame_pacing",
+                             streaming::ToString(edit_settings_.frame_pacing));
+                s->SetString("console.pcstream.bitrate", std::to_string(edit_settings_.bitrate_kbps));
+            }
+        }
+    }
 
-        const streaming::StreamSettings cfg_settings = artemis::ReadConsoleStreamSettingsForHost(host_id);
+    void UpdateRestartNeeded(bool live_bitrate) {
+        const bool next = SettingsRequireRestart(active_settings_, edit_settings_, live_bitrate);
+        if (next != settings_need_restart_) {
+            settings_need_restart_ = next;
+            if (menu_open_ && menu_view_ == MenuView::Settings) {
+                Rebuild(true);
+            }
+        }
+    }
+
+    void ForceCloseActiveApp() {
+        session_.SendAltF4();
+        SetMenuOpen(false);
+        Svc().stage->Toast("Sent Alt+F4 to " + host_name_, 2.5f);
+    }
+
+    void BuildMenuMain(ui::Node* list, const streaming::StreamStats& stats) {
+        std::vector<ui::RowSpec> rows;
+        rows.push_back(ActionRow("artemis_stream.resume", "Resume Stream", [this] { SetMenuOpen(false); }));
+
+        rows.push_back(ChoiceRow(
+            "artemis_stream.touch_mode", "Touch Mode",
+            {"Trackpad (Natural)", "Trackpad (Direct)", "Direct Touch"},
+            [this] { return TouchModeToIndex(touch_router_.Mode()); },
+            [this](int idx) {
+                const auto mode = IndexToTouchMode(idx);
+                touch_router_.SetMode(mode);
+                edit_settings_.trackpad_mode = mode;
+                SaveStreamSetting("trackpad_mode", streaming::ToString(mode), false);
+            }));
+
+        rows.push_back(ChoiceRow(
+            "artemis_stream.upscaler", "Upscaler",
+            {"Auto (FSR 1)", "FSR 1 (Sharp)", "FSR 1 (Smooth)", "Neural CNN", "Off"},
+            [this] { return UpscalerModeToIndex(upscaler_mode_); },
+            [this](int idx) {
+                upscaler_mode_ = IndexToUpscalerMode(idx);
+                edit_settings_.upscaler = upscaler_mode_;
+                SaveStreamSetting("upscaler", streaming::ToString(upscaler_mode_), false);
+            }));
+
+        rows.push_back(ToggleRow(
+            "artemis_stream.perf_hud", "Performance HUD",
+            [this] { return show_perf_hud_; },
+            [this](bool on) {
+                show_perf_hud_ = on;
+                if (Svc().settings) {
+                    Svc().settings->SetBool("console.pcstream.show_perf_hud", on);
+                }
+            }));
+
+        rows.push_back(ValueRow(
+            "artemis_stream.settings", "Stream settings",
+            [this, w = stats.width, h = stats.height, fps = stats.target_fps] {
+                if (settings_need_restart_) {
+                    return std::string("Restart pending");
+                }
+                if (w > 0 && h > 0) {
+                    return std::format("{}x{} {} fps", w, h, fps);
+                }
+                return std::string("Edit");
+            },
+            [this] {
+                ShowMenuView(MenuView::Settings,
+                             settings_need_restart_ ? "artemis_stream.apply_restart"
+                                                    : "artemis_stream.set.bitrate");
+            }));
+
+        rows.push_back(ActionRow(
+            "artemis_stream.force_close", "Force close app",
+            [this] {
+                GetStage().Confirm("Force close app?",
+                                   "Sends Alt+F4 to the open app on " + host_name_ + ".",
+                                   "Close app", [this] { ForceCloseActiveApp(); });
+            },
+            "Sends Alt+F4 to the PC host"));
+
+        rows.push_back(ActionRow(
+            "artemis_stream.disconnect", "Quit stream",
+            [this] { DisconnectAndLeave(); },
+            "Stops the stream and restores your PC's monitors"));
+
+        AddMenuRows(list, std::move(rows));
+    }
+
+    void BuildMenuSettings(ui::Node* list, const streaming::StreamStats& stats) {
+        const bool live_bitrate = stats.is_emuden_host;
+        if (settings_need_restart_) {
+            AddMenuRows(list, {ActionRow("artemis_stream.apply_restart", "Apply & restart stream",
+                                         [this] { RestartStream(); },
+                                         "Reconnects with the updated settings")});
+        }
+
+        auto make_bitrate_row = [&] {
+            ui::RowSpec row = SliderRow(
+                "artemis_stream.set.bitrate", "Bitrate", 0.0f, 150000.0f, 1000.0f,
+                [this] { return static_cast<float>(edit_settings_.bitrate_kbps); },
+                [this, live_bitrate](float val) {
+                    const int raw = static_cast<int>(std::lround(val));
+                    int kbps = 0;
+                    if (raw <= 0 || (edit_settings_.bitrate_kbps == 2000 && raw < 2000)) {
+                        kbps = 0;
+                    } else {
+                        kbps = std::clamp(raw, 2000, 150000);
+                    }
+                    edit_settings_.bitrate_kbps = kbps;
+                    SaveStreamSetting("bitrate", std::to_string(kbps), true);
+                    if (live_bitrate) {
+                        session_.SetBitrateOverrideKbps(kbps);
+                    }
+                    UpdateRestartNeeded(live_bitrate);
+                },
+                [](float val) {
+                    const int kbps = static_cast<int>(std::lround(val));
+                    return kbps <= 0 ? std::string("Auto") : std::format("{} kbps", kbps);
+                });
+            row.description = live_bitrate ? "Applies live" : "Applies on restart";
+            return row;
+        };
+
+        auto live_heading = ui::MakeHeading("Live");
+        live_heading->pad_top = 8;
+        live_heading->pad_bottom = 2;
+        list->Add(std::move(live_heading));
+
+        std::vector<ui::RowSpec> live_rows;
+        if (live_bitrate) {
+            live_rows.push_back(make_bitrate_row());
+        }
+        ui::RowSpec pacing_row = ChoiceRow(
+            "artemis_stream.set.frame_pacing", "Frame pacing",
+            {"Warp Low-Latency", "Balanced", "Smooth"},
+            [this] { return FramePacingToIndex(edit_settings_.frame_pacing); },
+            [this](int idx) {
+                const auto mode = IndexToFramePacing(idx);
+                edit_settings_.frame_pacing = mode;
+                SaveStreamSetting("frame_pacing", streaming::ToString(mode), true);
+                session_.SetFramePacingMode(mode);
+            });
+        pacing_row.description = "Applies live";
+        live_rows.push_back(std::move(pacing_row));
+        AddMenuRows(list, std::move(live_rows));
+
+        auto restart_heading = ui::MakeHeading("Restart to apply");
+        restart_heading->pad_top = 10;
+        restart_heading->pad_bottom = 2;
+        list->Add(std::move(restart_heading));
+
+        std::vector<ui::RowSpec> restart_rows;
+        if (!live_bitrate) {
+            restart_rows.push_back(make_bitrate_row());
+        }
+        restart_rows.push_back(ToggleRow(
+            "artemis_stream.set.auto_quality", "Automatic quality",
+            [this] { return edit_settings_.auto_quality; },
+            [this, live_bitrate](bool on) {
+                edit_settings_.auto_quality = on;
+                SaveStreamSetting("auto_quality", on ? "true" : "false", true);
+                UpdateRestartNeeded(live_bitrate);
+            }));
+
+        restart_rows.push_back(ChoiceRow(
+            "artemis_stream.set.quality_preset", "Quality preset",
+            {"Automatic", "Ultra LAN", "Balanced", "Low Latency", "Cellular"},
+            [this] { return QualityPresetToIndex(edit_settings_.quality_preset); },
+            [this, live_bitrate](int idx) {
+                const auto preset = IndexToQualityPreset(idx);
+                edit_settings_.quality_preset = preset;
+                SaveStreamSetting("quality_preset", streaming::ToString(preset), true);
+                UpdateRestartNeeded(live_bitrate);
+            }));
+
+        restart_rows.push_back(ChoiceRow(
+            "artemis_stream.set.resolution", "Resolution", ResolutionLabels(),
+            [this] { return ValueIndex(ResolutionValues(), edit_settings_.resolution); },
+            [this, live_bitrate](int idx) {
+                const auto& vals = ResolutionValues();
+                if (idx >= 0 && static_cast<std::size_t>(idx) < vals.size()) {
+                    edit_settings_.resolution = vals[static_cast<std::size_t>(idx)];
+                    SaveStreamSetting("resolution", edit_settings_.resolution, false);
+                    UpdateRestartNeeded(live_bitrate);
+                }
+            }));
+
+        restart_rows.push_back(ChoiceRow(
+            "artemis_stream.set.fps", "Frame rate", FpsLabels(),
+            [this] { return ValueIndex(FpsValues(), edit_settings_.fps); },
+            [this, live_bitrate](int idx) {
+                const auto& vals = FpsValues();
+                if (idx >= 0 && static_cast<std::size_t>(idx) < vals.size()) {
+                    edit_settings_.fps = vals[static_cast<std::size_t>(idx)];
+                    SaveStreamSetting("fps", edit_settings_.fps, false);
+                    UpdateRestartNeeded(live_bitrate);
+                }
+            }));
+
+        restart_rows.push_back(ChoiceRow(
+            "artemis_stream.set.codec", "Video codec",
+            {"Automatic", "AV1", "HEVC (H.265)", "H.264", "DenWave (4:4:4)"},
+            [this] { return CodecToIndex(edit_settings_.codec); },
+            [this, live_bitrate](int idx) {
+                const auto codec = IndexToCodec(idx);
+                edit_settings_.codec = codec;
+                SaveStreamSetting("codec", streaming::ToString(codec), false);
+                UpdateRestartNeeded(live_bitrate);
+            }));
+
+        restart_rows.push_back(ToggleRow(
+            "artemis_stream.set.hdr", "HDR10 streaming",
+            [this] { return edit_settings_.hdr; },
+            [this, live_bitrate](bool on) {
+                edit_settings_.hdr = on;
+                SaveStreamSetting("hdr", on ? "true" : "false", false);
+                UpdateRestartNeeded(live_bitrate);
+            }));
+
+        restart_rows.push_back(ToggleRow(
+            "artemis_stream.set.virtual_display", "Virtual display",
+            [this] { return edit_settings_.virtual_display; },
+            [this, live_bitrate](bool on) {
+                edit_settings_.virtual_display = on;
+                SaveStreamSetting("virtual_display", on ? "true" : "false", false);
+                UpdateRestartNeeded(live_bitrate);
+            }));
+
+        restart_rows.push_back(ChoiceRow(
+            "artemis_stream.set.audio_mode", "Audio channels",
+            {"Stereo (2.0)", "Surround 5.1", "Surround 7.1"},
+            [this] { return AudioModeToIndex(edit_settings_.audio_mode); },
+            [this, live_bitrate](int idx) {
+                const auto mode = IndexToAudioMode(idx);
+                edit_settings_.audio_mode = mode;
+                SaveStreamSetting("audio_mode", streaming::ToString(mode), false);
+                UpdateRestartNeeded(live_bitrate);
+            }));
+
+        AddMenuRows(list, std::move(restart_rows));
+    }
+
+    void ResetFrameStateForRestart() {
+#if defined(__ANDROID__)
+        const EGLDisplay dpy = eglGetCurrentDisplay();
+        if (dpy != EGL_NO_DISPLAY && egl_calls_.DestroyImage) {
+            if (active_egl_image_ != EGL_NO_IMAGE_KHR) {
+                egl_calls_.DestroyImage(dpy, active_egl_image_);
+                active_egl_image_ = EGL_NO_IMAGE_KHR;
+            }
+            if (prev_egl_image_ != EGL_NO_IMAGE_KHR) {
+                egl_calls_.DestroyImage(dpy, prev_egl_image_);
+                prev_egl_image_ = EGL_NO_IMAGE_KHR;
+            }
+        }
+#endif
+        active_hw_owner_.reset();
+        prev_hw_owner_.reset();
+        current_frame_ = {};
+        uploaded_seq_ = 0;
+        frame_dirty_ = false;
+        tex_w_ = tex_h_ = 0;
+        had_stream_ = false;
+        has_first_frame_ = false;
+        has_last_gp_ = false;
+        last_gp_ = {};
+        active_upscaler_tag_.clear();
+        active_fingers_.clear();
+        touch_router_.Reset();
+    }
+
+    void StartSessionWithCurrentSettings(const streaming::HostProfile& host) {
+        active_host_ = host;
+        host_name_ = host.name;
+
+        const streaming::StreamSettings cfg_settings = artemis::ReadConsoleStreamSettingsForHost(host_id_);
+        active_settings_ = cfg_settings;
+        edit_settings_ = cfg_settings;
+        settings_need_restart_ = false;
         touch_router_.SetMode(cfg_settings.trackpad_mode);
         upscaler_mode_ = cfg_settings.upscaler;
-        if (Svc().settings) {
-            show_perf_hud_ = Svc().settings->GetBool("console.pcstream.show_perf_hud", false);
-        }
         if (Svc().input) {
             Svc().input->SetNavFromPads(false);
         }
         wait_release_ = true;
 
         streaming::StreamSessionConfig cfg;
-        cfg.host = *host;
-        cfg.app_id = app_id;
+        cfg.host = host;
+        cfg.app_id = app_id_;
         cfg.app_title = app_title_;
         cfg.streaming_dir = artemis::StreamingDir();
         cfg.client_caps = artemis::LocalClientCaps();
@@ -988,6 +1465,41 @@ private:
             pal::RequestMainRefresh(*Svc().window, static_cast<float>(cfg.client_caps.display_refresh_hz));
         }
         session_.Start(cfg);
+    }
+
+    void RestartStream() {
+        const auto host = artemis::FindPairedHost(host_id_);
+        const streaming::HostProfile target = host ? *host : active_host_;
+        session_.Stop();
+        ResetFrameStateForRestart();
+        menu_open_ = false;
+        menu_view_ = MenuView::Main;
+        focus_after_build_.clear();
+        StartSessionWithCurrentSettings(target);
+        Svc().stage->Toast("Restarting stream...", 2.5f);
+        Rebuild();
+    }
+
+    void BeginStream() {
+        started_ = true;
+        host_id_ = Param("host_id");
+        app_id_ = std::atoi(Param("app_id").c_str());
+        app_title_ = Param("app_title");
+        if (app_title_.empty()) {
+            app_title_ = "Desktop";
+        }
+
+        const auto host = artemis::FindPairedHost(host_id_);
+        if (!host) {
+            Svc().stage->Toast("Paired PC not found.", 3.5f);
+            leaving_ = true;
+            GetStage().Pop();
+            return;
+        }
+        if (Svc().settings) {
+            show_perf_hud_ = Svc().settings->GetBool("console.pcstream.show_perf_hud", false);
+        }
+        StartSessionWithCurrentSettings(*host);
     }
 
     void ReleaseHostGamepad() {
@@ -1016,10 +1528,12 @@ private:
         }
         if (open) {
             ReleaseHostGamepad();
+            menu_view_ = MenuView::Main;
             focus_after_build_ = "artemis_stream.resume";
             active_fingers_.clear();
             touch_router_.Reset();
         } else {
+            menu_view_ = MenuView::Main;
             focus_after_build_.clear();
             wait_release_ = true;
         }
@@ -1869,6 +2383,9 @@ private:
     bool frame_dirty_ = false;
     bool started_ = false;
     bool menu_open_ = false;
+    MenuView menu_view_ = MenuView::Main;
+    bool menu_built_emuden_host_ = false;
+    bool settings_need_restart_ = false;
     bool show_perf_hud_ = false;
     mutable std::array<float, 60> hud_rtt_hist_{};
     mutable std::size_t hud_hist_at_ = 0;
@@ -1887,8 +2404,15 @@ private:
     double touch_max_travel_ = 0.0;
 
     std::string focus_after_build_;
+    std::string host_id_;
+    int app_id_ = 0;
+    streaming::HostProfile active_host_;
+    streaming::StreamSettings active_settings_;
+    streaming::StreamSettings edit_settings_;
     std::string host_name_;
     std::string app_title_;
+    MenuLayout menu_{};
+    gfx::Rect menu_area_{};
     gfx::Rect last_area_{};
     gfx::Rect last_video_rect_{};
 
