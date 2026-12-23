@@ -871,6 +871,20 @@ struct ReverseHostBridge::Impl {
         std::vector<std::uint32_t> parent_slash24s;
         double last_detect_t = -1000.0;
         double last_sweep_t = -1000.0;
+        double last_iface_check_t = -1000.0;
+        std::vector<std::uint32_t> last_local_ips;
+        std::uint32_t hairpin_skip_ip = 0;
+        double hairpin_skip_until = 0.0;
+
+        auto snapshot_local_ips = [] {
+            std::vector<std::uint32_t> ips;
+            for (const pal::net::Interface& iface : pal::net::LocalInterfaces()) {
+                ips.push_back(iface.ip);
+            }
+            std::sort(ips.begin(), ips.end());
+            return ips;
+        };
+        last_local_ips = snapshot_local_ips();
 
         bool has_peer = false;
         bool mux_ready = false;
@@ -1019,6 +1033,10 @@ struct ReverseHostBridge::Impl {
                     if (is_wan_pkt && !match_wan_target_token(ann->wan_token, now)) {
                         continue; // Reject unauthorized public/WAN host punch packets.
                     }
+                    if (!is_wan_pkt && hairpin_skip_ip != 0 && dg->from.ip == hairpin_skip_ip &&
+                        now < hairpin_skip_until) {
+                        continue;
+                    }
                     if (ann->session_id == 0) {
                         // Phase 1 punch probe from host: echo unicast so host allocates session_id + observed IP.
                         send_punch(dg->from, 0, is_wan_pkt, is_wan_pkt ? std::string_view(ann->wan_token) : std::string_view{});
@@ -1064,6 +1082,20 @@ struct ReverseHostBridge::Impl {
 
         while (!stop.load(std::memory_order_acquire) && sibling_sock) {
             const double now = pal::NowSeconds();
+            if (now - last_iface_check_t >= 1.0) {
+                last_iface_check_t = now;
+                std::vector<std::uint32_t> cur_ips = snapshot_local_ips();
+                if (cur_ips != last_local_ips) {
+                    last_local_ips = std::move(cur_ips);
+                    hairpin_skip_ip = 0;
+                    hairpin_skip_until = 0.0;
+                    last_detect_t = -1000.0;
+                    last_sweep_t = -1000.0;
+                    if (has_peer && !peer_is_wan) {
+                        drop_sibling();
+                    }
+                }
+            }
             bool did_work = drain_udp(now);
 
             // Handle STUN probe refresh requests (and keepalive every 25s when on WAN).
@@ -1126,6 +1158,27 @@ struct ReverseHostBridge::Impl {
                                     !observed_client_ip.empty() ? observed_client_ip
                                     : (!hello->client_observed_ip.empty() ? hello->client_observed_ip
                                                                           : PickClientLanIpForSender(peer.ip));
+                                const bool peer_is_loopback =
+                                    ((peer.ip & 0xFF000000u) == 0x7F000000u);
+                                if (!peer_is_wan && !hello->is_wan && !peer_is_loopback &&
+                                    !hello->address.empty() && hello->address != "127.0.0.1") {
+                                    if (const auto parsed_lan = pal::net::Address::Parse(hello->address);
+                                        parsed_lan && IsPrivateIpv4(parsed_lan->ip)) {
+                                        const std::uint16_t probe_port =
+                                            hello->http_port != 0 ? hello->http_port : 47989;
+                                        if (auto direct = pal::net::ConnectTcp(hello->address, probe_port, 300);
+                                            direct && (*direct) && (*direct)->IsOpen()) {
+                                            log::Info("artemis",
+                                                      "[SiblingBridge] Skipping hairpin bridge to '{}' ({}) via {}: directly reachable on LAN",
+                                                      hello->host_name, hello->address, host_wan_ip);
+                                            hairpin_skip_ip = peer.ip;
+                                            hairpin_skip_until = now + 20.0;
+                                            last_sweep_t = now + 17.0;
+                                            drop_sibling();
+                                            break;
+                                        }
+                                    }
+                                }
                                 ActiveEntry entry;
                                 if (mux && mux->Init(active_tid, *hello, host_wan_ip, eff_client_ip, host_wan_ip, entry)) {
                                     entry.is_wan = peer_is_wan || hello->is_wan;
@@ -1151,6 +1204,9 @@ struct ReverseHostBridge::Impl {
                 }
                 if (proto_err) {
                     drop_sibling();
+                    continue;
+                }
+                if (!has_peer) {
                     continue;
                 }
 
