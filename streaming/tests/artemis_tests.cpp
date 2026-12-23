@@ -3052,6 +3052,12 @@ TEST_CASE("stream session live controls: bitrate override, frame pacing, and Alt
     // Safe to call before or after Start.
     sess.SendAltF4();
 
+    CHECK_FALSE(sess.Suspended());
+    sess.SetSuspended(true);
+    CHECK(sess.Suspended());
+    sess.SetSuspended(false);
+    CHECK_FALSE(sess.Suspended());
+
     const auto alt_down = EncodeKeyboardPacket(0xA4u, true, 0x04u);
     REQUIRE(alt_down.size() == 14);
     CHECK(alt_down[4] == 0x03);

@@ -151,6 +151,14 @@ void HapticTick() {
     }
 }
 
+void SetStreamKeepAwake(bool hold) {
+    const jni::ActivityCall call;
+    if (const jmethodID method = call.Method("streamKeepAwake", "(Z)V")) {
+        call.env->CallStaticVoidMethod(call.activity_class, method, static_cast<jboolean>(hold));
+        call.Threw();
+    }
+}
+
 TrimLevel TakeTrimRequest() {
     const int level = g_trim_request.exchange(0, std::memory_order_acq_rel);
     return level >= 2 ? TrimLevel::Aggressive : (level == 1 ? TrimLevel::Moderate : TrimLevel::None);

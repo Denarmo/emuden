@@ -13,8 +13,10 @@ import android.content.res.Configuration;
 import android.graphics.Insets;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
@@ -60,6 +62,9 @@ public class EmuDenActivity extends SDLActivity {
     private volatile int[] safeInsets = new int[4];
     private int orientationMode = -1;
     private Vibrator vibrator;
+    private static final Object STREAM_LOCK_GUARD = new Object();
+    private PowerManager.WakeLock streamWakeLock;
+    private WifiManager.WifiLock streamWifiLock;
 
     @Override
     protected String[] getLibraries() {
@@ -171,6 +176,7 @@ public class EmuDenActivity extends SDLActivity {
     @Override
     protected void onDestroy() {
         visible = false;
+        streamKeepAwake(false);
         tellStopped(false); // the loop must see the quit that follows
         AppList.unwatch(this);
         AppBeside.unwatch(this);
@@ -761,6 +767,68 @@ public class EmuDenActivity extends SDLActivity {
 
     private static native void nativeStopped(boolean stopped);
     private static native void nativeTrimMemory(boolean aggressive);
+
+    /** Holds a partial CPU wake lock and low-latency Wi-Fi lock while a PC stream is active. */
+    public static void streamKeepAwake(boolean hold) {
+        synchronized (STREAM_LOCK_GUARD) {
+            EmuDenActivity activity = self;
+            if (hold) {
+                if (activity == null) {
+                    return;
+                }
+                try {
+                    if (activity.streamWakeLock == null) {
+                        PowerManager pm = (PowerManager) activity.getApplicationContext()
+                                .getSystemService(POWER_SERVICE);
+                        if (pm != null) {
+                            activity.streamWakeLock = pm.newWakeLock(
+                                    PowerManager.PARTIAL_WAKE_LOCK, "emuden:pcstream");
+                            activity.streamWakeLock.setReferenceCounted(false);
+                        }
+                    }
+                    if (activity.streamWakeLock != null && !activity.streamWakeLock.isHeld()) {
+                        activity.streamWakeLock.acquire();
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "stream wake lock could not be acquired", e);
+                }
+                try {
+                    if (activity.streamWifiLock == null) {
+                        WifiManager wm = (WifiManager) activity.getApplicationContext()
+                                .getSystemService(WIFI_SERVICE);
+                        if (wm != null) {
+                            @SuppressWarnings("deprecation")
+                            int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                            activity.streamWifiLock = wm.createWifiLock(mode, "emuden:pcstream");
+                            activity.streamWifiLock.setReferenceCounted(false);
+                        }
+                    }
+                    if (activity.streamWifiLock != null && !activity.streamWifiLock.isHeld()) {
+                        activity.streamWifiLock.acquire();
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "stream wifi lock could not be acquired", e);
+                }
+            } else if (activity != null) {
+                try {
+                    if (activity.streamWakeLock != null && activity.streamWakeLock.isHeld()) {
+                        activity.streamWakeLock.release();
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "stream wake lock could not be released", e);
+                }
+                try {
+                    if (activity.streamWifiLock != null && activity.streamWifiLock.isHeld()) {
+                        activity.streamWifiLock.release();
+                    }
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "stream wifi lock could not be released", e);
+                }
+            }
+        }
+    }
 
     /** Called from native code (platform/src/android). */
     public static HttpCall httpOpen(String url, String method, String[] headers, int timeoutSeconds,

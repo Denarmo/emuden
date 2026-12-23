@@ -784,6 +784,7 @@ public:
             LiveStreamScreen() = nullptr;
         }
         session_.Stop();
+        pal::SetStreamKeepAwake(false);
         if (Svc().window) {
             pal::RequestMainRefresh(*Svc().window, 0.0f);
         }
@@ -796,6 +797,7 @@ public:
     void StopForExit() {
         leaving_ = true;
         session_.Stop();
+        pal::SetStreamKeepAwake(false);
         if (Svc().window) {
             pal::RequestMainRefresh(*Svc().window, 0.0f);
         }
@@ -907,6 +909,7 @@ public:
 
     void OnHide() override {
         session_.Stop();
+        pal::SetStreamKeepAwake(false);
         if (Svc().window) {
             pal::RequestMainRefresh(*Svc().window, 0.0f);
         }
@@ -918,6 +921,28 @@ public:
     void Update(ui::Context&) override {
         if (leaving_) {
             return;
+        }
+        const bool hidden = pal::MainWindowHidden();
+        if (hidden != stream_suspended_) {
+            stream_suspended_ = hidden;
+            if (hidden) {
+                ReleaseHostGamepad();
+                active_fingers_.clear();
+                touch_router_.Reset();
+                session_.SetSuspended(true);
+                log::Info("artemis", "Screen turned off/hidden; keeping PC stream alive (suspended).");
+            } else {
+                session_.SetSuspended(false);
+                wait_release_ = true;
+                if (Svc().window) {
+                    const auto caps = artemis::LocalClientCaps();
+                    if (caps.display_refresh_hz > 0) {
+                        pal::RequestMainRefresh(*Svc().window,
+                                                static_cast<float>(caps.display_refresh_hz));
+                    }
+                }
+                log::Info("artemis", "Screen turned on; resuming PC stream.");
+            }
         }
         if (!focus_after_build_.empty()) {
             if (ui::Node* node = Root().FindById(focus_after_build_)) {
@@ -943,7 +968,7 @@ public:
             Rebuild(true);
         }
 
-        if (!menu_open_ && stats.state == streaming::StreamState::Streaming) {
+        if (!stream_suspended_ && !menu_open_ && stats.state == streaming::StreamState::Streaming) {
             FeedGamepad();
         }
     }
@@ -1068,6 +1093,9 @@ public:
 
     void Draw(ui::Context& ctx, const gfx::Rect& area) override {
         last_area_ = area;
+        if (stream_suspended_ || pal::MainWindowHidden()) {
+            return;
+        }
         gfx::Canvas& canvas = *ctx.canvas;
         canvas.FillRect(area, gfx::Color::Rgb(0x000000));
 
@@ -1464,7 +1492,12 @@ private:
         if (Svc().window && cfg.client_caps.display_refresh_hz > 0) {
             pal::RequestMainRefresh(*Svc().window, static_cast<float>(cfg.client_caps.display_refresh_hz));
         }
+        stream_suspended_ = pal::MainWindowHidden();
+        pal::SetStreamKeepAwake(true);
         session_.Start(cfg);
+        if (stream_suspended_) {
+            session_.SetSuspended(true);
+        }
     }
 
     void RestartStream() {
@@ -1547,6 +1580,7 @@ public:
         }
         leaving_ = true;
         session_.Stop();
+        pal::SetStreamKeepAwake(false);
         if (Svc().window) {
             pal::RequestMainRefresh(*Svc().window, 0.0f);
         }
@@ -2391,6 +2425,7 @@ private:
     mutable std::size_t hud_hist_at_ = 0;
     bool had_stream_ = false;
     bool has_first_frame_ = false;
+    bool stream_suspended_ = false;
     bool leaving_ = false;
     bool prev_chord_ = false;
     bool prev_guide_ = false;
@@ -2455,18 +2490,9 @@ bool HoldArtemisQuit() {
     return false;
 }
 
-void OnArtemisTrim(bool aggressive) {
-    if (aggressive && pal::MainWindowHidden()) {
-        if (ArtemisStreamScreen* screen = LiveStreamScreen()) {
-            screen->DisconnectAndLeave();
-        }
-    }
-}
-
 } // namespace
 
 DEN_REGISTER_SCREEN("artemis_stream", ArtemisStreamScreen);
 DEN_REGISTER_QUIT_HOLD(HoldArtemisQuit);
-DEN_REGISTER_TRIM(OnArtemisTrim);
 
 } // namespace den::app

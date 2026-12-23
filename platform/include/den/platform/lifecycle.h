@@ -22,6 +22,8 @@ bool PrepareFrame();
 bool EventPumpHeld();
 /// Subtle tactile pulse when the user presses a touch control (no-op on desktop).
 void HapticTick();
+/// Keeps the CPU and Wi-Fi awake while a PC stream is active so screen-off doesn't drop it.
+void SetStreamKeepAwake(bool hold);
 
 enum class TrimLevel { None, Moderate, Aggressive };
 /// Returns and clears any pending OS/lifecycle memory trim request. Main thread.

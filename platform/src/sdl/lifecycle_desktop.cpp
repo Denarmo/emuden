@@ -111,6 +111,8 @@ void SetPlatformOrientation(Orientation) {}
 
 void HapticTick() {}
 
+void SetStreamKeepAwake(bool) {}
+
 TrimLevel TakeTrimRequest() {
     const int level = g_trim_request.exchange(0, std::memory_order_acq_rel);
     return level >= 2 ? TrimLevel::Aggressive : (level == 1 ? TrimLevel::Moderate : TrimLevel::None);

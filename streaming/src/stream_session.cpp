@@ -994,6 +994,8 @@ void StreamSession::Start(const StreamSessionConfig& config) {
     {
         std::lock_guard lock(stop_mu_);
         stop_requested_.store(false, std::memory_order_release);
+        suspended_.store(false, std::memory_order_release);
+        resume_idr_pending_.store(false, std::memory_order_release);
         idr_requested_.store(false, std::memory_order_release);
         alt_f4_requested_.store(false, std::memory_order_release);
         bitrate_update_pending_.store(false, std::memory_order_release);
@@ -1171,6 +1173,34 @@ void StreamSession::SetFramePacingMode(FramePacingMode mode) {
     frame_pacing_mode_.store(mode, std::memory_order_release);
     std::lock_guard lock(state_mu_);
     stats_.frame_pacing = mode;
+}
+
+void StreamSession::SetSuspended(bool suspended) {
+    const bool prev = suspended_.exchange(suspended, std::memory_order_acq_rel);
+    if (prev == suspended) {
+        return;
+    }
+    if (suspended) {
+        {
+            std::lock_guard q_lock(video_queue_mu_);
+            video_frame_queue_.clear();
+        }
+        video_queue_cv_.notify_all();
+    } else {
+        last_peer_rx_s_.store(pal::NowSeconds(), std::memory_order_release);
+        {
+            std::lock_guard q_lock(video_queue_mu_);
+            video_frame_queue_.clear();
+        }
+        {
+            std::lock_guard f_lock(frame_mu_);
+            last_frame_take_s_ = -1.0;
+        }
+        decoder_recovery_requested_.store(true, std::memory_order_release);
+        resume_idr_pending_.store(true, std::memory_order_release);
+        idr_requested_.store(true, std::memory_order_release);
+        video_queue_cv_.notify_all();
+    }
 }
 
 void StreamSession::RequestIdrFrame() {
@@ -1861,7 +1891,8 @@ void StreamSession::ControlLoop(std::string host_address,
         if (connected && !stop_requested_.load(std::memory_order_acquire)) {
             const double timeout_s = keepalive_timeout_s_.load(std::memory_order_acquire);
             const double last_rx = last_peer_rx_s_.load(std::memory_order_acquire);
-            if (timeout_s > 0.0 && last_rx > 0.0 && (now - last_rx) >= timeout_s) {
+            if (!suspended_.load(std::memory_order_acquire) &&
+                timeout_s > 0.0 && last_rx > 0.0 && (now - last_rx) >= timeout_s) {
                 const std::string err = "Connection to host PC lost.";
                 log::Warn("artemis", "[ENet control] {} (no packets from host for {:.1f} s)", err, now - last_rx);
                 connection_lost_.store(true, std::memory_order_release);
@@ -2016,6 +2047,7 @@ void StreamSession::VideoLoop(std::string host_address,
     double last_idr_req = 0.0;
     double last_warn_log = 0.0;
     bool saw_video_packet = false;
+    bool video_was_suspended = false;
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const double now = pal::NowSeconds();
@@ -2030,6 +2062,18 @@ void StreamSession::VideoLoop(std::string host_address,
 
         if (decoder_recovery_requested_.exchange(false, std::memory_order_acq_rel)) {
             depacketizer.RequestRecovery();
+        }
+        const bool video_suspended = suspended_.load(std::memory_order_acquire);
+        if (video_suspended && !video_was_suspended) {
+            video_was_suspended = true;
+            depacketizer.RequestRecovery();
+            std::lock_guard q_lock(video_queue_mu_);
+            video_frame_queue_.clear();
+        } else if (!video_suspended && video_was_suspended) {
+            video_was_suspended = false;
+            depacketizer.RequestRecovery();
+            RequestIdrFrame();
+            last_idr_req = now;
         }
 
         bool got_packet = false;
@@ -2048,6 +2092,9 @@ void StreamSession::VideoLoop(std::string host_address,
             }
             saw_video_packet = true;
             last_peer_rx_s_.store(now, std::memory_order_release);
+            if (video_suspended) {
+                continue;
+            }
             const bool was_waiting = depacketizer.WaitingForIdr();
             bool needs_idr = false;
             auto frames = depacketizer.PushDatagram(dg->data, needs_idr);
@@ -2085,7 +2132,7 @@ void StreamSession::VideoLoop(std::string host_address,
             }
         }
 
-        if (saw_video_packet && depacketizer.WaitingForIdr() && now - last_idr_req >= 0.25) {
+        if (!video_suspended && saw_video_packet && depacketizer.WaitingForIdr() && now - last_idr_req >= 0.25) {
             RequestIdrFrame();
             last_idr_req = now;
         }
@@ -2180,6 +2227,14 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             video_frame_queue_.pop_front();
         }
 
+        if (suspended_.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (resume_idr_pending_.exchange(false, std::memory_order_acq_rel)) {
+            decoder_awaiting_idr = true;
+            need_flush_before_idr = true;
+            RequestIdrFrame();
+        }
         if (decoder_awaiting_idr && !df.is_idr) {
             continue;
         }
@@ -2321,8 +2376,20 @@ void StreamSession::AudioLoop(std::string host_address,
     }
 
     std::vector<std::int16_t> pcm;
+    bool audio_paused = false;
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const double now = pal::NowSeconds();
+        const bool audio_suspended = suspended_.load(std::memory_order_acquire);
+        if (audio_stream && audio_suspended != audio_paused) {
+            audio_paused = audio_suspended;
+            if (audio_suspended) {
+                SDL_ClearAudioStream(audio_stream);
+                SDL_PauseAudioStreamDevice(audio_stream);
+            } else {
+                SDL_ClearAudioStream(audio_stream);
+                SDL_ResumeAudioStreamDevice(audio_stream);
+            }
+        }
         if (!peer_ready && sibling_punch_dst && now - last_punch_sent >= 0.10) {
             sock->SendTo(*sibling_punch_dst, punch_bytes);
             last_punch_sent = now;
@@ -2354,7 +2421,7 @@ void StreamSession::AudioLoop(std::string host_address,
                 continue;
             }
             last_peer_rx_s_.store(now, std::memory_order_release);
-            if (decoder && audio_stream) {
+            if (!audio_suspended && decoder && audio_stream) {
                 const std::span<const std::uint8_t> opus(dg->data.data() + 12, dg->data.size() - 12);
                 if (decoder->Decode(opus, pcm) && !pcm.empty()) {
                     const int queued = SDL_GetAudioStreamQueued(audio_stream);

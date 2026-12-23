@@ -303,6 +303,12 @@ public:
     void SendAltF4();
     void SetBitrateOverrideKbps(int kbps);
     void SetFramePacingMode(FramePacingMode mode);
+    /// Suspends decode/audio and keepalive timeouts while keeping control and UDP pings alive
+    /// (e.g., when a handheld screen turns off). Resuming resets timers and requests an IDR frame.
+    void SetSuspended(bool suspended);
+    bool Suspended() const {
+        return suspended_.load(std::memory_order_acquire);
+    }
     void RequestIdrFrame();
 
 private:
@@ -338,6 +344,8 @@ private:
     StreamStats stats_;
 
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> suspended_{false};
+    std::atomic<bool> resume_idr_pending_{false};
     std::atomic<bool> idr_requested_{false};
     std::atomic<bool> alt_f4_requested_{false};
     std::atomic<bool> bitrate_update_pending_{false};
