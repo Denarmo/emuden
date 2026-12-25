@@ -249,6 +249,36 @@ public:
                         up_row.description =
                             "Upscales lower-resolution streams (720p, 540p, 480p) on this device's GPU";
                         setting_rows.push_back(std::move(up_row));
+
+                        ui::RowSpec sharp_row = SliderRow(
+                            "console.pcstream.sharpness", "Sharpening", 0.0f, 100.0f, 5.0f,
+                            [] {
+                                const std::string raw =
+                                    Svc().settings->GetString("console.pcstream.sharpness", "");
+                                if (!raw.empty()) {
+                                    const int val = static_cast<int>(std::strtol(raw.c_str(), nullptr, 10));
+                                    if (val >= 0) {
+                                        return static_cast<float>(std::clamp(val, 0, 100));
+                                    }
+                                }
+                                const std::string up =
+                                    Svc().settings->GetString("console.pcstream.upscaler", "auto");
+                                if (up == "fsr1_sharp") return 70.0f;
+                                if (up == "fsr1_smooth") return 45.0f;
+                                if (up == "neural") return 55.0f;
+                                return 0.0f;
+                            },
+                            [](float val) {
+                                const int pct = std::clamp(static_cast<int>(std::lround(val)), 0, 100);
+                                Svc().settings->SetString("console.pcstream.sharpness",
+                                                          std::to_string(pct));
+                            },
+                            [](float val) {
+                                const int pct = std::clamp(static_cast<int>(std::lround(val)), 0, 100);
+                                return pct <= 0 ? std::string("Off") : std::format("{}%", pct);
+                            });
+                        sharp_row.description = "Adjusts RCAS sharpening strength (0% = Off)";
+                        setting_rows.push_back(std::move(sharp_row));
                     }
                 }
             }
@@ -319,6 +349,8 @@ public:
                                              for (const std::string& k : keys_to_reset) {
                                                  Svc().settings->Remove(k);
                                              }
+                                             Svc().settings->Remove("console.pcstream.upscaler");
+                                             Svc().settings->Remove("console.pcstream.sharpness");
                                              Svc().settings->Remove("console.pcstream.show_perf_hud");
                                              Svc().settings->SetBool("console.pcstream.defaults_v2", true);
                                              Svc().stage->Toast("Stream settings reset");

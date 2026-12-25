@@ -610,6 +610,22 @@ streaming::UpscalerMode IndexToUpscalerMode(int idx) {
     }
 }
 
+int DefaultSharpnessPct(streaming::UpscalerMode eff_up, bool is_upscaling) {
+    switch (eff_up) {
+    case streaming::UpscalerMode::Fsr1Sharp:
+        return 70;
+    case streaming::UpscalerMode::Fsr1Smooth:
+        return 45;
+    case streaming::UpscalerMode::Neural:
+        return 55;
+    case streaming::UpscalerMode::Auto:
+        return is_upscaling ? 70 : 0;
+    case streaming::UpscalerMode::Off:
+        return 0;
+    }
+    return 0;
+}
+
 int QualityPresetToIndex(streaming::QualityPreset p) {
     switch (p) {
     case streaming::QualityPreset::Auto:
@@ -1233,6 +1249,25 @@ private:
                 SaveStreamSetting("upscaler", streaming::ToString(upscaler_mode_), false);
             }));
 
+        rows.push_back(SliderRow(
+            "artemis_stream.sharpness", "Sharpening", 0.0f, 100.0f, 5.0f,
+            [this] {
+                if (sharpness_pct_ >= 0) {
+                    return static_cast<float>(std::clamp(sharpness_pct_, 0, 100));
+                }
+                return static_cast<float>(DefaultSharpnessPct(upscaler_mode_, last_is_upscaling_));
+            },
+            [this](float val) {
+                const int pct = std::clamp(static_cast<int>(std::lround(val)), 0, 100);
+                sharpness_pct_ = pct;
+                edit_settings_.sharpness = pct;
+                SaveStreamSetting("sharpness", std::to_string(pct), false);
+            },
+            [](float val) {
+                const int pct = std::clamp(static_cast<int>(std::lround(val)), 0, 100);
+                return pct <= 0 ? std::string("Off") : std::format("{}%", pct);
+            }));
+
         rows.push_back(ToggleRow(
             "artemis_stream.perf_hud", "Performance HUD",
             [this] { return show_perf_hud_; },
@@ -1470,6 +1505,7 @@ private:
         settings_need_restart_ = false;
         touch_router_.SetMode(cfg_settings.trackpad_mode);
         upscaler_mode_ = cfg_settings.upscaler;
+        sharpness_pct_ = cfg_settings.sharpness;
         if (Svc().input) {
             Svc().input->SetNavFromPads(false);
         }
@@ -2042,23 +2078,30 @@ private:
         const int dst_px_w = std::max(1, static_cast<int>(std::lround(dst.w * s)));
         const int dst_px_h = std::max(1, static_cast<int>(std::lround(dst.h * s)));
         const bool is_upscaling = (src_w < dst_px_w - 8) || (src_h < dst_px_h - 8);
+        last_is_upscaling_ = is_upscaling;
 
         streaming::UpscalerMode eff_up = upscaler_mode_;
         if (eff_up == streaming::UpscalerMode::Auto) {
             eff_up = is_upscaling ? streaming::UpscalerMode::Fsr1Sharp : streaming::UpscalerMode::Off;
         }
-        const bool can_fsr = (fsr_easu_program_ != 0 && fsr_rcas_program_ != 0);
+        const int eff_sharp_pct =
+            sharpness_pct_ >= 0 ? std::clamp(sharpness_pct_, 0, 100)
+                                : DefaultSharpnessPct(eff_up, is_upscaling);
+        const float user_rcas_sharpness = (static_cast<float>(eff_sharp_pct) / 100.0f) * 1.20f;
+        const bool can_rcas = (fsr_rcas_program_ != 0);
+        const bool can_fsr = (fsr_easu_program_ != 0 && can_rcas);
         const bool can_neural =
             (neural_feat1_program_ != 0 && neural_subpix_program_ != 0 && neural_synth_program_ != 0 &&
-             fsr_rcas_program_ != 0);
+             can_rcas);
         const bool want_upscale =
             (eff_up == streaming::UpscalerMode::Fsr1Sharp && can_fsr) ||
             (eff_up == streaming::UpscalerMode::Fsr1Smooth && can_fsr) ||
             (eff_up == streaming::UpscalerMode::Neural && can_neural);
+        const bool want_post = want_upscale || (eff_sharp_pct > 0 && can_rcas);
 
         active_upscaler_tag_.clear();
 
-        if (want_upscale && src_w > 0 && src_h > 0) {
+        if (want_post && src_w > 0 && src_h > 0) {
             gl::Int prev_fbo = 0;
             gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &prev_fbo);
 
@@ -2136,7 +2179,7 @@ private:
                 int rcas_h = dst_px_h;
                 float rcas_sharpness = 0.90f;
 
-                if (eff_up == streaming::UpscalerMode::Neural &&
+                if (eff_up == streaming::UpscalerMode::Neural && can_neural &&
                     EnsureFboTarget(fbo_feat1_, tex_feat1_, fbo_feat1_w_, fbo_feat1_h_, src_w, src_h) &&
                     EnsureFboTarget(fbo_feat2_, tex_feat2_, fbo_feat2_w_, fbo_feat2_h_, src_w, src_h) &&
                     EnsureFboTarget(fbo_up_, tex_up_, fbo_up_w_, fbo_up_h_, dst_px_w, dst_px_h)) {
@@ -2180,9 +2223,9 @@ private:
                     gl::ActiveTexture(gl::TEXTURE0);
 
                     rcas_input_tex = tex_up_;
-                    rcas_sharpness = 0.68f;
+                    rcas_sharpness = user_rcas_sharpness;
                     active_upscaler_tag_ = "CNN";
-                } else if (is_upscaling &&
+                } else if (want_upscale && is_upscaling &&
                            EnsureFboTarget(fbo_up_, tex_up_, fbo_up_w_, fbo_up_h_, dst_px_w, dst_px_h)) {
                     // FSR 1 Pass 1 (output res): EASU 12-tap edge-adaptive upsample.
                     gl::BindFramebuffer(gl::FRAMEBUFFER, fbo_up_);
@@ -2199,15 +2242,15 @@ private:
                     gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
 
                     rcas_input_tex = tex_up_;
-                    rcas_sharpness = (eff_up == streaming::UpscalerMode::Fsr1Smooth) ? 0.58f : 0.90f;
+                    rcas_sharpness = user_rcas_sharpness;
                     active_upscaler_tag_ =
                         (eff_up == streaming::UpscalerMode::Fsr1Smooth) ? "FSR1-Smooth" : "FSR1";
                 } else {
-                    // Native resolution with explicit FSR 1 selected: run RCAS sharpening directly.
+                    // Native resolution (or Upscaler Off with sharpening > 0): run RCAS directly.
                     rcas_input_tex = src_rgb_tex;
                     rcas_w = src_w;
                     rcas_h = src_h;
-                    rcas_sharpness = (eff_up == streaming::UpscalerMode::Fsr1Smooth) ? 0.55f : 0.85f;
+                    rcas_sharpness = user_rcas_sharpness;
                     active_upscaler_tag_ = "RCAS";
                 }
 
@@ -2411,6 +2454,8 @@ private:
     streaming::StreamSession session_;
     streaming::TouchInputRouter touch_router_;
     streaming::UpscalerMode upscaler_mode_ = streaming::UpscalerMode::Auto;
+    int sharpness_pct_ = -1;
+    bool last_is_upscaling_ = false;
     std::string active_upscaler_tag_;
     pal::media::DecodedVideoFrame current_frame_;
     std::uint64_t uploaded_seq_ = 0;

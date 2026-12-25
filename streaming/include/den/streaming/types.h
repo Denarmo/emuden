@@ -63,6 +63,7 @@ struct StreamSettings {
     FramePacingMode frame_pacing = FramePacingMode::WarpLowLatency;
     TrackpadMode trackpad_mode = TrackpadMode::Natural;
     UpscalerMode upscaler = UpscalerMode::Auto;
+    int sharpness = -1; // -1 = follow upscaler default, 0..100 = explicit RCAS percent
 };
 
 struct ResolvedStreamProfile {

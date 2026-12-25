@@ -265,6 +265,13 @@ streaming::StreamSettings ReadConsoleStreamSettings() {
     // Touchscreen defaults to Trackpad (Natural) rather than Direct Touch.
     cfg.trackpad_mode = streaming::ParseTrackpadMode(s->GetString("console.pcstream.trackpad_mode", "natural"));
     cfg.upscaler = streaming::ParseUpscalerMode(s->GetString("console.pcstream.upscaler", "auto"));
+    {
+        const std::string raw = s->GetString("console.pcstream.sharpness", "");
+        if (!raw.empty()) {
+            const int parsed = static_cast<int>(std::strtol(raw.c_str(), nullptr, 10));
+            cfg.sharpness = std::clamp(parsed, -1, 100);
+        }
+    }
     return cfg;
 }
 
