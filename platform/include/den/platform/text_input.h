@@ -17,6 +17,8 @@ struct TextInputRequest {
     std::string text;        // what the line holds at the start
     std::string placeholder; // the hint the platform may show in its own field
     int max_length = 32;     // in characters
+    bool remote_stream = false; // forward backspace/nav keys even on an empty field
+    bool password = false;      // hint the platform keyboard to use password entry mode
 };
 
 /// Which display the keyboard is asked to open on, seen from the app's own window.
@@ -32,9 +34,11 @@ struct TextInputEvent {
         Text,   // the whole text as it is now
         Done,   // the keyboard's own done or enter key
         Cancel, // the user closed the keyboard (Back)
+        Key,    // remote control key (Windows virtual-key code in `key`)
     };
     Kind kind = Kind::Text;
     std::string text;
+    int key = 0;
 };
 
 /// Main thread only. One session at a time.

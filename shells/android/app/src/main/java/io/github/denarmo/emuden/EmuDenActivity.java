@@ -88,6 +88,9 @@ public class EmuDenActivity extends SDLActivity {
         if (decor != null) {
             decor.setOnApplyWindowInsetsListener((v, insets) -> {
                 updateSafeInsets(insets);
+                if (textBridge != null) {
+                    textBridge.onActivityInsets(v, insets);
+                }
                 return v.onApplyWindowInsets(insets);
             });
             decor.requestApplyInsets();
@@ -663,8 +666,9 @@ public class EmuDenActivity extends SDLActivity {
     }
 
     /** Called from native code (platform/src/android/text_input_android.cpp). */
-    public static void textBegin(int session, String text, String hint, int maxLength, boolean second) {
-        TextBridge.begin(session, text, hint, maxLength, second);
+    public static void textBegin(int session, String text, String hint, int maxLength,
+                                 boolean second, boolean remoteStream, boolean password) {
+        TextBridge.begin(session, text, hint, maxLength, second, remoteStream, password);
     }
 
     public static void textSet(int session, String text) {

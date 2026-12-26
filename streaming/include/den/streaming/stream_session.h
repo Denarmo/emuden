@@ -301,7 +301,10 @@ public:
     /// Queues an encoded Moonlight input packet (type 0x0206 wrapper is added automatically).
     void SendInputPacket(std::span<const std::uint8_t> input_payload);
     void SendGamepad(const GamepadInputState& state);
+    void SendUtf8Text(std::string_view utf8_text);
+    void SendKeyTap(std::uint16_t virtual_key, std::uint8_t modifiers = 0);
     void SendAltF4();
+    TextInputFocusEvent LatestTextInputState() const;
     void SetBitrateOverrideKbps(int kbps);
     void SetFramePacingMode(FramePacingMode mode);
     /// Suspends decode/audio and keepalive timeouts while keeping control and UDP pings alive
@@ -343,6 +346,7 @@ private:
 
     mutable std::mutex state_mu_;
     StreamStats stats_;
+    TextInputFocusEvent latest_text_input_state_;
 
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> suspended_{false};

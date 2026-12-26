@@ -421,6 +421,7 @@ struct System::Impl {
                 event.dx = e.tfinger.dx * static_cast<float>(pw);
                 event.dy = e.tfinger.dy * static_cast<float>(ph);
                 event.down = e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION;
+                event.canceled = e.type == SDL_EVENT_FINGER_CANCELED;
                 out.push_back(event);
             }
             break;

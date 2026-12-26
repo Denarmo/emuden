@@ -109,6 +109,53 @@ TEST_CASE("SelectVirtualAudioSinkIndex prefers Steam Streaming Speakers and skip
     CHECK(silencer.ActiveMode() == "none");
     CHECK_FALSE(silencer.IsLocalAudioMuted());
 }
+
+TEST_CASE("Direct touch coordinate mapping, rect normalization, and editable focus rules") {
+    const ScreenRect mon{-1920, 0, 0, 1080};
+    const auto [cx, cy] = MapNormalizedToScreen(0.5f, 0.5f, mon);
+    CHECK(cx >= -961);
+    CHECK(cx <= -959);
+    CHECK(cy >= 539);
+    CHECK(cy <= 541);
+
+    // Tall editor gets clamped to a band around the tap point.
+    const ScreenRect tall{-1800, 100, -200, 1000};
+    const NormalizedRect nr = NormalizeScreenRectToMonitor(tall, mon, -1000, 800);
+    CHECK(nr.top > 0.65f);
+    CHECK(nr.bottom < 0.80f);
+    CHECK(nr.left > 0.0f);
+    CHECK(nr.right < 1.0f);
+
+    // Editable focus rules.
+    UiaFocusProps edit;
+    edit.control_type = 50004L;
+    edit.is_enabled = true;
+    CHECK(IsEditableTextFocus(edit));
+
+    edit.has_value_pattern = true;
+    edit.value_is_readonly = true;
+    CHECK_FALSE(IsEditableTextFocus(edit));
+
+    edit.is_password = true;
+    CHECK(IsEditableTextFocus(edit));
+
+    UiaFocusProps disabled_edit;
+    disabled_edit.control_type = 50004L;
+    disabled_edit.is_enabled = false;
+    CHECK_FALSE(IsEditableTextFocus(disabled_edit));
+
+    UiaFocusProps doc;
+    doc.control_type = 50030L;
+    doc.is_enabled = true;
+    CHECK_FALSE(IsEditableTextFocus(doc));
+    doc.has_text_edit_pattern = true;
+    CHECK(IsEditableTextFocus(doc));
+
+    UiaFocusProps term;
+    term.is_enabled = true;
+    term.class_name = "CASCADIA_HOSTING_WINDOW_CLASS";
+    CHECK(IsEditableTextFocus(term));
+}
 #endif
 
 } // namespace

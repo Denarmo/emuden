@@ -580,6 +580,65 @@ struct HostServer::Impl {
         WriteStatusFile();
     }
 
+    static void SendEncryptedControlToClient(ActiveSession* sess,
+                                             std::uint16_t ptype,
+                                             std::span<const std::uint8_t> body) {
+        if (!sess || !sess->active.load(std::memory_order_acquire)) {
+            return;
+        }
+        sockaddr_in dst{};
+        std::uint16_t pid = 1;
+        std::uint8_t osid = 1;
+        SOCKET sock = INVALID_SOCKET;
+        {
+            std::lock_guard peer_lock(sess->enet_peer_mutex);
+            if (!sess->peer_connected || sess->enet_sock == INVALID_SOCKET) {
+                return;
+            }
+            dst = sess->peer_addr;
+            pid = sess->peer_id;
+            osid = sess->out_session_id;
+            sock = sess->enet_sock;
+        }
+        std::vector<std::uint8_t> pt;
+        pt.reserve(4 + body.size());
+        pt.push_back(static_cast<std::uint8_t>(ptype & 0xFFu));
+        pt.push_back(static_cast<std::uint8_t>((ptype >> 8) & 0xFFu));
+        pt.push_back(static_cast<std::uint8_t>(body.size() & 0xFFu));
+        pt.push_back(static_cast<std::uint8_t>((body.size() >> 8) & 0xFFu));
+        pt.insert(pt.end(), body.begin(), body.end());
+        const std::uint32_t seq = sess->out_enc_seq.fetch_add(1, std::memory_order_relaxed);
+        std::array<std::uint8_t, 12> iv{};
+        iv[0] = static_cast<std::uint8_t>(seq & 0xFFu);
+        iv[1] = static_cast<std::uint8_t>((seq >> 8) & 0xFFu);
+        iv[2] = static_cast<std::uint8_t>((seq >> 16) & 0xFFu);
+        iv[3] = static_cast<std::uint8_t>((seq >> 24) & 0xFFu);
+        iv[10] = 'H';
+        iv[11] = 'C';
+        std::array<std::uint8_t, 16> tag{};
+        std::vector<std::uint8_t> ct;
+        if (!streaming::Aes128GcmEncrypt(sess->ri_key, iv, pt, tag, ct)) {
+            return;
+        }
+        std::vector<std::uint8_t> enc;
+        enc.reserve(24 + ct.size());
+        const std::uint16_t pay_len = static_cast<std::uint16_t>(20 + ct.size());
+        enc.push_back(0x01u);
+        enc.push_back(0x00u);
+        enc.push_back(static_cast<std::uint8_t>(pay_len & 0xFFu));
+        enc.push_back(static_cast<std::uint8_t>((pay_len >> 8) & 0xFFu));
+        enc.push_back(static_cast<std::uint8_t>(seq & 0xFFu));
+        enc.push_back(static_cast<std::uint8_t>((seq >> 8) & 0xFFu));
+        enc.push_back(static_cast<std::uint8_t>((seq >> 16) & 0xFFu));
+        enc.push_back(static_cast<std::uint8_t>((seq >> 24) & 0xFFu));
+        enc.insert(enc.end(), tag.begin(), tag.end());
+        enc.insert(enc.end(), ct.begin(), ct.end());
+        const std::uint16_t rseq = sess->out_reliable_seq.fetch_add(1, std::memory_order_relaxed);
+        const auto dg = streaming::BuildEnetSendReliablePacket(pid, osid, 0, rseq, MonotonicMs16(), enc);
+        sendto(sock, reinterpret_cast<const char*>(dg.data()), static_cast<int>(dg.size()), 0,
+               reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    }
+
     void StartMediaPipelines(ActiveSession* sess, const RtspAnnounceParams& sdp) {
         sess->width = sdp.width;
         sess->height = sdp.height;
@@ -682,66 +741,41 @@ struct HostServer::Impl {
 
         sess->input = std::make_unique<WinInputInjector>(
             [sess](std::uint16_t controller, std::uint16_t low_freq, std::uint16_t high_freq) {
-                if (!sess || !sess->active.load(std::memory_order_acquire)) {
-                    return;
+                // Plaintext payload: [4B zero][ctrl][low][high]
+                std::array<std::uint8_t, 10> body{};
+                body[4] = static_cast<std::uint8_t>(controller & 0xFFu);
+                body[5] = static_cast<std::uint8_t>((controller >> 8) & 0xFFu);
+                body[6] = static_cast<std::uint8_t>(low_freq & 0xFFu);
+                body[7] = static_cast<std::uint8_t>((low_freq >> 8) & 0xFFu);
+                body[8] = static_cast<std::uint8_t>(high_freq & 0xFFu);
+                body[9] = static_cast<std::uint8_t>((high_freq >> 8) & 0xFFu);
+                SendEncryptedControlToClient(sess, 0x0100u, body);
+            },
+            [sess](const streaming::TextInputFocusEvent& ev) {
+                const auto pkt = streaming::EncodeTextInputStatePacket(ev);
+                if (pkt.size() > 4) {
+                    SendEncryptedControlToClient(sess, 0x0E02u,
+                                                 std::span<const std::uint8_t>(pkt).subspan(4));
                 }
-                sockaddr_in dst{};
-                std::uint16_t pid = 1;
-                std::uint8_t osid = 1;
-                SOCKET sock = INVALID_SOCKET;
-                {
-                    std::lock_guard peer_lock(sess->enet_peer_mutex);
-                    if (!sess->peer_connected || sess->enet_sock == INVALID_SOCKET) {
-                        return;
-                    }
-                    dst = sess->peer_addr;
-                    pid = sess->peer_id;
-                    osid = sess->out_session_id;
-                    sock = sess->enet_sock;
-                }
-                // Plaintext control payload: [type=0x0100][len=10][4B zero][ctrl][low][high]
-                std::array<std::uint8_t, 14> pt{};
-                pt[0] = 0x00u;
-                pt[1] = 0x01u;
-                pt[2] = 10u;
-                pt[3] = 0u;
-                pt[8] = static_cast<std::uint8_t>(controller & 0xFFu);
-                pt[9] = static_cast<std::uint8_t>((controller >> 8) & 0xFFu);
-                pt[10] = static_cast<std::uint8_t>(low_freq & 0xFFu);
-                pt[11] = static_cast<std::uint8_t>((low_freq >> 8) & 0xFFu);
-                pt[12] = static_cast<std::uint8_t>(high_freq & 0xFFu);
-                pt[13] = static_cast<std::uint8_t>((high_freq >> 8) & 0xFFu);
-                const std::uint32_t seq = sess->out_enc_seq.fetch_add(1, std::memory_order_relaxed);
-                std::array<std::uint8_t, 12> iv{};
-                iv[0] = static_cast<std::uint8_t>(seq & 0xFFu);
-                iv[1] = static_cast<std::uint8_t>((seq >> 8) & 0xFFu);
-                iv[2] = static_cast<std::uint8_t>((seq >> 16) & 0xFFu);
-                iv[3] = static_cast<std::uint8_t>((seq >> 24) & 0xFFu);
-                iv[10] = 'H';
-                iv[11] = 'C';
-                std::array<std::uint8_t, 16> tag{};
-                std::vector<std::uint8_t> ct;
-                if (!streaming::Aes128GcmEncrypt(sess->ri_key, iv, pt, tag, ct)) {
-                    return;
-                }
-                std::vector<std::uint8_t> enc;
-                enc.reserve(24 + ct.size());
-                const std::uint16_t pay_len = static_cast<std::uint16_t>(20 + ct.size());
-                enc.push_back(0x01u);
-                enc.push_back(0x00u);
-                enc.push_back(static_cast<std::uint8_t>(pay_len & 0xFFu));
-                enc.push_back(static_cast<std::uint8_t>((pay_len >> 8) & 0xFFu));
-                enc.push_back(static_cast<std::uint8_t>(seq & 0xFFu));
-                enc.push_back(static_cast<std::uint8_t>((seq >> 8) & 0xFFu));
-                enc.push_back(static_cast<std::uint8_t>((seq >> 16) & 0xFFu));
-                enc.push_back(static_cast<std::uint8_t>((seq >> 24) & 0xFFu));
-                enc.insert(enc.end(), tag.begin(), tag.end());
-                enc.insert(enc.end(), ct.begin(), ct.end());
-                const std::uint16_t rseq = sess->out_reliable_seq.fetch_add(1, std::memory_order_relaxed);
-                const auto dg = streaming::BuildEnetSendReliablePacket(pid, osid, 0, rseq, MonotonicMs16(), enc);
-                sendto(sock, reinterpret_cast<const char*>(dg.data()), static_cast<int>(dg.size()), 0,
-                       reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
             });
+        if (!capture_gdi.empty()) {
+            const int wlen = MultiByteToWideChar(CP_UTF8, 0, capture_gdi.c_str(), -1, nullptr, 0);
+            if (wlen > 1) {
+                std::wstring wgdi(static_cast<std::size_t>(wlen - 1), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, capture_gdi.c_str(), -1, wgdi.data(), wlen);
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(wgdi.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+                    dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+                    sess->input->SetCaptureMonitorRect({
+                        dm.dmPosition.x,
+                        dm.dmPosition.y,
+                        dm.dmPosition.x + static_cast<int>(dm.dmPelsWidth),
+                        dm.dmPosition.y + static_cast<int>(dm.dmPelsHeight),
+                    });
+                }
+            }
+        }
         sess->input->Initialize();
 
         if (!sess->video) {
@@ -799,10 +833,14 @@ struct HostServer::Impl {
                     }
                 }
             }
+            if (sess->input && sess->input->HasActiveTouches()) {
+                sess->input->MaintainActiveTouches();
+            }
             fd_set fds;
             FD_ZERO(&fds);
             FD_SET(sess->enet_sock, &fds);
-            timeval tv{0, 100000};
+            const bool touches_held = sess->input && sess->input->HasActiveTouches();
+            timeval tv{0, touches_held ? 25000 : 100000};
             if (select(0, &fds, nullptr, nullptr, &tv) <= 0) {
                 if (peer_connected &&
                     std::chrono::steady_clock::now() - sess->last_activity > std::chrono::seconds(20)) {

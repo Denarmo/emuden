@@ -35,11 +35,13 @@
 #include "den/platform/media_decode.h"
 #include "den/platform/pal.h"
 #include "den/platform/refresh.h"
+#include "den/platform/text_input.h"
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/stream_session.h"
 #include "den/streaming/types.h"
 #include "den/ui/glyphs.h"
 #include "stream_hud.h"
+#include "stream_ime.h"
 
 #if defined(__ANDROID__)
 #include <EGL/egl.h>
@@ -814,6 +816,8 @@ public:
 
     void StopForExit() {
         leaving_ = true;
+        CloseRemoteKeyboard(false);
+        video_pan_y_ = 0.0f;
         session_.Stop();
         pal::SetStreamKeepAwake(false);
         if (Svc().window) {
@@ -926,6 +930,8 @@ public:
     }
 
     void OnHide() override {
+        CloseRemoteKeyboard(false);
+        video_pan_y_ = 0.0f;
         session_.Stop();
         pal::SetStreamKeepAwake(false);
         if (Svc().window) {
@@ -944,6 +950,9 @@ public:
         if (hidden != stream_suspended_) {
             stream_suspended_ = hidden;
             if (hidden) {
+                CloseRemoteKeyboard(false);
+                video_pan_y_ = 0.0f;
+                DispatchTouchActions(touch_router_.CancelAllTouches());
                 ReleaseHostGamepad();
                 active_fingers_.clear();
                 touch_router_.Reset();
@@ -994,6 +1003,7 @@ public:
         if (!stream_suspended_ && !menu_open_ && stats.state == streaming::StreamState::Streaming) {
             FeedGamepad();
         }
+        UpdateRemoteKeyboard(stats);
     }
 
     bool OnEvent(const input::Event& event) override {
@@ -1065,8 +1075,7 @@ public:
                 }
                 if (open_touch_menu) {
                     if (touch_router_.Mode() == streaming::TrackpadMode::Off) {
-                        const auto [rx, ry] = ToRefCoords(event.x, event.y);
-                        DispatchTouchActions(touch_router_.OnTouchUp(pid, rx, ry, now));
+                        DispatchTouchActions(touch_router_.CancelAllTouches());
                     } else {
                         touch_router_.Reset();
                     }
@@ -1081,8 +1090,16 @@ public:
                 actions = touch_router_.OnTouchDown(pid, rx, ry, now);
             } else if (event.type == Type::FingerMove) {
                 actions = touch_router_.OnTouchMove(pid, rx, ry, now);
+            } else if (event.canceled) {
+                actions = touch_router_.OnTouchCancel(pid, rx, ry, now);
             } else {
                 actions = touch_router_.OnTouchUp(pid, rx, ry, now);
+                if (touch_router_.Mode() == streaming::TrackpadMode::Off &&
+                    current_frame_.height > 0) {
+                    has_direct_touch_interaction_ = true;
+                    last_direct_touch_norm_y_ = static_cast<float>(
+                        std::clamp(ry / static_cast<double>(current_frame_.height), 0.0, 1.0));
+                }
             }
             DispatchTouchActions(actions);
             return true;
@@ -1132,10 +1149,28 @@ public:
 
         if (current_frame_.HasData() && current_frame_.width > 0 && current_frame_.height > 0) {
             has_first_frame_ = true;
-            const gfx::Rect dst = gfx::FitRect(current_frame_.width, current_frame_.height, area);
+            const gfx::Rect base_dst = gfx::FitRect(current_frame_.width, current_frame_.height, area);
+            float target_pan_y = 0.0f;
+            if (remote_kb_open_ && !menu_open_) {
+                const float covered = pal::GetTextInput().CoveredShare();
+                const float top_n =
+                    (host_text_state_.active && host_text_state_.has_rect)
+                        ? host_text_state_.norm_top
+                        : std::clamp(last_direct_touch_norm_y_ - 0.025f, 0.0f, 1.0f);
+                const float bot_n =
+                    (host_text_state_.active && host_text_state_.has_rect)
+                        ? host_text_state_.norm_bottom
+                        : std::clamp(last_direct_touch_norm_y_ + 0.025f, 0.0f, 1.0f);
+                target_pan_y = ComputeKeyboardVideoPanY(
+                    {area.y, area.h, base_dst.y, base_dst.h, covered, top_n, bot_n});
+            }
+            video_pan_y_ = StepViewportPanY(video_pan_y_, target_pan_y, ctx.dt);
+            gfx::Rect dst = base_dst;
+            dst.y += video_pan_y_;
             last_video_rect_ = dst;
             DrawVideoFrame(canvas, dst);
         } else {
+            video_pan_y_ = 0.0f;
             last_video_rect_ = area;
             DrawConnectingCard(ctx, area);
         }
@@ -1241,10 +1276,23 @@ private:
             [this] { return TouchModeToIndex(touch_router_.Mode()); },
             [this](int idx) {
                 const auto mode = IndexToTouchMode(idx);
+                if (mode != streaming::TrackpadMode::Off) {
+                    CloseRemoteKeyboard(false);
+                }
                 touch_router_.SetMode(mode);
                 edit_settings_.trackpad_mode = mode;
                 SaveStreamSetting("trackpad_mode", streaming::ToString(mode), false);
             }));
+
+        if (pal::GetTextInput().Available()) {
+            rows.push_back(ActionRow(
+                "artemis_stream.keyboard", "Show keyboard",
+                [this] {
+                    SetMenuOpen(false);
+                    OpenRemoteKeyboard(true, false);
+                },
+                "Opens the Android keyboard for the PC stream"));
+        }
 
         rows.push_back(ChoiceRow(
             "artemis_stream.upscaler", "Upscaler",
@@ -1504,6 +1552,14 @@ private:
         hud_width_key_.clear();
         hud_locked_width_ = 0.0f;
         applied_refresh_hz_ = 0;
+        CloseRemoteKeyboard(false);
+        has_direct_touch_interaction_ = false;
+        last_direct_touch_norm_y_ = 0.5f;
+        last_handled_focus_seq_ = 0;
+        dismissed_focus_seq_ = 0;
+        focus_seq_initialized_ = false;
+        host_text_state_ = {};
+        video_pan_y_ = 0.0f;
     }
 
     void StartSessionWithCurrentSettings(const streaming::HostProfile& host) {
@@ -1607,6 +1663,8 @@ private:
             Svc().input->SetNavFromPads(open);
         }
         if (open) {
+            CloseRemoteKeyboard(false);
+            DispatchTouchActions(touch_router_.CancelAllTouches());
             ReleaseHostGamepad();
             menu_view_ = MenuView::Main;
             focus_after_build_ = "artemis_stream.resume";
@@ -1626,6 +1684,8 @@ public:
             return;
         }
         leaving_ = true;
+        CloseRemoteKeyboard(false);
+        video_pan_y_ = 0.0f;
         session_.Stop();
         pal::SetStreamKeepAwake(false);
         if (Svc().window) {
@@ -1658,6 +1718,113 @@ private:
                     std::clamp(ny, 0.0, 1.0) * current_frame_.height};
         }
         return {static_cast<double>(lx), static_cast<double>(ly)};
+    }
+
+    void OpenRemoteKeyboard(bool manual, bool password) {
+        if (!pal::GetTextInput().Available()) {
+            return;
+        }
+        pal::TextInputRequest req;
+        req.text.clear();
+        req.placeholder = "Type on PC";
+        req.max_length = 4096;
+        req.remote_stream = true;
+        req.password = password;
+        if (pal::GetTextInput().Begin(req, pal::TextDisplay::Main)) {
+            remote_kb_open_ = true;
+            remote_kb_manual_ = manual;
+            remote_kb_shadow_.clear();
+        }
+    }
+
+    void CloseRemoteKeyboard(bool record_dismissed) {
+        if (record_dismissed && host_text_state_.active) {
+            dismissed_focus_seq_ = host_text_state_.focus_seq;
+        }
+        if (remote_kb_open_) {
+            pal::GetTextInput().End();
+        }
+        remote_kb_open_ = false;
+        remote_kb_manual_ = false;
+        remote_kb_shadow_.clear();
+    }
+
+    void UpdateRemoteKeyboard(const streaming::StreamStats& stats) {
+        if (stats.state != streaming::StreamState::Streaming) {
+            if (remote_kb_open_) {
+                CloseRemoteKeyboard(false);
+            }
+            return;
+        }
+        host_text_state_ = session_.LatestTextInputState();
+        if (!focus_seq_initialized_) {
+            last_handled_focus_seq_ = host_text_state_.focus_seq;
+            focus_seq_initialized_ = true;
+        }
+        if (!pal::GetTextInput().Available()) {
+            return;
+        }
+
+        if (touch_router_.Mode() == streaming::TrackpadMode::Off && !menu_open_ && !stream_suspended_) {
+            if (host_text_state_.active &&
+                (host_text_state_.user_triggered || has_direct_touch_interaction_) &&
+                host_text_state_.focus_seq != last_handled_focus_seq_ &&
+                host_text_state_.focus_seq != dismissed_focus_seq_) {
+                last_handled_focus_seq_ = host_text_state_.focus_seq;
+                if (!remote_kb_open_) {
+                    OpenRemoteKeyboard(false, host_text_state_.is_password);
+                } else {
+                    remote_kb_manual_ = false;
+                    remote_kb_shadow_.clear();
+                    pal::GetTextInput().SetText("");
+                }
+            } else if (!host_text_state_.active && remote_kb_open_ && !remote_kb_manual_) {
+                CloseRemoteKeyboard(false);
+            }
+        } else if (remote_kb_open_ && (menu_open_ || stream_suspended_)) {
+            CloseRemoteKeyboard(false);
+        }
+
+        if (!remote_kb_open_) {
+            return;
+        }
+        std::vector<pal::TextInputEvent> events;
+        pal::GetTextInput().Poll(events);
+        for (const auto& ev : events) {
+            switch (ev.kind) {
+            case pal::TextInputEvent::Kind::Text: {
+                const RemoteTextDiff diff = ComputeRemoteTextDiff(remote_kb_shadow_, ev.text);
+                for (int i = 0; i < diff.backspaces; ++i) {
+                    session_.SendKeyTap(0x08u);
+                }
+                if (!diff.insert_utf8.empty()) {
+                    session_.SendUtf8Text(diff.insert_utf8);
+                }
+                remote_kb_shadow_ = ev.text;
+                if (remote_kb_shadow_.size() > 1024) {
+                    remote_kb_shadow_.clear();
+                    pal::GetTextInput().SetText("");
+                }
+                break;
+            }
+            case pal::TextInputEvent::Kind::Key:
+                if (ev.key > 0 && ev.key <= 0xFFFF) {
+                    session_.SendKeyTap(static_cast<std::uint16_t>(ev.key));
+                }
+                break;
+            case pal::TextInputEvent::Kind::Done:
+                session_.SendKeyTap(0x0Du);
+                remote_kb_shadow_.clear();
+                pal::GetTextInput().SetText("");
+                break;
+            case pal::TextInputEvent::Kind::Hidden:
+            case pal::TextInputEvent::Kind::Cancel:
+                CloseRemoteKeyboard(true);
+                return;
+            case pal::TextInputEvent::Kind::Shown:
+                break;
+            }
+        }
     }
 
     void DispatchTouchActions(const std::vector<streaming::RoutedInputAction>& actions) {
@@ -2565,6 +2732,16 @@ private:
     mutable std::string hud_width_key_;
     mutable float hud_locked_width_ = 0.0f;
     int applied_refresh_hz_ = 0;
+    bool remote_kb_open_ = false;
+    bool remote_kb_manual_ = false;
+    std::string remote_kb_shadow_;
+    bool has_direct_touch_interaction_ = false;
+    float last_direct_touch_norm_y_ = 0.5f;
+    std::uint16_t last_handled_focus_seq_ = 0;
+    std::uint16_t dismissed_focus_seq_ = 0;
+    bool focus_seq_initialized_ = false;
+    streaming::TextInputFocusEvent host_text_state_{};
+    float video_pan_y_ = 0.0f;
     bool had_stream_ = false;
     bool has_first_frame_ = false;
     bool stream_suspended_ = false;

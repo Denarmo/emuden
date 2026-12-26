@@ -25,7 +25,7 @@ public:
     bool Begin(const TextInputRequest& request, TextDisplay display) override {
         End();
         const jni::ActivityCall call;
-        const jmethodID method = call.Method("textBegin", "(ILjava/lang/String;Ljava/lang/String;IZ)V");
+        const jmethodID method = call.Method("textBegin", "(ILjava/lang/String;Ljava/lang/String;IZZZ)V");
         if (!method) {
             return false;
         }
@@ -40,7 +40,9 @@ public:
         jstring hint = call.env->NewStringUTF(request.placeholder.c_str());
         call.env->CallStaticVoidMethod(call.activity_class, method, static_cast<jint>(session), text, hint,
                                        static_cast<jint>(request.max_length),
-                                       static_cast<jboolean>(display == TextDisplay::Second));
+                                       static_cast<jboolean>(display == TextDisplay::Second),
+                                       static_cast<jboolean>(request.remote_stream),
+                                       static_cast<jboolean>(request.password));
         const bool threw = call.Threw();
         call.env->DeleteLocalRef(text);
         call.env->DeleteLocalRef(hint);
@@ -104,7 +106,14 @@ public:
     void Report(int session, TextInputEvent::Kind kind, std::string text = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (session == session_ && events_.size() < 256) {
-            events_.push_back({kind, std::move(text)});
+            events_.push_back({kind, std::move(text), 0});
+        }
+    }
+
+    void ReportKey(int session, int vk) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (session == session_ && events_.size() < 256) {
+            events_.push_back({TextInputEvent::Kind::Key, {}, vk});
         }
     }
 
@@ -177,6 +186,10 @@ JNIEXPORT void JNICALL Java_io_github_denarmo_emuden_TextBridge_nativeCancel(JNI
 JNIEXPORT void JNICALL Java_io_github_denarmo_emuden_TextBridge_nativeCovered(JNIEnv*, jclass, jint session,
                                                                              jfloat share) {
     den::pal::Input().Covered(session, share);
+}
+
+JNIEXPORT void JNICALL Java_io_github_denarmo_emuden_TextBridge_nativeKey(JNIEnv*, jclass, jint session, jint vk) {
+    den::pal::Input().ReportKey(session, static_cast<int>(vk));
 }
 
 } // extern "C"

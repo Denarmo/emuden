@@ -4,14 +4,23 @@
 #include "den/host/input_inject_win.h"
 
 #include <windows.h>
+#include <objbase.h>
+#include <ole2.h>
+#include <oleauto.h>
+#include <UIAutomationClient.h>
 #include <setupapi.h>
 #include <winioctl.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -19,6 +28,8 @@
 #include "den/base/log.h"
 
 namespace den::host {
+
+using Microsoft::WRL::ComPtr;
 
 namespace {
 
@@ -74,6 +85,413 @@ std::uint32_t ReadLe32(const std::uint8_t* p) {
            (static_cast<std::uint32_t>(p[2]) << 16) |
            (static_cast<std::uint32_t>(p[3]) << 24);
 }
+
+float ReadLeFloat(const std::uint8_t* p) {
+    const std::uint32_t bits = ReadLe32(p);
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+std::string WideToUtf8Small(const wchar_t* s) {
+    if (!s || !*s) {
+        return {};
+    }
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s, -1, out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+bool RectsDifferSignificantly(const streaming::TextInputFocusEvent& a,
+                              const streaming::TextInputFocusEvent& b) {
+    if (a.active != b.active || a.has_rect != b.has_rect ||
+        a.is_password != b.is_password || a.focus_seq != b.focus_seq) {
+        return true;
+    }
+    constexpr float kEps = 0.008f;
+    return std::fabs(a.norm_left - b.norm_left) > kEps ||
+           std::fabs(a.norm_top - b.norm_top) > kEps ||
+           std::fabs(a.norm_right - b.norm_right) > kEps ||
+           std::fabs(a.norm_bottom - b.norm_bottom) > kEps;
+}
+
+bool IsActiveInputDesktopNonDefault();
+
+class WinTextInputTracker {
+public:
+    WinTextInputTracker() = default;
+    ~WinTextInputTracker() {
+        Stop();
+    }
+
+    void Start(TextInputStateCallback cb, std::function<ScreenRect()> get_monitor) {
+        Stop();
+        if (!cb) {
+            return;
+        }
+        callback_ = std::move(cb);
+        get_monitor_ = std::move(get_monitor);
+        stop_.store(false, std::memory_order_release);
+        thread_ = std::thread(&WinTextInputTracker::Run, this);
+    }
+
+    void Stop() {
+        {
+            std::lock_guard lock(mu_);
+            stop_.store(true, std::memory_order_release);
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        callback_ = {};
+        get_monitor_ = {};
+    }
+
+    void NotifyTouchUp(int screen_x, int screen_y) {
+        if (stop_.load(std::memory_order_acquire) || !callback_) {
+            return;
+        }
+        {
+            std::lock_guard lock(mu_);
+            pending_tap_ = true;
+            tap_followup_ = false;
+            tap_x_ = screen_x;
+            tap_y_ = screen_y;
+            tap_time_ = std::chrono::steady_clock::now();
+            ++tap_gen_;
+        }
+        cv_.notify_one();
+    }
+
+private:
+    static bool ReadBoolProp(IUIAutomationElement* el, PROPERTYID prop_id, bool cached) {
+        VARIANT v;
+        VariantInit(&v);
+        const HRESULT hr = cached ? el->GetCachedPropertyValue(prop_id, &v)
+                                  : el->GetCurrentPropertyValue(prop_id, &v);
+        bool result = false;
+        if (SUCCEEDED(hr) && v.vt == VT_BOOL) {
+            result = (v.boolVal != VARIANT_FALSE);
+        }
+        VariantClear(&v);
+        return result;
+    }
+
+    static long ReadLongProp(IUIAutomationElement* el, PROPERTYID prop_id, bool cached) {
+        VARIANT v;
+        VariantInit(&v);
+        const HRESULT hr = cached ? el->GetCachedPropertyValue(prop_id, &v)
+                                  : el->GetCurrentPropertyValue(prop_id, &v);
+        long result = 0;
+        if (SUCCEEDED(hr) && v.vt == VT_I4) {
+            result = static_cast<long>(v.lVal);
+        }
+        VariantClear(&v);
+        return result;
+    }
+
+    static std::string ReadStringProp(IUIAutomationElement* el, PROPERTYID prop_id, bool cached) {
+        VARIANT v;
+        VariantInit(&v);
+        const HRESULT hr = cached ? el->GetCachedPropertyValue(prop_id, &v)
+                                  : el->GetCurrentPropertyValue(prop_id, &v);
+        std::string result;
+        if (SUCCEEDED(hr) && v.vt == VT_BSTR && v.bstrVal) {
+            result = WideToUtf8Small(v.bstrVal);
+        }
+        VariantClear(&v);
+        return result;
+    }
+
+    static bool ReadRectProp(IUIAutomationElement* el, PROPERTYID prop_id, bool cached, ScreenRect& out) {
+        VARIANT v;
+        VariantInit(&v);
+        const HRESULT hr = cached ? el->GetCachedPropertyValue(prop_id, &v)
+                                  : el->GetCurrentPropertyValue(prop_id, &v);
+        bool ok = false;
+        if (SUCCEEDED(hr) && v.vt == (VT_ARRAY | VT_R8) && v.parray) {
+            double* data = nullptr;
+            LONG lb = 0, ub = -1;
+            if (SUCCEEDED(SafeArrayGetLBound(v.parray, 1, &lb)) &&
+                SUCCEEDED(SafeArrayGetUBound(v.parray, 1, &ub)) &&
+                (ub - lb + 1) >= 4 &&
+                SUCCEEDED(SafeArrayAccessData(v.parray, reinterpret_cast<void**>(&data))) && data) {
+                const double w = data[2];
+                const double h = data[3];
+                if (w > 0.0 && h > 0.0) {
+                    out.left = static_cast<int>(std::lround(data[0]));
+                    out.top = static_cast<int>(std::lround(data[1]));
+                    out.right = static_cast<int>(std::lround(data[0] + w));
+                    out.bottom = static_cast<int>(std::lround(data[1] + h));
+                    ok = true;
+                }
+                SafeArrayUnaccessData(v.parray);
+            }
+        }
+        VariantClear(&v);
+        return ok;
+    }
+
+    static bool ReadCaretRectFromUia(IUIAutomationElement* el, ScreenRect& out) {
+        ComPtr<IUIAutomationTextPattern2> tp2;
+        if (FAILED(el->GetCurrentPatternAs(UIA_TextPattern2Id, IID_PPV_ARGS(&tp2))) || !tp2) {
+            return false;
+        }
+        BOOL is_active = FALSE;
+        ComPtr<IUIAutomationTextRange> range;
+        if (FAILED(tp2->GetCaretRange(&is_active, &range)) || !range) {
+            return false;
+        }
+        SAFEARRAY* rects = nullptr;
+        if (FAILED(range->GetBoundingRectangles(&rects)) || !rects) {
+            return false;
+        }
+        bool ok = false;
+        double* data = nullptr;
+        LONG lb = 0, ub = -1;
+        if (SUCCEEDED(SafeArrayGetLBound(rects, 1, &lb)) &&
+            SUCCEEDED(SafeArrayGetUBound(rects, 1, &ub)) &&
+            (ub - lb + 1) >= 4 &&
+            SUCCEEDED(SafeArrayAccessData(rects, reinterpret_cast<void**>(&data))) && data) {
+            if (data[2] >= 0.0 && data[3] > 0.0) {
+                out.left = static_cast<int>(std::lround(data[0]));
+                out.top = static_cast<int>(std::lround(data[1]));
+                out.right = static_cast<int>(std::lround(data[0] + std::max(1.0, data[2])));
+                out.bottom = static_cast<int>(std::lround(data[1] + data[3]));
+                ok = true;
+            }
+            SafeArrayUnaccessData(rects);
+        }
+        SafeArrayDestroy(rects);
+        return ok;
+    }
+
+    void Run() {
+        const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        {
+            ComPtr<IUIAutomation> uia;
+            ComPtr<IUIAutomationCacheRequest> cache_req;
+            if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(&uia))) && uia) {
+                ComPtr<IUIAutomation2> uia2;
+                if (SUCCEEDED(uia.As(&uia2)) && uia2) {
+                    uia2->put_ConnectionTimeout(250);
+                    uia2->put_TransactionTimeout(250);
+                }
+                if (SUCCEEDED(uia->CreateCacheRequest(&cache_req)) && cache_req) {
+                    cache_req->AddProperty(UIA_ControlTypePropertyId);
+                    cache_req->AddProperty(UIA_IsEnabledPropertyId);
+                    cache_req->AddProperty(UIA_IsPasswordPropertyId);
+                    cache_req->AddProperty(UIA_BoundingRectanglePropertyId);
+                    cache_req->AddProperty(UIA_IsValuePatternAvailablePropertyId);
+                    cache_req->AddProperty(UIA_ValueIsReadOnlyPropertyId);
+                    cache_req->AddProperty(UIA_IsTextEditPatternAvailablePropertyId);
+                    cache_req->AddProperty(UIA_ClassNamePropertyId);
+                    cache_req->put_TreeScope(TreeScope_Element);
+                }
+            }
+
+            streaming::TextInputFocusEvent last_emitted{};
+            bool has_last_elem_rect = false;
+            ScreenRect last_elem_rect{};
+            std::uint16_t focus_seq = 0;
+            std::uint64_t last_seen_tap_gen = 0;
+
+            while (!stop_.load(std::memory_order_acquire)) {
+                bool user_triggered = false;
+                int tap_x = 0;
+                int tap_y = 0;
+                bool tap_in_cycle = false;
+                {
+                    std::unique_lock lock(mu_);
+                    if (pending_tap_) {
+                        const auto due = tap_time_ + std::chrono::milliseconds(tap_followup_ ? 140 : 45);
+                        if (cv_.wait_until(lock, due, [&] { return stop_.load(std::memory_order_acquire); })) {
+                            break;
+                        }
+                        tap_x = tap_x_;
+                        tap_y = tap_y_;
+                        user_triggered = true;
+                        tap_in_cycle = (tap_gen_ != last_seen_tap_gen);
+                        last_seen_tap_gen = tap_gen_;
+                        if (!tap_followup_) {
+                            tap_followup_ = true;
+                        } else {
+                            pending_tap_ = false;
+                            tap_followup_ = false;
+                        }
+                    } else if (last_emitted.active) {
+                        cv_.wait_for(lock, std::chrono::milliseconds(250), [&] {
+                            return stop_.load(std::memory_order_acquire) || pending_tap_;
+                        });
+                        if (stop_.load(std::memory_order_acquire)) {
+                            break;
+                        }
+                        if (pending_tap_) {
+                            continue;
+                        }
+                    } else {
+                        cv_.wait(lock, [&] {
+                            return stop_.load(std::memory_order_acquire) || pending_tap_;
+                        });
+                        if (stop_.load(std::memory_order_acquire)) {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                const ScreenRect monitor = get_monitor_ ? get_monitor_() : ScreenRect{};
+                streaming::TextInputFocusEvent cur{};
+                cur.focus_seq = focus_seq;
+                cur.user_triggered = user_triggered;
+                bool have_elem_rect = false;
+                ScreenRect elem_rect{};
+
+                if (!IsActiveInputDesktopNonDefault()) {
+                    GUITHREADINFO gti{};
+                    gti.cbSize = sizeof(gti);
+                    const bool gti_ok = (GetGUIThreadInfo(0, &gti) != FALSE);
+                    const bool win32_caret = gti_ok && gti.hwndCaret != nullptr && IsWindow(gti.hwndCaret);
+                    ScreenRect win32_caret_rect{};
+                    bool has_win32_caret_rect = false;
+                    if (win32_caret && gti.rcCaret.bottom > gti.rcCaret.top) {
+                        POINT pts[2] = {
+                            {gti.rcCaret.left, gti.rcCaret.top},
+                            {gti.rcCaret.right, gti.rcCaret.bottom},
+                        };
+                        MapWindowPoints(gti.hwndCaret, HWND_DESKTOP, pts, 2);
+                        win32_caret_rect = {pts[0].x, pts[0].y, pts[1].x, pts[1].y};
+                        has_win32_caret_rect = true;
+                    }
+
+                    UiaFocusProps props{};
+                    props.has_caret = win32_caret;
+                    props.is_enabled = win32_caret;
+                    bool has_uia_caret_rect = false;
+                    ScreenRect uia_caret_rect{};
+
+                    if (uia && cache_req) {
+                        ComPtr<IUIAutomationElement> el;
+                        if (SUCCEEDED(uia->GetFocusedElementBuildCache(cache_req.Get(), &el)) && el) {
+                            props.control_type = ReadLongProp(el.Get(), UIA_ControlTypePropertyId, true);
+                            props.is_enabled = ReadBoolProp(el.Get(), UIA_IsEnabledPropertyId, true) || win32_caret;
+                            props.is_password = ReadBoolProp(el.Get(), UIA_IsPasswordPropertyId, true);
+                            props.has_value_pattern =
+                                ReadBoolProp(el.Get(), UIA_IsValuePatternAvailablePropertyId, true);
+                            props.value_is_readonly =
+                                ReadBoolProp(el.Get(), UIA_ValueIsReadOnlyPropertyId, true);
+                            props.has_text_edit_pattern =
+                                ReadBoolProp(el.Get(), UIA_IsTextEditPatternAvailablePropertyId, true);
+                            props.class_name = ReadStringProp(el.Get(), UIA_ClassNamePropertyId, true);
+                            have_elem_rect =
+                                ReadRectProp(el.Get(), UIA_BoundingRectanglePropertyId, true, elem_rect);
+                            if (IsEditableTextFocus(props)) {
+                                has_uia_caret_rect = ReadCaretRectFromUia(el.Get(), uia_caret_rect);
+                            }
+                        }
+                    }
+
+                    if (IsEditableTextFocus(props)) {
+                        cur.active = true;
+                        cur.is_password = props.is_password;
+                        if (has_uia_caret_rect) {
+                            const int mw = std::max(1, monitor.right - monitor.left);
+                            const int mh = std::max(1, monitor.bottom - monitor.top);
+                            cur.has_rect = true;
+                            cur.norm_left = std::clamp(
+                                static_cast<float>(uia_caret_rect.left - monitor.left) / mw, 0.0f, 1.0f);
+                            cur.norm_top = std::clamp(
+                                static_cast<float>(uia_caret_rect.top - monitor.top) / mh, 0.0f, 1.0f);
+                            cur.norm_right = std::clamp(
+                                static_cast<float>(uia_caret_rect.right - monitor.left) / mw,
+                                cur.norm_left, 1.0f);
+                            cur.norm_bottom = std::clamp(
+                                static_cast<float>(uia_caret_rect.bottom - monitor.top) / mh,
+                                cur.norm_top, 1.0f);
+                        } else if (has_win32_caret_rect) {
+                            const int mw = std::max(1, monitor.right - monitor.left);
+                            const int mh = std::max(1, monitor.bottom - monitor.top);
+                            cur.has_rect = true;
+                            cur.norm_left = std::clamp(
+                                static_cast<float>(win32_caret_rect.left - monitor.left) / mw, 0.0f, 1.0f);
+                            cur.norm_top = std::clamp(
+                                static_cast<float>(win32_caret_rect.top - monitor.top) / mh, 0.0f, 1.0f);
+                            cur.norm_right = std::clamp(
+                                static_cast<float>(win32_caret_rect.right - monitor.left) / mw,
+                                cur.norm_left, 1.0f);
+                            cur.norm_bottom = std::clamp(
+                                static_cast<float>(win32_caret_rect.bottom - monitor.top) / mh,
+                                cur.norm_top, 1.0f);
+                        } else if (have_elem_rect) {
+                            const NormalizedRect nr = NormalizeScreenRectToMonitor(
+                                elem_rect, monitor, user_triggered ? tap_x : ((elem_rect.left + elem_rect.right) / 2),
+                                user_triggered ? tap_y : ((elem_rect.top + elem_rect.bottom) / 2));
+                            cur.has_rect = true;
+                            cur.norm_left = nr.left;
+                            cur.norm_top = nr.top;
+                            cur.norm_right = nr.right;
+                            cur.norm_bottom = nr.bottom;
+                        }
+                    }
+                }
+
+                bool bump_seq = false;
+                if (cur.active) {
+                    if (!last_emitted.active) {
+                        bump_seq = true;
+                    } else if (have_elem_rect && has_last_elem_rect) {
+                        if (std::abs(elem_rect.left - last_elem_rect.left) > 24 ||
+                            std::abs(elem_rect.top - last_elem_rect.top) > 24) {
+                            bump_seq = true;
+                        }
+                    }
+                    if (tap_in_cycle && have_elem_rect &&
+                        tap_x >= elem_rect.left - 24 && tap_x <= elem_rect.right + 24 &&
+                        tap_y >= elem_rect.top - 24 && tap_y <= elem_rect.bottom + 24) {
+                        bump_seq = true;
+                    }
+                }
+                if (bump_seq) {
+                    ++focus_seq;
+                }
+                cur.focus_seq = focus_seq;
+                has_last_elem_rect = cur.active && have_elem_rect;
+                if (has_last_elem_rect) {
+                    last_elem_rect = elem_rect;
+                }
+
+                if (RectsDifferSignificantly(cur, last_emitted)) {
+                    last_emitted = cur;
+                    if (callback_) {
+                        callback_(cur);
+                    }
+                }
+            }
+        }
+        if (com_hr == S_OK || com_hr == S_FALSE) {
+            CoUninitialize();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::atomic<bool> stop_{true};
+    bool pending_tap_ = false;
+    bool tap_followup_ = false;
+    int tap_x_ = 0;
+    int tap_y_ = 0;
+    std::uint64_t tap_gen_ = 0;
+    std::chrono::steady_clock::time_point tap_time_{};
+    TextInputStateCallback callback_;
+    std::function<ScreenRect()> get_monitor_;
+    std::thread thread_;
+};
 
 #pragma pack(push, 1)
 struct XusbReport {
@@ -177,6 +595,7 @@ void SendInputReliable(INPUT& in) {
 
 struct WinInputInjector::Impl {
     RumbleCallback on_rumble;
+    TextInputStateCallback on_text_input;
     HANDLE bus_handle = INVALID_HANDLE_VALUE;
     ULONG direct_serial = 1;
     bool direct_pad_plugged = false;
@@ -187,6 +606,345 @@ struct WinInputInjector::Impl {
     bool has_tracked_fallback_pos = false;
     int tracked_x = 0;
     int tracked_y = 0;
+
+    struct ActiveTouch {
+        UINT32 win_id = 0;
+        int x = 0;
+        int y = 0;
+        float pressure = 0.5f;
+        float area_major = 0.0f;
+        float area_minor = 0.0f;
+        std::uint16_t rotation = 0xFFFFu;
+    };
+    mutable std::mutex touch_mu;
+    ScreenRect capture_monitor{};
+    bool touch_initialized = false;
+    std::array<bool, 10> win_touch_id_used{};
+    std::map<std::uint32_t, ActiveTouch> active_touches;
+    bool mouse_fallback_active = false;
+    std::uint32_t mouse_fallback_pointer_id = 0;
+    std::chrono::steady_clock::time_point last_touch_inject_time{};
+    WinTextInputTracker text_tracker;
+
+    ScreenRect EffectiveMonitorRectLocked() const {
+        if (capture_monitor.right > capture_monitor.left &&
+            capture_monitor.bottom > capture_monitor.top) {
+            return capture_monitor;
+        }
+        return {0, 0, std::max(1, GetSystemMetrics(SM_CXSCREEN)),
+                std::max(1, GetSystemMetrics(SM_CYSCREEN))};
+    }
+
+    ScreenRect EffectiveMonitorRect() const {
+        std::lock_guard lock(touch_mu);
+        return EffectiveMonitorRectLocked();
+    }
+
+    bool EnsureTouchInjectionLocked() {
+        if (touch_initialized) {
+            return true;
+        }
+        if (InitializeTouchInjection(10, TOUCH_FEEDBACK_DEFAULT)) {
+            touch_initialized = true;
+            return true;
+        }
+        SyncThreadToInputDesktop();
+        if (InitializeTouchInjection(10, TOUCH_FEEDBACK_DEFAULT)) {
+            touch_initialized = true;
+            return true;
+        }
+        return false;
+    }
+
+    static POINTER_TOUCH_INFO MakePointerTouchInfo(const ActiveTouch& t, POINTER_FLAGS flags) {
+        POINTER_TOUCH_INFO info{};
+        info.pointerInfo.pointerType = PT_TOUCH;
+        info.pointerInfo.pointerId = t.win_id;
+        info.pointerInfo.pointerFlags = flags;
+        info.pointerInfo.ptPixelLocation.x = t.x;
+        info.pointerInfo.ptPixelLocation.y = t.y;
+        info.touchFlags = TOUCH_FLAG_NONE;
+        info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE | TOUCH_MASK_ORIENTATION;
+        const int rx = std::max(4, static_cast<int>(std::lround(t.area_major * 0.5f)));
+        const int ry = std::max(4, static_cast<int>(std::lround(t.area_minor * 0.5f)));
+        info.rcContact = RECT{t.x - rx, t.y - ry, t.x + rx, t.y + ry};
+        info.pressure = static_cast<UINT32>(std::clamp(static_cast<int>(std::lround(t.pressure * 1024.0f)), 1, 1024));
+        info.orientation = (t.rotation == 0xFFFFu) ? 0u : static_cast<UINT32>(t.rotation % 360u);
+        return info;
+    }
+
+    bool InjectTouchArrayLocked(std::vector<POINTER_TOUCH_INFO>& contacts) {
+        if (contacts.empty()) {
+            return true;
+        }
+        if (EnsureTouchInjectionLocked() &&
+            InjectTouchInput(static_cast<UINT32>(contacts.size()), contacts.data())) {
+            last_touch_inject_time = std::chrono::steady_clock::now();
+            return true;
+        }
+        touch_initialized = false;
+        SyncThreadToInputDesktop();
+        if (EnsureTouchInjectionLocked() &&
+            InjectTouchInput(static_cast<UINT32>(contacts.size()), contacts.data())) {
+            last_touch_inject_time = std::chrono::steady_clock::now();
+            return true;
+        }
+        return false;
+    }
+
+    void FallbackAbsoluteMouse(int sx, int sy, bool send_down, bool send_up) {
+        const int virt_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int virt_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int virt_w = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        const int virt_h = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        INPUT move{};
+        move.type = INPUT_MOUSE;
+        move.mi.dx = static_cast<LONG>(std::clamp(
+            ((static_cast<double>(sx) - virt_x) / static_cast<double>(virt_w)) * 65535.0, 0.0, 65535.0));
+        move.mi.dy = static_cast<LONG>(std::clamp(
+            ((static_cast<double>(sy) - virt_y) / static_cast<double>(virt_h)) * 65535.0, 0.0, 65535.0));
+        move.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        SendInputReliable(move);
+        if (send_down) {
+            INPUT down{};
+            down.type = INPUT_MOUSE;
+            down.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+            SendInputReliable(down);
+        }
+        if (send_up) {
+            INPUT up{};
+            up.type = INPUT_MOUSE;
+            up.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+            SendInputReliable(up);
+        }
+    }
+
+    void CancelAllTouches() {
+        bool fallback_up = false;
+        int fb_x = 0, fb_y = 0;
+        {
+            std::lock_guard lock(touch_mu);
+            if (mouse_fallback_active) {
+                fallback_up = true;
+                if (auto it = active_touches.find(mouse_fallback_pointer_id); it != active_touches.end()) {
+                    fb_x = it->second.x;
+                    fb_y = it->second.y;
+                }
+                mouse_fallback_active = false;
+            }
+            if (!active_touches.empty() && !fallback_up) {
+                std::vector<POINTER_TOUCH_INFO> contacts;
+                contacts.reserve(active_touches.size());
+                for (const auto& [pid, t] : active_touches) {
+                    (void)pid;
+                    contacts.push_back(MakePointerTouchInfo(t, POINTER_FLAG_UP | POINTER_FLAG_CANCELED));
+                }
+                (void)InjectTouchArrayLocked(contacts);
+            }
+            active_touches.clear();
+            win_touch_id_used.fill(false);
+        }
+        if (fallback_up) {
+            FallbackAbsoluteMouse(fb_x, fb_y, false, true);
+        }
+    }
+
+    void HandleTouchPacket(const std::uint8_t* p, std::size_t rem) {
+        if (rem < 28) {
+            return;
+        }
+        const std::uint8_t event_type = p[0];
+        const std::uint16_t rotation = ReadLe16(p + 2);
+        const std::uint32_t pointer_id = ReadLe32(p + 4);
+        const float norm_x = ReadLeFloat(p + 8);
+        const float norm_y = ReadLeFloat(p + 12);
+        const float pressure = ReadLeFloat(p + 16);
+        const float area_major = ReadLeFloat(p + 20);
+        const float area_minor = ReadLeFloat(p + 24);
+
+        if (event_type == 0x07u) { // CancelAll
+            CancelAllTouches();
+            return;
+        }
+        if (event_type != 0x01u && event_type != 0x02u && event_type != 0x03u && event_type != 0x04u) {
+            return;
+        }
+
+        bool notify_up = false;
+        int notify_x = 0;
+        int notify_y = 0;
+        bool use_fb = false;
+        bool fb_down = false;
+        bool fb_up = false;
+        int fb_x = 0;
+        int fb_y = 0;
+
+        {
+            std::lock_guard lock(touch_mu);
+            const ScreenRect monitor = EffectiveMonitorRectLocked();
+            const auto [sx, sy] = MapNormalizedToScreen(norm_x, norm_y, monitor);
+
+            if (event_type == 0x01u) { // Down
+                auto it = active_touches.find(pointer_id);
+                const bool already_down = (it != active_touches.end());
+                if (!already_down) {
+                    UINT32 free_id = 10;
+                    for (UINT32 i = 0; i < 10; ++i) {
+                        if (!win_touch_id_used[i]) {
+                            free_id = i;
+                            break;
+                        }
+                    }
+                    if (free_id >= 10) {
+                        return;
+                    }
+                    win_touch_id_used[free_id] = true;
+                    active_touches[pointer_id] = ActiveTouch{
+                        free_id, sx, sy, pressure, area_major, area_minor, rotation};
+                } else {
+                    it->second.x = sx;
+                    it->second.y = sy;
+                    it->second.pressure = pressure;
+                    it->second.area_major = area_major;
+                    it->second.area_minor = area_minor;
+                    it->second.rotation = rotation;
+                }
+                std::vector<POINTER_TOUCH_INFO> contacts;
+                contacts.reserve(active_touches.size());
+                for (const auto& [pid, t] : active_touches) {
+                    const POINTER_FLAGS fl =
+                        (!already_down && pid == pointer_id)
+                            ? (POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)
+                            : (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+                    contacts.push_back(MakePointerTouchInfo(t, fl));
+                }
+                if (!InjectTouchArrayLocked(contacts) && active_touches.size() == 1) {
+                    mouse_fallback_active = true;
+                    mouse_fallback_pointer_id = pointer_id;
+                    use_fb = true;
+                    fb_down = !already_down;
+                    fb_x = sx;
+                    fb_y = sy;
+                }
+            } else if (event_type == 0x03u) { // Move
+                auto it = active_touches.find(pointer_id);
+                if (it == active_touches.end()) {
+                    return;
+                }
+                it->second.x = sx;
+                it->second.y = sy;
+                it->second.pressure = pressure;
+                it->second.area_major = area_major;
+                it->second.area_minor = area_minor;
+                it->second.rotation = rotation;
+                if (mouse_fallback_active && mouse_fallback_pointer_id == pointer_id) {
+                    use_fb = true;
+                    fb_x = sx;
+                    fb_y = sy;
+                } else {
+                    std::vector<POINTER_TOUCH_INFO> contacts;
+                    contacts.reserve(active_touches.size());
+                    for (const auto& [pid, t] : active_touches) {
+                        (void)pid;
+                        contacts.push_back(MakePointerTouchInfo(
+                            t, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT));
+                    }
+                    (void)InjectTouchArrayLocked(contacts);
+                }
+            } else { // Up (0x02) or Cancel (0x04)
+                auto it = active_touches.find(pointer_id);
+                if (it == active_touches.end()) {
+                    return;
+                }
+                it->second.x = sx;
+                it->second.y = sy;
+                it->second.pressure = 0.0f;
+                const UINT32 release_id = it->second.win_id;
+                const bool is_cancel = (event_type == 0x04u);
+                if (mouse_fallback_active && mouse_fallback_pointer_id == pointer_id) {
+                    mouse_fallback_active = false;
+                    use_fb = true;
+                    fb_up = true;
+                    fb_x = sx;
+                    fb_y = sy;
+                } else {
+                    std::vector<POINTER_TOUCH_INFO> contacts;
+                    contacts.reserve(active_touches.size());
+                    for (const auto& [pid, t] : active_touches) {
+                        const POINTER_FLAGS fl =
+                            (pid == pointer_id)
+                                ? (is_cancel ? (POINTER_FLAG_UP | POINTER_FLAG_CANCELED) : POINTER_FLAG_UP)
+                                : (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT);
+                        contacts.push_back(MakePointerTouchInfo(t, fl));
+                    }
+                    (void)InjectTouchArrayLocked(contacts);
+                }
+                active_touches.erase(it);
+                if (release_id < win_touch_id_used.size()) {
+                    win_touch_id_used[release_id] = false;
+                }
+                if (!is_cancel) {
+                    notify_up = true;
+                    notify_x = sx;
+                    notify_y = sy;
+                }
+            }
+        }
+
+        if (use_fb) {
+            FallbackAbsoluteMouse(fb_x, fb_y, fb_down, fb_up);
+        }
+        if (notify_up) {
+            text_tracker.NotifyTouchUp(notify_x, notify_y);
+        }
+    }
+
+    static void InjectUtf8Text(const std::uint8_t* p, std::size_t rem) {
+        if (rem == 0) {
+            return;
+        }
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(p),
+                                             static_cast<int>(rem), nullptr, 0);
+        if (wlen <= 0) {
+            return;
+        }
+        std::wstring wide(static_cast<std::size_t>(wlen), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(p),
+                            static_cast<int>(rem), wide.data(), wlen);
+        std::vector<INPUT> inputs;
+        inputs.reserve(wide.size() * 2u);
+        for (wchar_t ch : wide) {
+            if (ch == L'\r') {
+                continue;
+            }
+            if (ch == L'\n') {
+                INPUT down{};
+                down.type = INPUT_KEYBOARD;
+                down.ki.wVk = VK_RETURN;
+                down.ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC));
+                INPUT up = down;
+                up.ki.dwFlags = KEYEVENTF_KEYUP;
+                inputs.push_back(down);
+                inputs.push_back(up);
+            } else {
+                INPUT down{};
+                down.type = INPUT_KEYBOARD;
+                down.ki.wScan = static_cast<WORD>(ch);
+                down.ki.dwFlags = KEYEVENTF_UNICODE;
+                INPUT up = down;
+                up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+                inputs.push_back(down);
+                inputs.push_back(up);
+            }
+        }
+        if (inputs.empty()) {
+            return;
+        }
+        if (SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) == 0) {
+            SyncThreadToInputDesktop();
+            (void)SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+        }
+    }
 
     HMODULE vigem_dll = nullptr;
     PVigemClient vigem_client = nullptr;
@@ -406,8 +1164,75 @@ struct WinInputInjector::Impl {
     }
 };
 
-WinInputInjector::WinInputInjector(RumbleCallback on_rumble) : impl_(std::make_unique<Impl>()) {
+bool IsEditableTextFocus(const UiaFocusProps& props) {
+    if (!props.is_enabled) {
+        return false;
+    }
+    if (props.is_password || props.has_caret) {
+        return true;
+    }
+    if (props.control_type == 50004L) { // UIA_EditControlTypeId
+        return !(props.has_value_pattern && props.value_is_readonly);
+    }
+    if (props.control_type == 50030L) { // UIA_DocumentControlTypeId
+        return props.has_text_edit_pattern || (props.has_value_pattern && !props.value_is_readonly);
+    }
+    if (props.control_type == 50003L) { // UIA_ComboBoxControlTypeId
+        return props.has_value_pattern && !props.value_is_readonly && props.has_caret;
+    }
+    if (props.class_name == "ConsoleWindowClass" ||
+        props.class_name == "CASCADIA_HOSTING_WINDOW_CLASS" ||
+        props.class_name == "TermControl") {
+        return true;
+    }
+    return false;
+}
+
+std::pair<int, int> MapNormalizedToScreen(float norm_x, float norm_y, const ScreenRect& monitor) {
+    const int mw = std::max(1, monitor.right - monitor.left);
+    const int mh = std::max(1, monitor.bottom - monitor.top);
+    const float cx = std::clamp(norm_x, 0.0f, 1.0f);
+    const float cy = std::clamp(norm_y, 0.0f, 1.0f);
+    const int sx = monitor.left + static_cast<int>(std::lround(cx * static_cast<float>(std::max(0, mw - 1))));
+    const int sy = monitor.top + static_cast<int>(std::lround(cy * static_cast<float>(std::max(0, mh - 1))));
+    return {sx, sy};
+}
+
+NormalizedRect NormalizeScreenRectToMonitor(const ScreenRect& rect,
+                                            const ScreenRect& monitor,
+                                            int fallback_tap_x,
+                                            int fallback_tap_y) {
+    (void)fallback_tap_x;
+    const int mw = std::max(1, monitor.right - monitor.left);
+    const int mh = std::max(1, monitor.bottom - monitor.top);
+    int left = std::clamp(rect.left, monitor.left, monitor.right);
+    int top = std::clamp(rect.top, monitor.top, monitor.bottom);
+    int right = std::clamp(std::max(rect.right, left), monitor.left, monitor.right);
+    int bottom = std::clamp(std::max(rect.bottom, top), monitor.top, monitor.bottom);
+
+    if ((bottom - top) > (mh * 3) / 10) {
+        const int cy = std::clamp(fallback_tap_y, top, bottom);
+        const int half_band = 30;
+        top = std::max(top, cy - half_band);
+        bottom = std::min(bottom, top + half_band * 2);
+        if (bottom - top < half_band * 2) {
+            top = std::max(std::clamp(rect.top, monitor.top, monitor.bottom), bottom - half_band * 2);
+        }
+    }
+
+    NormalizedRect out;
+    out.left = static_cast<float>(left - monitor.left) / static_cast<float>(mw);
+    out.top = static_cast<float>(top - monitor.top) / static_cast<float>(mh);
+    out.right = static_cast<float>(right - monitor.left) / static_cast<float>(mw);
+    out.bottom = static_cast<float>(bottom - monitor.top) / static_cast<float>(mh);
+    return out;
+}
+
+WinInputInjector::WinInputInjector(RumbleCallback on_rumble,
+                                   TextInputStateCallback on_text_input)
+    : impl_(std::make_unique<Impl>()) {
     impl_->on_rumble = std::move(on_rumble);
+    impl_->on_text_input = std::move(on_text_input);
 }
 
 WinInputInjector::~WinInputInjector() {
@@ -416,6 +1241,11 @@ WinInputInjector::~WinInputInjector() {
 
 void WinInputInjector::Initialize() {
     impl_->TryLoadViGEm();
+    if (impl_->on_text_input) {
+        impl_->text_tracker.Start(impl_->on_text_input, [this] {
+            return impl_->EffectiveMonitorRect();
+        });
+    }
     POINT pt{};
     const int prim_w = std::max(1, GetSystemMetrics(SM_CXSCREEN));
     const int prim_h = std::max(1, GetSystemMetrics(SM_CYSCREEN));
@@ -427,8 +1257,47 @@ void WinInputInjector::Initialize() {
 
 void WinInputInjector::Shutdown() {
     if (impl_) {
+        impl_->CancelAllTouches();
+        impl_->text_tracker.Stop();
         impl_->CloseViGEm();
     }
+}
+
+void WinInputInjector::SetCaptureMonitorRect(const ScreenRect& rect) {
+    if (impl_) {
+        std::lock_guard lock(impl_->touch_mu);
+        impl_->capture_monitor = rect;
+    }
+}
+
+bool WinInputInjector::HasActiveTouches() const {
+    if (!impl_) {
+        return false;
+    }
+    std::lock_guard lock(impl_->touch_mu);
+    return !impl_->active_touches.empty();
+}
+
+void WinInputInjector::MaintainActiveTouches() {
+    if (!impl_) {
+        return;
+    }
+    std::lock_guard lock(impl_->touch_mu);
+    if (impl_->active_touches.empty() || impl_->mouse_fallback_active) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - impl_->last_touch_inject_time < std::chrono::milliseconds(25)) {
+        return;
+    }
+    std::vector<POINTER_TOUCH_INFO> contacts;
+    contacts.reserve(impl_->active_touches.size());
+    for (const auto& [pid, t] : impl_->active_touches) {
+        (void)pid;
+        contacts.push_back(Impl::MakePointerTouchInfo(
+            t, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT));
+    }
+    (void)impl_->InjectTouchArrayLocked(contacts);
 }
 
 ObservedCursorSnapshot WinInputInjector::LatestObservedCursor() const {
@@ -452,6 +1321,18 @@ void WinInputInjector::InjectInputPacket(std::span<const std::uint8_t> packet) {
     const std::uint32_t inner_type = ReadLe32(packet.data() + 4);
     const std::uint8_t* p = packet.data() + 8;
     const std::size_t rem = packet.size() - 8;
+
+    // 0x55000001: native multi-touch packet
+    if (inner_type == 0x55000001u && rem >= 28) {
+        impl_->HandleTouchPacket(p, rem);
+        return;
+    }
+
+    // 0x00000017: UTF-8 text injection packet
+    if (inner_type == 0x00000017u && rem > 0) {
+        Impl::InjectUtf8Text(p, rem);
+        return;
+    }
 
     // 0x00000007: relative mouse move (int16 dx, int16 dy BE)
     if (inner_type == 0x00000007u && rem >= 4) {

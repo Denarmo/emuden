@@ -1775,6 +1775,103 @@ std::vector<std::uint8_t> EncodeKeyboardPacket(std::uint16_t virtual_key, bool k
     return pkt;
 }
 
+namespace {
+
+void AppendLeFloat(std::vector<std::uint8_t>& out, float value) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    AppendLe32(out, bits);
+}
+
+std::uint16_t NormToU16(float v) {
+    return static_cast<std::uint16_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 65535.0f));
+}
+
+float U16ToNorm(std::uint16_t v) {
+    return static_cast<float>(v) / 65535.0f;
+}
+
+} // namespace
+
+std::vector<std::uint8_t> EncodeTouchPacket(TouchEventType event_type,
+                                            std::uint32_t pointer_id,
+                                            float norm_x,
+                                            float norm_y,
+                                            float pressure,
+                                            float area_major,
+                                            float area_minor,
+                                            std::uint16_t rotation) {
+    std::vector<std::uint8_t> pkt;
+    pkt.reserve(36);
+    AppendBe32(pkt, 32);
+    AppendLe32(pkt, 0x55000001u);
+    pkt.push_back(static_cast<std::uint8_t>(event_type));
+    pkt.push_back(0);
+    AppendLe16(pkt, rotation);
+    AppendLe32(pkt, pointer_id);
+    AppendLeFloat(pkt, std::clamp(norm_x, 0.0f, 1.0f));
+    AppendLeFloat(pkt, std::clamp(norm_y, 0.0f, 1.0f));
+    AppendLeFloat(pkt, std::clamp(pressure, 0.0f, 1.0f));
+    AppendLeFloat(pkt, std::max(0.0f, area_major));
+    AppendLeFloat(pkt, std::max(0.0f, area_minor));
+    return pkt;
+}
+
+std::vector<std::uint8_t> EncodeUtf8TextPacket(std::string_view utf8_text) {
+    if (utf8_text.empty()) {
+        return {};
+    }
+    std::vector<std::uint8_t> pkt;
+    pkt.reserve(8 + utf8_text.size());
+    AppendBe32(pkt, static_cast<std::uint32_t>(4u + utf8_text.size()));
+    AppendLe32(pkt, 0x00000017u);
+    pkt.insert(pkt.end(), reinterpret_cast<const std::uint8_t*>(utf8_text.data()),
+               reinterpret_cast<const std::uint8_t*>(utf8_text.data()) + utf8_text.size());
+    return pkt;
+}
+
+std::vector<std::uint8_t> EncodeTextInputStatePacket(const TextInputFocusEvent& ev) {
+    std::vector<std::uint8_t> pkt;
+    pkt.reserve(20);
+    AppendLe16(pkt, 0x0E02u);
+    AppendLe16(pkt, 16u);
+    std::uint8_t flags = 0;
+    if (ev.active) flags |= 0x01u;
+    if (ev.has_rect) flags |= 0x02u;
+    if (ev.is_password) flags |= 0x04u;
+    if (ev.user_triggered) flags |= 0x08u;
+    pkt.push_back(flags);
+    pkt.push_back(0);
+    AppendLe16(pkt, ev.focus_seq);
+    AppendLe16(pkt, NormToU16(ev.norm_left));
+    AppendLe16(pkt, NormToU16(ev.norm_top));
+    AppendLe16(pkt, NormToU16(ev.norm_right));
+    AppendLe16(pkt, NormToU16(ev.norm_bottom));
+    AppendLe32(pkt, 0);
+    return pkt;
+}
+
+std::optional<TextInputFocusEvent> ParseTextInputStatePacket(std::span<const std::uint8_t> packet) {
+    if (packet.size() < 20) {
+        return std::nullopt;
+    }
+    if (ReadLe16(packet, 0) != 0x0E02u || ReadLe16(packet, 2) < 12u) {
+        return std::nullopt;
+    }
+    TextInputFocusEvent ev;
+    const std::uint8_t flags = packet[4];
+    ev.active = (flags & 0x01u) != 0;
+    ev.has_rect = (flags & 0x02u) != 0;
+    ev.is_password = (flags & 0x04u) != 0;
+    ev.user_triggered = (flags & 0x08u) != 0;
+    ev.focus_seq = ReadLe16(packet, 6);
+    ev.norm_left = U16ToNorm(ReadLe16(packet, 8));
+    ev.norm_top = U16ToNorm(ReadLe16(packet, 10));
+    ev.norm_right = U16ToNorm(ReadLe16(packet, 12));
+    ev.norm_bottom = U16ToNorm(ReadLe16(packet, 14));
+    return ev;
+}
+
 std::optional<RumbleEvent> ParseRumblePacket(std::span<const std::uint8_t> packet) {
     // Control packet: [2B type=0x0100][2B payload_len>=10][4B unused][2B controller][2B low][2B high]
     if (packet.size() < 14) {
@@ -1833,24 +1930,21 @@ std::vector<RoutedInputAction> TouchInputRouter::OnTouchDown(int pointer_id,
                                                              double timestamp_s) {
     std::vector<RoutedInputAction> actions;
     if (mode_ == TrackpadMode::Off) {
-        // Direct Touch mode: absolute pointer move + left button down on first finger.
+        // Direct Touch mode: native multi-touch down event with normalized coordinates.
         const auto ax = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround(x)), 0, ref_width_));
         const auto ay = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround(y)), 0, ref_height_));
-        RoutedInputAction move;
-        move.kind = RoutedInputAction::Kind::AbsoluteMove;
-        move.abs_x = ax;
-        move.abs_y = ay;
-        move.packet = EncodeMouseAbsolutePacket(ax, ay, static_cast<std::int16_t>(ref_width_),
-                                                static_cast<std::int16_t>(ref_height_));
-        actions.push_back(std::move(move));
-
-        if (fingers_.empty()) {
-            RoutedInputAction down;
-            down.kind = RoutedInputAction::Kind::ButtonDown;
-            down.button = 1;
-            down.packet = EncodeMouseButtonPacket(1, true);
-            actions.push_back(std::move(down));
-        }
+        const float nx = static_cast<float>(std::clamp(x / static_cast<double>(std::max(1, ref_width_)), 0.0, 1.0));
+        const float ny = static_cast<float>(std::clamp(y / static_cast<double>(std::max(1, ref_height_)), 0.0, 1.0));
+        const auto pid = static_cast<std::uint32_t>(pointer_id);
+        RoutedInputAction touch;
+        touch.kind = RoutedInputAction::Kind::TouchDown;
+        touch.abs_x = ax;
+        touch.abs_y = ay;
+        touch.pointer_id = pid;
+        touch.norm_x = nx;
+        touch.norm_y = ny;
+        touch.packet = EncodeTouchPacket(TouchEventType::Down, pid, nx, ny, 0.5f);
+        actions.push_back(std::move(touch));
         fingers_[pointer_id] = {x, y, x, y, timestamp_s, timestamp_s, 0.0};
         return actions;
     }
@@ -1901,13 +1995,18 @@ std::vector<RoutedInputAction> TouchInputRouter::OnTouchMove(int pointer_id,
     if (mode_ == TrackpadMode::Off) {
         const auto ax = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround(x)), 0, ref_width_));
         const auto ay = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround(y)), 0, ref_height_));
-        RoutedInputAction move;
-        move.kind = RoutedInputAction::Kind::AbsoluteMove;
-        move.abs_x = ax;
-        move.abs_y = ay;
-        move.packet = EncodeMouseAbsolutePacket(ax, ay, static_cast<std::int16_t>(ref_width_),
-                                                static_cast<std::int16_t>(ref_height_));
-        actions.push_back(std::move(move));
+        const float nx = static_cast<float>(std::clamp(x / static_cast<double>(std::max(1, ref_width_)), 0.0, 1.0));
+        const float ny = static_cast<float>(std::clamp(y / static_cast<double>(std::max(1, ref_height_)), 0.0, 1.0));
+        const auto pid = static_cast<std::uint32_t>(pointer_id);
+        RoutedInputAction touch;
+        touch.kind = RoutedInputAction::Kind::TouchMove;
+        touch.abs_x = ax;
+        touch.abs_y = ay;
+        touch.pointer_id = pid;
+        touch.norm_x = nx;
+        touch.norm_y = ny;
+        touch.packet = EncodeTouchPacket(TouchEventType::Move, pid, nx, ny, 0.5f);
+        actions.push_back(std::move(touch));
         return actions;
     }
 
@@ -1955,13 +2054,20 @@ std::vector<RoutedInputAction> TouchInputRouter::OnTouchUp(int pointer_id,
     fingers_.erase(it);
 
     if (mode_ == TrackpadMode::Off) {
-        if (fingers_.empty()) {
-            RoutedInputAction up;
-            up.kind = RoutedInputAction::Kind::ButtonUp;
-            up.button = 1;
-            up.packet = EncodeMouseButtonPacket(1, false);
-            actions.push_back(std::move(up));
-        }
+        const auto ax = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround(x)), 0, ref_width_));
+        const auto ay = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround(y)), 0, ref_height_));
+        const float nx = static_cast<float>(std::clamp(x / static_cast<double>(std::max(1, ref_width_)), 0.0, 1.0));
+        const float ny = static_cast<float>(std::clamp(y / static_cast<double>(std::max(1, ref_height_)), 0.0, 1.0));
+        const auto pid = static_cast<std::uint32_t>(pointer_id);
+        RoutedInputAction touch;
+        touch.kind = RoutedInputAction::Kind::TouchUp;
+        touch.abs_x = ax;
+        touch.abs_y = ay;
+        touch.pointer_id = pid;
+        touch.norm_x = nx;
+        touch.norm_y = ny;
+        touch.packet = EncodeTouchPacket(TouchEventType::Up, pid, nx, ny, 0.0f);
+        actions.push_back(std::move(touch));
         return actions;
     }
 
@@ -2012,6 +2118,65 @@ std::vector<RoutedInputAction> TouchInputRouter::OnTouchUp(int pointer_id,
         has_last_tap_ = false;
     } else {
         has_last_tap_ = false;
+    }
+    return actions;
+}
+
+std::vector<RoutedInputAction> TouchInputRouter::OnTouchCancel(int pointer_id,
+                                                               double x,
+                                                               double y,
+                                                               double timestamp_s) {
+    if (mode_ != TrackpadMode::Off) {
+        (void)x;
+        (void)y;
+        (void)timestamp_s;
+        fingers_.erase(pointer_id);
+        if (fingers_.empty()) {
+            std::vector<RoutedInputAction> actions;
+            if (click_drag_active_) {
+                click_drag_active_ = false;
+                RoutedInputAction up;
+                up.kind = RoutedInputAction::Kind::ButtonUp;
+                up.button = 1;
+                up.packet = EncodeMouseButtonPacket(1, false);
+                actions.push_back(std::move(up));
+            }
+            has_last_tap_ = false;
+            return actions;
+        }
+        return {};
+    }
+    std::vector<RoutedInputAction> actions;
+    if (fingers_.erase(pointer_id) == 0) {
+        return actions;
+    }
+    const auto ax = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround(x)), 0, ref_width_));
+    const auto ay = static_cast<std::int16_t>(std::clamp(static_cast<int>(std::lround(y)), 0, ref_height_));
+    const float nx = static_cast<float>(std::clamp(x / static_cast<double>(std::max(1, ref_width_)), 0.0, 1.0));
+    const float ny = static_cast<float>(std::clamp(y / static_cast<double>(std::max(1, ref_height_)), 0.0, 1.0));
+    const auto pid = static_cast<std::uint32_t>(pointer_id);
+    RoutedInputAction cancel;
+    cancel.kind = RoutedInputAction::Kind::TouchCancel;
+    cancel.abs_x = ax;
+    cancel.abs_y = ay;
+    cancel.pointer_id = pid;
+    cancel.norm_x = nx;
+    cancel.norm_y = ny;
+    cancel.packet = EncodeTouchPacket(TouchEventType::Cancel, pid, nx, ny, 0.0f);
+    actions.push_back(std::move(cancel));
+    return actions;
+}
+
+std::vector<RoutedInputAction> TouchInputRouter::CancelAllTouches() {
+    std::vector<RoutedInputAction> actions;
+    if (mode_ == TrackpadMode::Off && !fingers_.empty()) {
+        fingers_.clear();
+        RoutedInputAction cancel;
+        cancel.kind = RoutedInputAction::Kind::TouchCancel;
+        cancel.packet = EncodeTouchPacket(TouchEventType::CancelAll, 0, 0.0f, 0.0f, 0.0f);
+        actions.push_back(std::move(cancel));
+    } else {
+        Reset();
     }
     return actions;
 }

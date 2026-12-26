@@ -995,18 +995,91 @@ TEST_CASE("paired PC tabs and default trackpad touch routing") {
     CHECK(router.OnTouchUp(1, 400.0, 460.0, 4.10).empty());
     CHECK(router.OnTouchUp(2, 440.0, 400.0, 4.12).empty());
 
-    // 6. Explicit Direct Touch mode emits absolute coordinates + left click.
+    // 6. Explicit Direct Touch mode emits native multi-touch packets (0x55000001).
     router.SetMode(TrackpadMode::Off);
     CHECK_FALSE(router.IsTrackpadMode());
-    const auto abs_down = router.OnTouchDown(1, 500.0, 320.0, 5.00);
-    REQUIRE(abs_down.size() == 2);
-    CHECK(abs_down[0].kind == RoutedInputAction::Kind::AbsoluteMove);
-    CHECK(abs_down[0].abs_x == 500);
-    CHECK(abs_down[0].abs_y == 320);
-    CHECK(abs_down[1].kind == RoutedInputAction::Kind::ButtonDown);
-    const auto abs_up = router.OnTouchUp(1, 500.0, 320.0, 5.05);
-    REQUIRE(abs_up.size() == 1);
-    CHECK(abs_up[0].kind == RoutedInputAction::Kind::ButtonUp);
+    router.SetReferenceSize(1920, 1080);
+    const auto t1_down = router.OnTouchDown(1, 960.0, 540.0, 5.00);
+    REQUIRE(t1_down.size() == 1);
+    CHECK(t1_down[0].kind == RoutedInputAction::Kind::TouchDown);
+    CHECK(t1_down[0].pointer_id == 1u);
+    CHECK(t1_down[0].norm_x == Catch::Approx(0.5f).margin(0.001f));
+    CHECK(t1_down[0].norm_y == Catch::Approx(0.5f).margin(0.001f));
+    REQUIRE(t1_down[0].packet.size() == 36);
+    CHECK(t1_down[0].packet[4] == 0x01);
+    CHECK(t1_down[0].packet[7] == 0x55);
+    CHECK(t1_down[0].packet[8] == static_cast<std::uint8_t>(TouchEventType::Down));
+
+    // Second simultaneous finger tracks independently.
+    const auto t2_down = router.OnTouchDown(2, 480.0, 270.0, 5.02);
+    REQUIRE(t2_down.size() == 1);
+    CHECK(t2_down[0].kind == RoutedInputAction::Kind::TouchDown);
+    CHECK(t2_down[0].pointer_id == 2u);
+
+    const auto t1_move = router.OnTouchMove(1, 1000.0, 600.0, 5.04);
+    REQUIRE(t1_move.size() == 1);
+    CHECK(t1_move[0].kind == RoutedInputAction::Kind::TouchMove);
+    CHECK(t1_move[0].packet[8] == static_cast<std::uint8_t>(TouchEventType::Move));
+
+    const auto t2_cancel = router.OnTouchCancel(2, 480.0, 270.0, 5.05);
+    REQUIRE(t2_cancel.size() == 1);
+    CHECK(t2_cancel[0].kind == RoutedInputAction::Kind::TouchCancel);
+    CHECK(t2_cancel[0].packet[8] == static_cast<std::uint8_t>(TouchEventType::Cancel));
+
+    const auto cancel_all = router.CancelAllTouches();
+    REQUIRE(cancel_all.size() == 1);
+    CHECK(cancel_all[0].kind == RoutedInputAction::Kind::TouchCancel);
+    CHECK(cancel_all[0].packet[8] == static_cast<std::uint8_t>(TouchEventType::CancelAll));
+    CHECK(router.CancelAllTouches().empty());
+
+    const auto t3_down = router.OnTouchDown(3, 500.0, 320.0, 5.10);
+    REQUIRE(t3_down.size() == 1);
+    const auto t3_up = router.OnTouchUp(3, 500.0, 320.0, 5.15);
+    REQUIRE(t3_up.size() == 1);
+    CHECK(t3_up[0].kind == RoutedInputAction::Kind::TouchUp);
+    CHECK(t3_up[0].packet[8] == static_cast<std::uint8_t>(TouchEventType::Up));
+}
+
+TEST_CASE("touch, utf8 text, and text-input focus wire codecs") {
+    const auto touch_pkt = EncodeTouchPacket(TouchEventType::Move, 7u, 1.5f, -0.25f, 0.8f, 12.0f, 8.0f, 45u);
+    REQUIRE(touch_pkt.size() == 36);
+    CHECK(touch_pkt[3] == 32);
+    CHECK(touch_pkt[4] == 0x01);
+    CHECK(touch_pkt[7] == 0x55);
+    CHECK(touch_pkt[8] == static_cast<std::uint8_t>(TouchEventType::Move));
+
+    CHECK(EncodeUtf8TextPacket("").empty());
+    const auto utf8_pkt = EncodeUtf8TextPacket("caf\xC3\xA9");
+    REQUIRE(utf8_pkt.size() == 13);
+    CHECK(utf8_pkt[3] == 9);
+    CHECK(utf8_pkt[4] == 0x17);
+    CHECK(utf8_pkt[8] == 'c');
+    CHECK(utf8_pkt[12] == 0xA9);
+
+    TextInputFocusEvent ev;
+    ev.active = true;
+    ev.has_rect = true;
+    ev.is_password = true;
+    ev.user_triggered = true;
+    ev.focus_seq = 42;
+    ev.norm_left = 0.25f;
+    ev.norm_top = 0.60f;
+    ev.norm_right = 0.75f;
+    ev.norm_bottom = 0.68f;
+    const auto state_pkt = EncodeTextInputStatePacket(ev);
+    REQUIRE(state_pkt.size() == 20);
+    const auto parsed = ParseTextInputStatePacket(state_pkt);
+    REQUIRE(parsed.has_value());
+    CHECK(parsed->active);
+    CHECK(parsed->has_rect);
+    CHECK(parsed->is_password);
+    CHECK(parsed->user_triggered);
+    CHECK(parsed->focus_seq == 42);
+    CHECK(parsed->norm_left == Catch::Approx(0.25f).margin(0.001f));
+    CHECK(parsed->norm_top == Catch::Approx(0.60f).margin(0.001f));
+    CHECK(parsed->norm_right == Catch::Approx(0.75f).margin(0.001f));
+    CHECK(parsed->norm_bottom == Catch::Approx(0.68f).margin(0.001f));
+    CHECK_FALSE(ParseTextInputStatePacket({}).has_value());
 }
 
 TEST_CASE("apollo live streaming protocol: serverinfo VD, SDP keys, cancel, ENet/AES-GCM, RTP/NV_VIDEO_PACKET & FEC") {

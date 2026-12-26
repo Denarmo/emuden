@@ -1036,6 +1036,7 @@ void StreamSession::Start(const StreamSessionConfig& config) {
             std::lock_guard state_lock(state_mu_);
             stats_.is_emuden_host = config.host.is_emuden_host;
             stats_.frame_pacing = config.settings.frame_pacing;
+            latest_text_input_state_ = {};
         }
         on_rumble_ = config.on_rumble;
         SetStatus(StreamState::Connecting, "Connecting to " + config.host.name + "...");
@@ -1148,6 +1149,29 @@ void StreamSession::SendInputPacket(std::span<const std::uint8_t> input_payload)
 void StreamSession::SendGamepad(const GamepadInputState& state) {
     const std::vector<std::uint8_t> pkt = EncodeGamepadPacket(state);
     SendInputPacket(pkt);
+}
+
+void StreamSession::SendUtf8Text(std::string_view utf8_text) {
+    if (utf8_text.empty() || stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const std::vector<std::uint8_t> pkt = EncodeUtf8TextPacket(utf8_text);
+    if (!pkt.empty()) {
+        SendInputPacket(pkt);
+    }
+}
+
+void StreamSession::SendKeyTap(std::uint16_t virtual_key, std::uint8_t modifiers) {
+    if (virtual_key == 0 || stop_requested_.load(std::memory_order_acquire)) {
+        return;
+    }
+    SendInputPacket(EncodeKeyboardPacket(virtual_key, true, modifiers));
+    SendInputPacket(EncodeKeyboardPacket(virtual_key, false, modifiers));
+}
+
+TextInputFocusEvent StreamSession::LatestTextInputState() const {
+    std::lock_guard lock(state_mu_);
+    return latest_text_input_state_;
 }
 
 void StreamSession::SendAltF4() {
@@ -1850,11 +1874,17 @@ void StreamSession::ControlLoop(std::string host_address,
                                 if (const auto rumble = ParseRumblePacket(pt); rumble && on_rumble_) {
                                     on_rumble_(rumble->controller_number, rumble->low_freq_motor,
                                                rumble->high_freq_motor);
+                                } else if (const auto ti = ParseTextInputStatePacket(pt)) {
+                                    std::lock_guard lock(state_mu_);
+                                    latest_text_input_state_ = *ti;
                                 }
                             }
                         } else if (const auto rumble = ParseRumblePacket(enc); rumble && on_rumble_) {
                             on_rumble_(rumble->controller_number, rumble->low_freq_motor,
                                        rumble->high_freq_motor);
+                        } else if (const auto ti = ParseTextInputStatePacket(enc)) {
+                            std::lock_guard lock(state_mu_);
+                            latest_text_input_state_ = *ti;
                         }
                     }
                 } else if (cmd_num == 7 || cmd_num == 9) { // SEND_UNRELIABLE / UNSEQUENCED

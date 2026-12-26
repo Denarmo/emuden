@@ -90,6 +90,7 @@ struct Event {
     PadFamily family = PadFamily::Keyboard;
     float x = 0, y = 0, dx = 0, dy = 0;
     bool down = false;
+    bool canceled = false;
     bool touch_synthetic = false; // Pointer* synthesized by SDL from a touch finger
     std::uint64_t finger = 0;
     int key = 0;

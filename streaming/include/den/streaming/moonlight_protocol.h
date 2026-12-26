@@ -313,6 +313,50 @@ std::vector<std::uint8_t> EncodeMouseScrollPacket(std::int16_t scroll_clicks);
 /// Encodes Moonlight keyboard key event packet (0x00000003 down / 0x00000004 up).
 std::vector<std::uint8_t> EncodeKeyboardPacket(std::uint16_t virtual_key, bool key_down, std::uint8_t modifiers);
 
+/// Moonlight/Artemis native multi-touch event types (magic 0x55000001).
+enum class TouchEventType : std::uint8_t {
+    Hover = 0x00,
+    Down = 0x01,
+    Up = 0x02,
+    Move = 0x03,
+    Cancel = 0x04,
+    ButtonOnly = 0x05,
+    HoverLeave = 0x06,
+    CancelAll = 0x07,
+};
+
+/// Encodes a 36-byte native multi-touch input packet (type 0x55000001).
+std::vector<std::uint8_t> EncodeTouchPacket(TouchEventType event_type,
+                                            std::uint32_t pointer_id,
+                                            float norm_x,
+                                            float norm_y,
+                                            float pressure = 0.5f,
+                                            float area_major = 0.0f,
+                                            float area_minor = 0.0f,
+                                            std::uint16_t rotation = 0xFFFFu);
+
+/// Encodes a Moonlight UTF-8 text input packet (type 0x00000017). Returns empty for empty text.
+std::vector<std::uint8_t> EncodeUtf8TextPacket(std::string_view utf8_text);
+
+/// Host-to-client text-input focus state (control packet type 0x0E02).
+struct TextInputFocusEvent {
+    bool active = false;
+    bool has_rect = false;
+    bool is_password = false;
+    bool user_triggered = false;
+    std::uint16_t focus_seq = 0;
+    float norm_left = 0.0f;
+    float norm_top = 0.0f;
+    float norm_right = 0.0f;
+    float norm_bottom = 0.0f;
+};
+
+/// Encodes a 20-byte plaintext control packet (type 0x0E02) describing focused text input bounds.
+std::vector<std::uint8_t> EncodeTextInputStatePacket(const TextInputFocusEvent& ev);
+
+/// Decodes a host-to-client text-input focus control packet (type 0x0E02).
+std::optional<TextInputFocusEvent> ParseTextInputStatePacket(std::span<const std::uint8_t> packet);
+
 /// Decodes a host-to-client rumble control packet (type 0x0100).
 std::optional<RumbleEvent> ParseRumblePacket(std::span<const std::uint8_t> packet);
 
@@ -325,6 +369,10 @@ struct RoutedInputAction {
         ButtonDown,
         ButtonUp,
         Scroll,
+        TouchDown,
+        TouchMove,
+        TouchUp,
+        TouchCancel,
     };
     Kind kind = Kind::RelativeMove;
     std::int16_t dx = 0;
@@ -333,6 +381,9 @@ struct RoutedInputAction {
     std::int16_t abs_y = 0;
     std::uint8_t button = 1; // 1 = left, 2 = middle, 3 = right
     std::int16_t scroll = 0;
+    std::uint32_t pointer_id = 0;
+    float norm_x = 0.0f;
+    float norm_y = 0.0f;
     std::vector<std::uint8_t> packet;
 };
 
@@ -342,7 +393,7 @@ struct RoutedInputAction {
 /// - Tap-then-drag: left-button click-and-drag
 /// - Two-finger tap: right click
 /// - Two-finger vertical drag: scroll wheel
-/// Switching to `TrackpadMode::Off` routes absolute direct touch coordinates instead.
+/// Switching to `TrackpadMode::Off` routes native multi-touch packets (`EncodeTouchPacket`).
 class TouchInputRouter {
 public:
     explicit TouchInputRouter(TrackpadMode mode = TrackpadMode::Natural,
@@ -363,6 +414,8 @@ public:
     std::vector<RoutedInputAction> OnTouchDown(int pointer_id, double x, double y, double timestamp_s);
     std::vector<RoutedInputAction> OnTouchMove(int pointer_id, double x, double y, double timestamp_s);
     std::vector<RoutedInputAction> OnTouchUp(int pointer_id, double x, double y, double timestamp_s);
+    std::vector<RoutedInputAction> OnTouchCancel(int pointer_id, double x, double y, double timestamp_s);
+    std::vector<RoutedInputAction> CancelAllTouches();
     void Reset();
 
 private:

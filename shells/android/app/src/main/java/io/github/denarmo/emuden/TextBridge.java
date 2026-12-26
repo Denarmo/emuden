@@ -28,6 +28,8 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -58,6 +60,9 @@ final class TextBridge {
     private boolean quiet;   // the text is being set from the native side
     private boolean visible; // the keyboard was seen on screen in this session
     private boolean hopped;  // the focus was moved to the other display for this session
+    private boolean onSecond;
+    private int dialogImeBottom;
+    private int activityImeBottom;
 
     TextBridge(Activity activity) {
         this.activity = activity;
@@ -65,10 +70,11 @@ final class TextBridge {
     }
 
     // From the native side, on its own thread.
-    static void begin(int session, String text, String hint, int maxLength, boolean second) {
+    static void begin(int session, String text, String hint, int maxLength,
+                      boolean second, boolean remoteStream, boolean password) {
         TextBridge self = instance;
         if (self != null) {
-            self.ui.post(() -> self.open(session, text, hint, maxLength, second));
+            self.ui.post(() -> self.open(session, text, hint, maxLength, second, remoteStream, password));
         }
     }
 
@@ -108,22 +114,27 @@ final class TextBridge {
         }
     }
 
-    private void open(int id, String text, String hint, int maxLength, boolean second) {
+    private void open(int id, String text, String hint, int maxLength,
+                      boolean second, boolean remoteStream, boolean password) {
         // A session that follows another keeps the focus where it is.
         boolean there = hopped && second;
         hopped = hopped && !second;
         close();
         session = id;
         visible = false;
+        onSecond = second;
+        dialogImeBottom = 0;
+        activityImeBottom = 0;
         Display target = second ? SecondScreen.otherDisplay(activity) : null;
         try {
             int theme = android.R.style.Theme_Translucent_NoTitleBar;
             Dialog made = target != null ? new Presentation(activity, target, theme) : new Dialog(activity, theme);
-            EditText field = makeField(made.getContext(), id, text, hint, maxLength);
+            EditText field = makeField(made.getContext(), id, text, hint, maxLength, remoteStream, password);
             FrameLayout root = new FrameLayout(made.getContext());
             root.addView(field, new FrameLayout.LayoutParams(1, 1));
             made.setContentView(root);
             made.setCancelable(false);
+            made.setCanceledOnTouchOutside(false);
             made.setOnKeyListener((d, code, event) -> onKey(id, code, event));
             made.setOnDismissListener(d -> {
                 // The display went away under the keyboard.
@@ -198,10 +209,86 @@ final class TextBridge {
         }, 120);
     }
 
-    private EditText makeField(Context context, int id, String text, String hint, int maxLength) {
-        EditText field = new EditText(context);
+    private static int mapRemoteKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+                return 0x2E;
+            case KeyEvent.KEYCODE_TAB:
+                return 0x09;
+            case KeyEvent.KEYCODE_ESCAPE:
+                return 0x1B;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                return 0x25;
+            case KeyEvent.KEYCODE_DPAD_UP:
+                return 0x26;
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                return 0x27;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                return 0x28;
+            default:
+                return 0;
+        }
+    }
+
+    private EditText makeField(Context context, int id, String text, String hint, int maxLength,
+                               boolean remoteStream, boolean password) {
+        EditText field;
+        if (remoteStream) {
+            field = new EditText(context) {
+                @Override
+                public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+                    InputConnection base = super.onCreateInputConnection(outAttrs);
+                    if (base == null) {
+                        return null;
+                    }
+                    final EditText selfField = this;
+                    return new InputConnectionWrapper(base, true) {
+                        @Override
+                        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+                            int selStart = Math.max(0, selfField.getSelectionStart());
+                            int extra = Math.max(0, beforeLength - selStart);
+                            boolean ok = super.deleteSurroundingText(beforeLength, afterLength);
+                            if (extra > 0 && session == id) {
+                                for (int i = 0; i < extra; ++i) {
+                                    nativeKey(id, 0x08);
+                                }
+                            }
+                            return ok;
+                        }
+
+                        @Override
+                        public boolean sendKeyEvent(KeyEvent event) {
+                            if (session == id) {
+                                int kc = event.getKeyCode();
+                                boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+                                int len = selfField.getText() != null ? selfField.getText().length() : 0;
+                                int sel = selfField.getSelectionStart();
+                                if (kc == KeyEvent.KEYCODE_DEL && sel <= 0 && len == 0) {
+                                    if (down) {
+                                        nativeKey(id, 0x08);
+                                    }
+                                    return true;
+                                }
+                                int vk = mapRemoteKey(kc);
+                                if (vk != 0) {
+                                    if (down) {
+                                        nativeKey(id, vk);
+                                    }
+                                    return true;
+                                }
+                            }
+                            return super.sendKeyEvent(event);
+                        }
+                    };
+                }
+            };
+        } else {
+            field = new EditText(context);
+        }
         field.setSingleLine(true);
-        field.setInputType(InputType.TYPE_CLASS_TEXT);
+        field.setInputType(password
+                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
+                : InputType.TYPE_CLASS_TEXT);
         field.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN);
         field.setFilters(new InputFilter[] {new InputFilter.LengthFilter(Math.max(1, maxLength))});
@@ -274,10 +361,7 @@ final class TextBridge {
     }
 
     @SuppressWarnings("deprecation")
-    private void onInsets(int id, View view, WindowInsets insets) {
-        if (session != id || dialog == null) {
-            return;
-        }
+    private static int readImeBottom(View view, WindowInsets insets) {
         int height = view.getRootView().getHeight();
         int bottom;
         boolean shown;
@@ -289,6 +373,33 @@ final class TextBridge {
             bottom = insets.getSystemWindowInsetBottom();
             shown = height > 0 && bottom > height * 0.15f;
         }
+        return shown ? bottom : 0;
+    }
+
+    void onActivityInsets(View view, WindowInsets insets) {
+        if (dialog == null || onSecond) {
+            return;
+        }
+        activityImeBottom = readImeBottom(view, insets);
+        updateImeState(session, view.getRootView().getHeight());
+    }
+
+    private void onInsets(int id, View view, WindowInsets insets) {
+        if (session != id || dialog == null) {
+            return;
+        }
+        dialogImeBottom = readImeBottom(view, insets);
+        updateImeState(id, view.getRootView().getHeight());
+    }
+
+    private void updateImeState(int id, int fallbackHeight) {
+        if (session != id || dialog == null) {
+            return;
+        }
+        View decor = (!onSecond && activity.getWindow() != null) ? activity.getWindow().getDecorView() : null;
+        int height = (decor != null && decor.getHeight() > 0) ? decor.getHeight() : fallbackHeight;
+        int bottom = Math.max(dialogImeBottom, activityImeBottom);
+        boolean shown = bottom > 0;
         float share = shown && height > 0 ? Math.min(1.0f, (float) bottom / height) : 0.0f;
         nativeCovered(id, share);
         if (shown && !visible) {
@@ -307,6 +418,8 @@ final class TextBridge {
         dialog = null;
         edit = null;
         visible = false;
+        dialogImeBottom = 0;
+        activityImeBottom = 0;
         if (open != null) {
             try {
                 open.dismiss();
@@ -332,4 +445,6 @@ final class TextBridge {
     private static native void nativeCancel(int session);
 
     private static native void nativeCovered(int session, float share);
+
+    private static native void nativeKey(int session, int vk);
 }
