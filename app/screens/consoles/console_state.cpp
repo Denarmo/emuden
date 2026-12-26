@@ -5,6 +5,7 @@
 
 #include "den/app/console_state.h"
 #include "den/app/app.h"
+#include "den/app/downloads.h"
 #include "den/app/engine_setup.h"
 #include "den/app/pages.h"
 #include "den/app/registry.h"
@@ -50,7 +51,10 @@ void WatchJobs() {
 
 JobPtr ConsoleJob(const std::string& system) {
     const auto it = g_jobs.find(system);
-    return it == g_jobs.end() ? nullptr : it->second.job;
+    if (it != g_jobs.end()) {
+        return it->second.job;
+    }
+    return ActiveDownloadJobForKey(ConsoleDownloadKey(system));
 }
 
 void TrackConsoleJob(const std::string& system, const std::string& name, const std::string& done,

@@ -10,6 +10,7 @@
 #include <optional>
 
 #include "den/app/collections.h"
+#include "den/app/downloads.h"
 #include "den/app/feature_api.h"
 #include "den/app/game_widgets.h"
 #include "den/app/games.h"
@@ -103,6 +104,7 @@ public:
         sync_revision_ = sync_engine != nullptr ? sync_engine->RemoteGamesRevision() : 0;
         store_revision_ = system::HasStore() ? system::Store().Revision() : 0;
         plugins_revision_ = svc.plugins ? svc.plugins->Revision() : 0;
+        downloads_revision_ = DownloadsRevision();
         const std::string id = Param("id");
         download_btn_ = nullptr;
         delete_online_btn_ = nullptr;
@@ -374,36 +376,13 @@ public:
     void Update(ui::Context&) override {
         DrainCoverResult();
 
-        if (download_job_) {
-            if (download_job_->Finished()) {
-                const JobState st = download_job_->State();
-                const std::string err = download_job_->Error();
-                download_job_.reset();
-                if (st == JobState::Done) {
-                    TouchGames();
-                    Svc().stage->Toast("Downloaded. It is in your library.", 4.0f);
-                    Svc().stage->Pop();
-                    return;
-                }
-                if (st == JobState::Cancelled) {
-                    Svc().stage->Toast("Download cancelled.", 2.5f);
-                } else {
-                    Svc().stage->Toast(err.empty() ? "Download failed." : err, 4.0f);
-                }
-                Rebuild();
-                return;
-            }
-            if (download_btn_ != nullptr) {
-                if (download_job_->CancelRequested()) {
-                    download_btn_->text = "Cancelling download\xE2\x80\xA6";
-                } else {
-                    const float p = download_job_->Progress();
-                    if (p >= 0.0f) {
-                        const int pct = std::clamp(static_cast<int>(std::lround(p * 100.0f)), 0, 100);
-                        download_btn_->text = std::format("Cancel download ({}%)", pct);
-                    } else {
-                        download_btn_->text = "Cancel download";
-                    }
+        if (IsOnlineEntryId(Param("id")) && download_btn_ != nullptr) {
+            std::string system;
+            std::string raw_name;
+            if (ParseOnlineEntryId(Param("id"), system, raw_name)) {
+                const std::string dl_key = GameDownloadKey(system, raw_name);
+                if (const auto dl = FindDownload(dl_key)) {
+                    download_btn_->text = OnlineDownloadButtonText(*dl);
                 }
             }
         }
@@ -438,6 +417,7 @@ public:
         const std::uint64_t now_sync_rev = SyncSvc() ? SyncSvc()->RemoteGamesRevision() : 0;
         const std::uint64_t now_store_rev = system::HasStore() ? system::Store().Revision() : 0;
         const std::uint64_t now_plugins_rev = Svc().plugins ? Svc().plugins->Revision() : 0;
+        const std::uint64_t now_dl_rev = DownloadsRevision();
         if (PageWidth() != width_ || PageHeight() != height_) {
             compact_ = false; // measured again at the new size
             Rebuild();
@@ -445,7 +425,8 @@ public:
             compact_ = true;
             Rebuild();
         } else if (GamesRevision() != revision_ || now_sync_rev != sync_revision_ ||
-                   now_store_rev != store_revision_ || now_plugins_rev != plugins_revision_) {
+                   now_store_rev != store_revision_ || now_plugins_rev != plugins_revision_ ||
+                   now_dl_rev != downloads_revision_) {
             Rebuild();
         }
     }
@@ -532,6 +513,10 @@ private:
             body->Emplace<ui::Label>(text)->tone = ui::Tone::Dim;
         };
         fact("In online library (not downloaded on this device)");
+        if (remote->on_lan) {
+            fact(remote->lan_host.empty() ? std::string("Available on local network")
+                                          : ("Available on local network (" + remote->lan_host + ")"));
+        }
         if (remote->size > 0) {
             fact(TrF("details.size", SizeText(remote->size)));
         }
@@ -542,46 +527,68 @@ private:
         body->Emplace<ui::Node>()->height = 12;
         ui::Node* actions = compact_ ? body : side->Add(ui::MakeBox(ui::Axis::Column, 8));
 
-        const bool downloading = download_job_ && !download_job_->Finished();
-        auto* dl_btn = actions->Emplace<ui::Button>(
-            downloading ? "Cancel download" : "Download",
-            [this, title_text, remote = *remote] {
-                if (delete_job_ && !delete_job_->Finished()) {
-                    return;
-                }
-                if (download_job_ && !download_job_->Finished()) {
-                    download_job_->Cancel();
-                    if (download_btn_ != nullptr) {
-                        download_btn_->text = "Cancelling download\xE2\x80\xA6";
+        const std::string dl_key = GameDownloadKey(remote->system, remote->name);
+        const std::optional<DownloadRecord> active_dl = FindDownload(dl_key);
+        const bool has_other_active = GetDownloadsOverview().active_count > 0;
+        if (active_dl) {
+            auto* view_btn = actions->Emplace<ui::Button>(OnlineDownloadButtonText(*active_dl), [] {
+                Svc().stage->PopToRoot();
+                Svc().stage->Replace("downloads");
+            });
+            view_btn->id = "details.download";
+            view_btn->centered = false;
+            download_btn_ = view_btn;
+
+            const bool is_queued =
+                active_dl->state == DownloadState::Queued || active_dl->state == DownloadState::Paused;
+            auto* cancel_btn = actions->Emplace<ui::Button>(
+                is_queued ? "Remove from queue" : "Cancel download",
+                [dl_key] { CancelDownloadByKey(dl_key); });
+            cancel_btn->id = "details.cancel_download";
+            cancel_btn->centered = false;
+        } else {
+            auto* dl_btn = actions->Emplace<ui::Button>(
+                has_other_active ? "Add to download queue" : "Download",
+                [this, remote = *remote, cover_path] {
+                    if (delete_job_ && !delete_job_->Finished()) {
+                        return;
                     }
-                    return;
-                }
-                const std::weak_ptr<bool> alive = alive_;
-                Svc().stage->Confirm(
-                    TrF("Download {}?", title_text),
-                    SizeText(remote.size) + "  \xC2\xB7  Downloads to your sync games folder.", "Download",
-                    [this, alive, remote] {
-                        if (alive.expired() || SyncSvc() == nullptr ||
-                            (download_job_ && !download_job_->Finished())) {
+                    const auto res = EnqueueGameDownload(remote, cover_path);
+                    if (res.uid == 0) {
+                        Svc().stage->Toast("Download could not start.", 3.0f);
+                        return;
+                    }
+                    Rebuild();
+                });
+            dl_btn->id = "details.download";
+            dl_btn->centered = false;
+            download_btn_ = dl_btn;
+
+            if (has_other_active) {
+                auto* now_btn = actions->Emplace<ui::Button>(
+                    "Download now",
+                    [this, remote = *remote, cover_path] {
+                        if (delete_job_ && !delete_job_->Finished()) {
                             return;
                         }
-                        download_job_ = SyncSvc()->StartDownload(remote);
-                        if (!download_job_) {
+                        const auto res = EnqueueGameDownload(remote, cover_path, true);
+                        if (res.uid == 0) {
                             Svc().stage->Toast("Download could not start.", 3.0f);
                             return;
                         }
+                        DownloadNow(res.uid);
                         Rebuild();
                     });
-            });
-        dl_btn->id = "details.download";
-        dl_btn->centered = false;
-        download_btn_ = dl_btn;
+                now_btn->id = "details.download_now";
+                now_btn->centered = false;
+            }
+        }
 
         const bool deleting = delete_job_ && !delete_job_->Finished();
         auto* del_btn = actions->Emplace<ui::Button>(
-            deleting ? "Deleting\xE2\x80\xA6" : "Delete from online library",
-            [this, title_text, remote = *remote] {
-                if (download_job_ && !download_job_->Finished()) {
+            deleting ? "Deleting" : "Delete from online library",
+            [this, title_text, remote = *remote, dl_key] {
+                if (FindDownload(dl_key).has_value()) {
                     Svc().stage->Toast("Cancel the download before deleting.", 3.0f);
                     return;
                 }
@@ -675,12 +682,32 @@ private:
         });
     }
 
+    static std::string OnlineDownloadButtonText(const DownloadRecord& dl) {
+        if (dl.cancelling) {
+            return "Stopping download";
+        }
+        if (dl.state == DownloadState::Paused) {
+            return "Paused · View in Downloads";
+        }
+        if (dl.state == DownloadState::Queued) {
+            const int pos = DownloadQueuePosition(dl.key);
+            return pos > 0 ? std::format("Queued (#{}) · View in Downloads", pos)
+                           : std::string("Queued · View in Downloads");
+        }
+        if (dl.progress >= 0.0f) {
+            const int pct = std::clamp(static_cast<int>(std::lround(dl.progress * 100.0f)), 0, 100);
+            return std::format("Downloading {}% · View in Downloads", pct);
+        }
+        return "Downloading · View in Downloads";
+    }
+
     Backdrop backdrop_;
     static constexpr float PAD = 28, HINTS = 44;
     std::uint64_t revision_ = 0;
     std::uint64_t sync_revision_ = 0;
     std::uint64_t store_revision_ = 0;
     std::uint64_t plugins_revision_ = 0;
+    std::uint64_t downloads_revision_ = 0;
     ui::Node* side_ = nullptr;
     ui::Button* download_btn_ = nullptr;
     ui::Button* delete_online_btn_ = nullptr;
@@ -688,7 +715,6 @@ private:
     bool shown_once_ = false;
     float width_ = 0;
     float height_ = 0;
-    JobPtr download_job_;
     JobPtr delete_job_;
     bool delete_is_online_only_ = false;
     std::string cover_lookup_id_;

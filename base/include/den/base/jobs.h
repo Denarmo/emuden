@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -35,6 +36,12 @@ public:
     float Progress() const {
         return progress_.load();
     }
+    std::uint64_t BytesDone() const {
+        return bytes_done_.load();
+    }
+    std::uint64_t BytesTotal() const {
+        return bytes_total_.load();
+    }
     std::string Message() const;
     /// The failure text once the state is Failed.
     std::string Error() const;
@@ -50,6 +57,10 @@ public:
     void SetProgress(float fraction) {
         progress_.store(fraction);
     }
+    void SetBytes(std::uint64_t done, std::uint64_t total) {
+        bytes_done_.store(done);
+        bytes_total_.store(total);
+    }
     void SetMessage(std::string text);
 
 private:
@@ -57,6 +68,8 @@ private:
     std::string name_;
     std::atomic<JobState> state_{JobState::Queued};
     std::atomic<float> progress_{-1.0f};
+    std::atomic<std::uint64_t> bytes_done_{0};
+    std::atomic<std::uint64_t> bytes_total_{0};
     std::atomic<bool> cancel_{false};
     mutable std::mutex mutex_;
     std::string message_;

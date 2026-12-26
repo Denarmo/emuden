@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "den/app/app.h"
+#include "den/app/downloads.h"
 #include "den/app/pages.h"
 #include "den/app/registry.h"
 #include "den/system/info.h"
@@ -106,7 +107,10 @@ bool FindFeaturePlugin(const std::string& id, plugins::FeaturePlugin& out) {
 
 JobPtr FeaturePluginJob(const std::string& id) {
     const auto found = TrackedJobs().find(id);
-    return found == TrackedJobs().end() ? nullptr : found->second.job;
+    if (found != TrackedJobs().end()) {
+        return found->second.job;
+    }
+    return ActiveDownloadJobForKey(PluginDownloadKey(id));
 }
 
 void TrackFeaturePluginJob(const std::string& id, const std::string& name, const std::string& done, JobPtr job) {
@@ -121,8 +125,7 @@ void InstallFeaturePlugin(const std::string& id, bool consent) {
     if (FeaturePluginJob(id) || !FindFeaturePlugin(id, plugin)) {
         return;
     }
-    TrackFeaturePluginJob(id, plugin.name, plugin.installed ? "was updated" : "was installed",
-                          FeatureHostSvc()->Install(id, consent));
+    EnqueuePluginDownload(id, consent, plugin.installed && plugin.update_available);
 }
 
 DEN_REGISTER_STARTUP(CreateHost);

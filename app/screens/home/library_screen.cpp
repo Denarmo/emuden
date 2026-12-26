@@ -19,6 +19,7 @@
 #include "den/app/launch.h"
 #include "den/app/collections.h"
 #include "den/app/app.h"
+#include "den/app/downloads.h"
 #include "den/app/frame.h"
 #include "den/app/registry.h"
 #include "den/app/game_widgets.h"
@@ -102,8 +103,11 @@ struct LibraryBannerState {
     std::string title;
     std::string system;
     std::uint64_t total_bytes = 0;
+    std::uint64_t done_bytes = 0;
     float progress = -1.0f;
+    double speed_bps = 0.0;
     bool queued = false;
+    bool paused = false;
     bool cancelling = false;
     std::size_t queue_pos = 1;
     std::size_t queue_total = 1;
@@ -115,7 +119,7 @@ public:
         id = "library.download_banner";
         axis = ui::Axis::Row;
         align = ui::Align::Center;
-        gap = 16;
+        gap = 10;
         SetPadding(18, 14);
         height = 104;
 
@@ -123,6 +127,14 @@ public:
         spacer->grow = 1;
         spacer->width = 0;
         spacer->height = 1;
+
+        open_btn = Emplace<ui::Button>("Downloads", [] {
+            Svc().stage->PopToRoot();
+            Svc().stage->Replace("downloads");
+        });
+        open_btn->id = "library.download_open";
+        open_btn->height = 40;
+        open_btn->SetPadding(14, 0);
 
         cancel_btn = Emplace<ui::Button>("Cancel", std::move(on_cancel));
         cancel_btn->id = "library.download_cancel";
@@ -134,6 +146,7 @@ public:
         state_ = std::move(next);
     }
 
+    ui::Button* open_btn = nullptr;
     ui::Button* cancel_btn = nullptr;
 
 protected:
@@ -163,9 +176,12 @@ protected:
         canvas.StrokeRect(rect, palette.card_border, 1.5f, card_radius);
 
         const float left_x = rect.x + pad_left;
-        const float right_limit =
-            (cancel_btn && cancel_btn->visible && cancel_btn->rect.w > 0.0f) ? (cancel_btn->rect.x - 18.0f)
-                                                                              : (rect.Right() - pad_right);
+        float right_limit = rect.Right() - pad_right;
+        if (open_btn && open_btn->visible && open_btn->rect.w > 0.0f) {
+            right_limit = open_btn->rect.x - 16.0f;
+        } else if (cancel_btn && cancel_btn->visible && cancel_btn->rect.w > 0.0f) {
+            right_limit = cancel_btn->rect.x - 16.0f;
+        }
         const float content_w = std::max(120.0f, right_limit - left_x);
 
         const float top_y = rect.y + 13.0f;
@@ -202,18 +218,25 @@ protected:
             const int pct = std::clamp(static_cast<int>(std::lround(clamped * 100.0f)), 0, 100);
             if (state_.total_bytes > 0) {
                 const std::uint64_t done_bytes =
-                    static_cast<std::uint64_t>(std::llround(clamped * static_cast<double>(state_.total_bytes)));
-                stats = std::format("{}%  \xC2\xB7  {} / {}", pct, SizeText(done_bytes), SizeText(state_.total_bytes));
+                    state_.done_bytes > 0
+                        ? std::min(state_.done_bytes, state_.total_bytes)
+                        : static_cast<std::uint64_t>(std::llround(clamped * static_cast<double>(state_.total_bytes)));
+                stats = std::format("{}%  ·  {} / {}", pct, SizeText(done_bytes), SizeText(state_.total_bytes));
             } else {
                 stats = std::format("{}%", pct);
             }
+            if (state_.speed_bps > 0.0) {
+                stats += "  ·  " + FormatSpeed(state_.speed_bps);
+            }
         } else if (state_.cancelling) {
-            stats = "Cancelling\xE2\x80\xA6";
+            stats = "Stopping";
+        } else if (state_.paused) {
+            stats = state_.total_bytes > 0 ? ("Paused  ·  " + SizeText(state_.total_bytes)) : std::string("Paused");
         } else if (state_.total_bytes > 0) {
-            stats = std::format("{}  \xC2\xB7  {}", state_.queued ? "Queued" : "Starting\xE2\x80\xA6",
+            stats = std::format("{}  ·  {}", state_.queued ? "Queued" : "Starting",
                                 SizeText(state_.total_bytes));
         } else {
-            stats = state_.queued ? "Queued" : "Starting\xE2\x80\xA6";
+            stats = state_.queued ? "Queued" : "Starting";
         }
 
         const float meta_size = theme.text_small;
@@ -223,11 +246,15 @@ protected:
         if (queue_max_w >= 40.0f) {
             std::string queue_text;
             if (state_.cancelling) {
-                queue_text = "\xC2\xB7  Stopping\xE2\x80\xA6";
+                queue_text = "·  Stopping";
+            } else if (state_.paused) {
+                queue_text = state_.queue_total > 1
+                                 ? std::format("·  Paused ({} in queue)", state_.queue_total)
+                                 : std::string("·  Paused");
             } else if (state_.queue_total > 1) {
-                queue_text = std::format("\xC2\xB7  Downloading {} of {}", state_.queue_pos, state_.queue_total);
+                queue_text = std::format("·  Downloading ({} in queue)", state_.queue_total);
             } else {
-                queue_text = "\xC2\xB7  Downloading";
+                queue_text = "·  Downloading";
             }
             ui::DrawTextIn(ctx, gfx::Rect{queue_x, top_y, queue_max_w, mark_size}, queue_text, meta_size,
                            gfx::FONT_REGULAR, palette.subtitle, ui::Align::Start);
@@ -265,12 +292,6 @@ struct CoverQueueState {
     std::vector<CoverResult> ready;
 };
 
-struct DownloadEntry {
-    std::string id;
-    sync::RemoteGame game;
-    JobPtr job;
-};
-
 class LibraryScreen final : public ui::Page {
 public:
     ~LibraryScreen() override {
@@ -288,6 +309,7 @@ public:
         tiles_by_id_.clear();
         online_by_id_.clear();
         banner_ = nullptr;
+        open_btn_ = nullptr;
         cancel_btn_ = nullptr;
 
         if (!filter_set_) {
@@ -471,10 +493,15 @@ public:
         }
 
         banner_ = content->Emplace<LibraryDownloadBanner>([this] { CancelActiveDownload(); });
+        open_btn_ = banner_->open_btn;
         cancel_btn_ = banner_->cancel_btn;
-        banner_->visible = !downloads_.empty();
+        const bool has_dl = HasGlobalDownloads();
+        banner_->visible = has_dl;
+        if (open_btn_) {
+            open_btn_->visible = has_dl;
+        }
         if (cancel_btn_) {
-            cancel_btn_->visible = !downloads_.empty();
+            cancel_btn_->visible = has_dl;
         }
         SyncBannerState();
 
@@ -516,15 +543,12 @@ public:
         options.id_prefix = "library";
         options.show_badge = !filter_.starts_with("s:");
         options.on_activate = [this](const library::Entry& game) {
-            if (IsOnlineEntryId(game.id)) {
-                if (const DownloadEntry* dl = FindDownload(game.id); dl != nullptr && !dl->job->Finished()) {
-                    ActivateOnlineGame(game.id);
-                } else {
-                    Svc().stage->Push("details", {{"id", game.id}});
-                }
-            } else {
-                Svc().stage->Push("details", {{"id", game.id}});
+            if (IsOnlineEntryId(game.id) && FindDownloadForOnlineId(game.id).has_value()) {
+                Svc().stage->PopToRoot();
+                Svc().stage->Replace("downloads");
+                return;
             }
+            Svc().stage->Push("details", {{"id", game.id}});
         };
         options.on_focus = [this](const library::Entry& game) { selected_ = game.id; };
         options.on_created = [this](GameTile* tile, const library::Entry& game) {
@@ -534,9 +558,9 @@ public:
             tile->online = true;
             tile->online_size = game.size_bytes;
             tiles_by_id_[game.id] = tile;
-            if (const DownloadEntry* dl = FindDownload(game.id)) {
-                const bool queued = dl->job->State() == JobState::Queued || dl->job->Message() == "Queued";
-                tile->SetDownloadState(true, queued, dl->job->CancelRequested(), dl->job->Progress());
+            if (const auto dl = FindDownloadForOnlineId(game.id)) {
+                const bool queued = dl->state == DownloadState::Queued || dl->state == DownloadState::Paused;
+                tile->SetDownloadState(true, queued, dl->cancelling, dl->progress);
             }
         };
         const float room = RailContentWidth(width_, PageHeight(), svc.theme->margin) - 10;
@@ -598,45 +622,27 @@ public:
             }
         }
 
-        bool completed_any = false;
-        for (auto it = downloads_.begin(); it != downloads_.end();) {
-            if (it->job->Finished()) {
-                const JobState st = it->job->State();
-                if (st == JobState::Done) {
-                    Svc().stage->Toast("Downloaded. It is in your library.", 4.0f);
-                } else if (st == JobState::Cancelled) {
-                    Svc().stage->Toast("Download cancelled.", 2.5f);
-                } else {
-                    Svc().stage->Toast(it->job->Error(), 4.0f);
-                }
-                if (auto tile_it = tiles_by_id_.find(it->id); tile_it != tiles_by_id_.end()) {
-                    tile_it->second->SetDownloadState(false, false, false, -1.0f);
-                }
-                ++completed_in_batch_;
-                it = downloads_.erase(it);
-                completed_any = true;
+        const bool show_dl = HasGlobalDownloads();
+        for (const auto& [id, tile] : tiles_by_id_) {
+            if (const auto dl = FindDownloadForOnlineId(id)) {
+                const bool queued = dl->state == DownloadState::Queued || dl->state == DownloadState::Paused;
+                tile->SetDownloadState(true, queued, dl->cancelling, dl->progress);
             } else {
-                ++it;
-            }
-        }
-        if (downloads_.empty()) {
-            completed_in_batch_ = 0;
-        }
-        for (const DownloadEntry& dl : downloads_) {
-            if (auto tile_it = tiles_by_id_.find(dl.id); tile_it != tiles_by_id_.end()) {
-                const bool queued = dl.job->State() == JobState::Queued || dl.job->Message() == "Queued";
-                tile_it->second->SetDownloadState(true, queued, dl.job->CancelRequested(), dl.job->Progress());
+                tile->SetDownloadState(false, false, false, -1.0f);
             }
         }
         if (banner_) {
-            const bool show = !downloads_.empty();
-            banner_->visible = show;
-            if (cancel_btn_) {
-                cancel_btn_->visible = show;
+            const bool was_visible = banner_->visible;
+            banner_->visible = show_dl;
+            if (open_btn_) {
+                open_btn_->visible = show_dl;
             }
-            if (show) {
+            if (cancel_btn_) {
+                cancel_btn_->visible = show_dl;
+            }
+            if (show_dl) {
                 SyncBannerState();
-            } else if (completed_any && cancel_btn_ != nullptr && Focus() == cancel_btn_) {
+            } else if (was_visible && (Focus() == cancel_btn_ || Focus() == open_btn_)) {
                 focus_grid_ = true;
             }
         }
@@ -716,9 +722,8 @@ public:
         bool online_downloading = false;
         std::string confirm = Tr("hint.select");
         if (on_online) {
-            const DownloadEntry* dl = FindDownload(selected_);
-            online_downloading = dl != nullptr && !dl->job->Finished();
-            confirm = online_downloading ? "Cancel" : Tr("hint.details");
+            online_downloading = FindDownloadForOnlineId(selected_).has_value();
+            confirm = online_downloading ? "Downloads" : Tr("hint.details");
         } else if (on_game) {
             confirm = Tr("hint.details");
         }
@@ -727,7 +732,8 @@ public:
             hints.push_back({input::Nav::Option, Tr("hint.start")});
             hints.push_back({input::Nav::Extra, Tr("hint.favourite")});
         } else if (on_game && on_online) {
-            hints.push_back({input::Nav::Option, online_downloading ? "Cancel" : "Download"});
+            const bool any_active = HasGlobalDownloads();
+            hints.push_back({input::Nav::Option, online_downloading ? "Cancel" : (any_active ? "Add to queue" : "Download")});
             if (!online_downloading) {
                 hints.push_back({input::Nav::Extra, "Delete"});
             }
@@ -816,106 +822,97 @@ private:
         });
     }
 
-    const DownloadEntry* FindDownload(const std::string& id) const {
-        for (const DownloadEntry& dl : downloads_) {
-            if (dl.id == id) {
-                return &dl;
-            }
-        }
-        return nullptr;
+    static bool HasGlobalDownloads() {
+        const DownloadsOverview info = GetDownloadsOverview();
+        return info.active_count + info.queued_count + info.paused_count > 0;
     }
 
-    DownloadEntry* FindDownloadMut(const std::string& id) {
-        for (DownloadEntry& dl : downloads_) {
-            if (dl.id == id) {
-                return &dl;
-            }
+    std::string DownloadKeyForOnlineId(const std::string& id) const {
+        if (const auto found = online_by_id_.find(id); found != online_by_id_.end()) {
+            return GameDownloadKey(found->second.system, found->second.name);
         }
-        return nullptr;
+        std::string system;
+        std::string raw_name;
+        if (ParseOnlineEntryId(id, system, raw_name)) {
+            return GameDownloadKey(system, raw_name);
+        }
+        return {};
     }
 
-    DownloadEntry* ActiveDownload() {
-        for (DownloadEntry& dl : downloads_) {
-            if (!dl.job->Finished() && dl.job->State() == JobState::Running && dl.job->Message() != "Queued") {
-                return &dl;
-            }
-        }
-        return downloads_.empty() ? nullptr : &downloads_.front();
+    std::optional<DownloadRecord> FindDownloadForOnlineId(const std::string& id) const {
+        const std::string key = DownloadKeyForOnlineId(id);
+        return key.empty() ? std::nullopt : FindDownload(key);
     }
 
     void SyncBannerState() {
-        if (!banner_ || downloads_.empty()) {
+        if (!banner_) {
             return;
         }
-        const DownloadEntry* active = ActiveDownload();
-        if (active == nullptr) {
+        const DownloadsSnapshot snap = GetDownloadsSnapshot();
+        const std::size_t total = (snap.active ? 1 : 0) + snap.pending.size();
+        const DownloadRecord* target = snap.active ? &*snap.active : (snap.pending.empty() ? nullptr : &snap.pending.front());
+        if (target == nullptr) {
             return;
         }
-        const std::size_t total = completed_in_batch_ + downloads_.size();
-        const std::size_t pos = std::min(completed_in_batch_ + 1, total);
-        const bool queued = active->job->State() == JobState::Queued || active->job->Message() == "Queued";
-        const std::string cleaned = library::CleanDisplayName(active->game.name);
         LibraryBannerState state;
-        state.id = active->id;
-        state.title = cleaned.empty() ? active->game.name : cleaned;
-        state.system = active->game.system;
-        state.total_bytes = active->game.size;
-        state.progress = active->job->Progress();
-        state.queued = queued;
-        state.cancelling = active->job->CancelRequested();
-        state.queue_pos = pos;
+        state.id = target->key;
+        state.title = target->title;
+        state.system = target->system;
+        state.total_bytes = target->bytes_total;
+        state.done_bytes = target->bytes_done;
+        state.progress = target->progress;
+        state.speed_bps = snap.current_speed_bps;
+        state.queued = target->state == DownloadState::Queued;
+        state.paused = target->state == DownloadState::Paused || (snap.queue_paused && !snap.active);
+        state.cancelling = target->cancelling;
+        state.queue_pos = 1;
         state.queue_total = total;
         banner_->SetState(std::move(state));
     }
 
     void ActivateOnlineGame(const std::string& id) {
-        if (DownloadEntry* dl = FindDownloadMut(id)) {
-            if (!dl->job->Finished() && !dl->job->CancelRequested()) {
-                dl->job->Cancel();
-                if (auto tile_it = tiles_by_id_.find(id); tile_it != tiles_by_id_.end()) {
-                    tile_it->second->SetDownloadState(true, false, true, dl->job->Progress());
-                }
-                SyncBannerState();
+        const std::string key = DownloadKeyForOnlineId(id);
+        if (!key.empty() && FindDownload(key).has_value()) {
+            CancelDownloadByKey(key);
+            if (auto tile_it = tiles_by_id_.find(id); tile_it != tiles_by_id_.end()) {
+                tile_it->second->SetDownloadState(false, false, false, -1.0f);
             }
+            SyncBannerState();
             return;
         }
         const auto found = online_by_id_.find(id);
         if (found == online_by_id_.end() || SyncSvc() == nullptr) {
             return;
         }
-        const sync::RemoteGame remote = found->second;
-        const std::string cleaned = library::CleanDisplayName(remote.name);
-        const std::string title = cleaned.empty() ? remote.name : cleaned;
-        const std::weak_ptr<bool> alive = alive_;
-        Svc().stage->Confirm(
-            TrF("Download {}?", title),
-            SizeText(remote.size) + "  \xC2\xB7  Downloads to your sync games folder.",
-            "Download", [this, alive, id, remote] {
-                if (alive.expired() || SyncSvc() == nullptr || FindDownload(id) != nullptr) {
-                    return;
-                }
-                JobPtr job = SyncSvc()->StartDownload(remote);
-                if (!job) {
-                    Svc().stage->Toast("Download could not start.", 3.0f);
-                    return;
-                }
-                downloads_.push_back({id, remote, job});
-                if (auto tile_it = tiles_by_id_.find(id); tile_it != tiles_by_id_.end()) {
-                    const bool queued = job->State() == JobState::Queued || job->Message() == "Queued";
-                    tile_it->second->SetDownloadState(true, queued, false, job->Progress());
-                }
-                if (banner_) {
-                    banner_->visible = true;
-                    if (cancel_btn_) {
-                        cancel_btn_->visible = true;
-                    }
-                    SyncBannerState();
-                }
-            });
+        std::string cover;
+        if (const auto cit = resolved_covers_.find(id); cit != resolved_covers_.end()) {
+            cover = cit->second;
+        }
+        const auto res = EnqueueGameDownload(found->second, cover);
+        if (res.uid == 0) {
+            Svc().stage->Toast("Download could not start.", 3.0f);
+            return;
+        }
+        if (const auto dl = FindDownloadForOnlineId(id)) {
+            if (auto tile_it = tiles_by_id_.find(id); tile_it != tiles_by_id_.end()) {
+                const bool queued = dl->state == DownloadState::Queued || dl->state == DownloadState::Paused;
+                tile_it->second->SetDownloadState(true, queued, dl->cancelling, dl->progress);
+            }
+        }
+        if (banner_) {
+            banner_->visible = true;
+            if (open_btn_) {
+                open_btn_->visible = true;
+            }
+            if (cancel_btn_) {
+                cancel_btn_->visible = true;
+            }
+            SyncBannerState();
+        }
     }
 
     void ConfirmDeleteOnlineGame(const std::string& id) {
-        if (const DownloadEntry* dl = FindDownload(id); dl != nullptr && !dl->job->Finished()) {
+        if (FindDownloadForOnlineId(id).has_value()) {
             Svc().stage->Toast("Cancel the download before deleting.", 3.0f);
             return;
         }
@@ -949,32 +946,34 @@ private:
     }
 
     void CancelActiveDownload() {
-        DownloadEntry* active = ActiveDownload();
-        if (active != nullptr && !active->job->Finished() && !active->job->CancelRequested()) {
-            active->job->Cancel();
-            if (auto tile_it = tiles_by_id_.find(active->id); tile_it != tiles_by_id_.end()) {
-                tile_it->second->SetDownloadState(true, false, true, active->job->Progress());
-            }
-            SyncBannerState();
+        const DownloadsSnapshot snap = GetDownloadsSnapshot();
+        if (snap.active) {
+            CancelDownload(snap.active->uid);
+        } else if (!snap.pending.empty()) {
+            CancelDownload(snap.pending.front().uid);
         }
+        SyncBannerState();
     }
 
     std::string OnlineListValue(const library::Entry& game) const {
-        if (const DownloadEntry* dl = FindDownload(game.id)) {
-            if (dl->job->CancelRequested()) {
-                return "Cancelling\xE2\x80\xA6";
+        if (const auto dl = FindDownloadForOnlineId(game.id)) {
+            if (dl->cancelling) {
+                return "Stopping";
             }
-            if (dl->job->State() == JobState::Queued || dl->job->Message() == "Queued") {
-                return "Queued";
+            if (dl->state == DownloadState::Paused) {
+                return "Paused";
             }
-            const float progress = dl->job->Progress();
-            if (progress >= 0.0f) {
+            if (dl->state == DownloadState::Queued) {
+                const int pos = DownloadQueuePosition(dl->key);
+                return pos > 0 ? std::format("Queued (#{})", pos) : std::string("Queued");
+            }
+            if (dl->progress >= 0.0f) {
                 return std::format("Downloading {}%",
-                                   std::clamp(static_cast<int>(std::lround(progress * 100.0f)), 0, 100));
+                                   std::clamp(static_cast<int>(std::lround(dl->progress * 100.0f)), 0, 100));
             }
-            return "Downloading\xE2\x80\xA6";
+            return "Downloading";
         }
-        return game.size_bytes > 0 ? ("Online  \xC2\xB7  " + SizeText(game.size_bytes)) : std::string("Online");
+        return game.size_bytes > 0 ? ("Online  ·  " + SizeText(game.size_bytes)) : std::string("Online");
     }
 
     static float CanvasWidth() {
@@ -1005,8 +1004,9 @@ private:
             if (IsOnlineEntryId(game.id)) {
                 spec.value = [this, game] { return OnlineListValue(game); };
                 spec.action = [this, id = game.id] {
-                    if (const DownloadEntry* dl = FindDownload(id); dl != nullptr && !dl->job->Finished()) {
-                        ActivateOnlineGame(id);
+                    if (FindDownloadForOnlineId(id).has_value()) {
+                        Svc().stage->PopToRoot();
+                        Svc().stage->Replace("downloads");
                     } else {
                         Svc().stage->Push("details", {{"id", id}});
                     }
@@ -1073,10 +1073,9 @@ private:
     std::map<std::string, std::string> resolved_covers_;
     JobPtr cover_job_;
     std::shared_ptr<CoverQueueState> cover_state_;
-    std::vector<DownloadEntry> downloads_;
     std::vector<DeleteEntry> deletes_;
-    std::size_t completed_in_batch_ = 0;
     LibraryDownloadBanner* banner_ = nullptr;
+    ui::Button* open_btn_ = nullptr;
     ui::Button* cancel_btn_ = nullptr;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "den/app/app.h"
+#include "den/app/downloads.h"
 #include "den/app/frame.h"
 #include "den/app/game_widgets.h"
 #include "den/app/games.h"
@@ -903,9 +904,12 @@ public:
                 }
             }
 
-            if (const DownloadEntry* dl = FindDownload(key)) {
-                const bool queued = dl->job->State() == JobState::Queued || dl->job->Message() == "Queued";
-                tile->SetDownloadState(true, queued, dl->job->CancelRequested(), dl->job->Progress());
+            if (const auto dl = den::app::FindDownload(GameDownloadKey(game.system, game.name))) {
+                const bool queued = dl->state == DownloadState::Queued || dl->state == DownloadState::Paused;
+                tile->SetDownloadState(true, queued, dl->cancelling, dl->progress);
+            } else if (const DownloadEntry* ul = FindDownload(key)) {
+                const bool queued = ul->job->State() == JobState::Queued || ul->job->Message() == "Queued";
+                tile->SetDownloadState(true, queued, ul->job->CancelRequested(), ul->job->Progress());
             }
             ++in_row;
         }
@@ -1027,6 +1031,16 @@ public:
             return;
         }
 
+        for (const auto& [key, tile] : tiles_by_key_) {
+            if (const sync::RemoteGame* gp = FindGameByKey(key)) {
+                if (const auto dl = den::app::FindDownload(GameDownloadKey(gp->system, gp->name))) {
+                    const bool queued = dl->state == DownloadState::Queued || dl->state == DownloadState::Paused;
+                    tile->SetDownloadState(true, queued, dl->cancelling, dl->progress);
+                    continue;
+                }
+            }
+            tile->SetDownloadState(false, false, false, -1.0f);
+        }
         for (const DownloadEntry& dl : downloads_) {
             if (dl.uploading) {
                 continue;
@@ -1038,11 +1052,13 @@ public:
         }
 
         if (banner_) {
+            const DownloadsOverview ov = GetDownloadsOverview();
+            const bool has_global_dl = ov.active_count + ov.queued_count + ov.paused_count > 0;
             const bool has_bg = BackgroundUploadState().has_value();
-            const bool show = !downloads_.empty() || has_bg;
+            const bool show = !downloads_.empty() || has_global_dl || has_bg;
             banner_->visible = show;
             if (cancel_btn_) {
-                cancel_btn_->visible = !downloads_.empty();
+                cancel_btn_->visible = !downloads_.empty() || has_global_dl;
             }
             if (show) {
                 SyncBannerState();
@@ -1095,10 +1111,12 @@ private:
     void AttachBanner(ui::Node* content) {
         banner_ = content->Emplace<DownloadBanner>([this] { CancelActiveDownload(); });
         cancel_btn_ = banner_->cancel_btn;
+        const DownloadsOverview ov = GetDownloadsOverview();
+        const bool has_global_dl = ov.active_count + ov.queued_count + ov.paused_count > 0;
         const bool has_bg = BackgroundUploadState().has_value();
-        banner_->visible = !downloads_.empty() || has_bg;
+        banner_->visible = !downloads_.empty() || has_global_dl || has_bg;
         if (cancel_btn_) {
-            cancel_btn_->visible = !downloads_.empty();
+            cancel_btn_->visible = !downloads_.empty() || has_global_dl;
         }
         SyncBannerState();
     }
@@ -1352,7 +1370,8 @@ private:
     }
 
     void ConfirmDeleteGame(const sync::RemoteGame& game, const std::string& key) {
-        if (FindDownload(key) != nullptr) {
+        if (FindDownload(key) != nullptr ||
+            den::app::FindDownload(GameDownloadKey(game.system, game.name)).has_value()) {
             Svc().stage->Toast("Cancel the transfer before deleting.", 3.0f);
             return;
         }
@@ -1384,29 +1403,33 @@ private:
     }
 
     void ActivateGame(const sync::RemoteGame& game, const std::string& key) {
-        if (DownloadEntry* dl = FindDownloadMut(key)) {
-            if (!dl->job->Finished() && !dl->job->CancelRequested()) {
-                dl->job->Cancel();
-                if (auto tile_it = tiles_by_key_.find(key); tile_it != tiles_by_key_.end()) {
-                    tile_it->second->SetDownloadState(true, false, true, dl->job->Progress());
-                }
-                SyncBannerState();
+        const std::string dl_key = GameDownloadKey(game.system, game.name);
+        if (den::app::FindDownload(dl_key).has_value()) {
+            CancelDownloadByKey(dl_key);
+            if (auto tile_it = tiles_by_key_.find(key); tile_it != tiles_by_key_.end()) {
+                tile_it->second->SetDownloadState(false, false, false, -1.0f);
             }
+            SyncBannerState();
             return;
         }
         if (IsGamePresent(key)) {
             Svc().stage->Toast("Already on this device.", 2.0f);
             return;
         }
-        sync::Engine* engine = SyncSvc();
-        if (engine == nullptr) {
+        std::string cover;
+        if (const auto cit = resolved_covers_.find(key); cit != resolved_covers_.end()) {
+            cover = cit->second;
+        }
+        const auto res = EnqueueGameDownload(game, cover);
+        if (res.uid == 0) {
+            Svc().stage->Toast("Download could not start.", 3.0f);
             return;
         }
-        JobPtr job = engine->StartDownload(game);
-        downloads_.push_back({key, game, job});
-        if (auto tile_it = tiles_by_key_.find(key); tile_it != tiles_by_key_.end()) {
-            const bool queued = job->State() == JobState::Queued || job->Message() == "Queued";
-            tile_it->second->SetDownloadState(true, queued, false, job->Progress());
+        if (const auto dl = den::app::FindDownload(dl_key)) {
+            if (auto tile_it = tiles_by_key_.find(key); tile_it != tiles_by_key_.end()) {
+                const bool queued = dl->state == DownloadState::Queued || dl->state == DownloadState::Paused;
+                tile_it->second->SetDownloadState(true, queued, dl->cancelling, dl->progress);
+            }
         }
         if (banner_) {
             banner_->visible = true;
@@ -1418,17 +1441,24 @@ private:
     }
 
     void CancelActiveDownload() {
-        if (downloads_.empty()) {
+        if (!downloads_.empty()) {
+            DownloadEntry* active = ActiveDownload();
+            if (active != nullptr && !active->job->Finished() && !active->job->CancelRequested()) {
+                active->job->Cancel();
+                if (auto tile_it = tiles_by_key_.find(active->key); tile_it != tiles_by_key_.end()) {
+                    tile_it->second->SetDownloadState(true, false, true, active->job->Progress());
+                }
+                SyncBannerState();
+            }
             return;
         }
-        DownloadEntry* active = ActiveDownload();
-        if (active != nullptr && !active->job->Finished() && !active->job->CancelRequested()) {
-            active->job->Cancel();
-            if (auto tile_it = tiles_by_key_.find(active->key); tile_it != tiles_by_key_.end()) {
-                tile_it->second->SetDownloadState(true, false, true, active->job->Progress());
-            }
-            SyncBannerState();
+        const DownloadsSnapshot snap = GetDownloadsSnapshot();
+        if (snap.active) {
+            CancelDownload(snap.active->uid);
+        } else if (!snap.pending.empty()) {
+            CancelDownload(snap.pending.front().uid);
         }
+        SyncBannerState();
     }
 
     DownloadEntry* ActiveDownload() {
@@ -1461,6 +1491,24 @@ private:
             return;
         }
         if (downloads_.empty()) {
+            const DownloadsSnapshot snap = GetDownloadsSnapshot();
+            const DownloadRecord* target =
+                snap.active ? &*snap.active : (snap.pending.empty() ? nullptr : &snap.pending.front());
+            if (target != nullptr) {
+                BannerState state;
+                state.key = target->key;
+                state.title = target->title;
+                state.system = target->system;
+                state.total_bytes = target->bytes_total;
+                state.progress = target->progress;
+                state.uploading = false;
+                state.queued = target->state == DownloadState::Queued || target->state == DownloadState::Paused;
+                state.cancelling = target->cancelling;
+                state.queue_total = (snap.active ? 1 : 0) + snap.pending.size();
+                state.queue_pos = 1;
+                banner_->SetState(std::move(state));
+                return;
+            }
             const std::optional<sync::SyncState> bg = BackgroundUploadState();
             if (!bg) {
                 return;

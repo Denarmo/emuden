@@ -39,8 +39,14 @@ Status DownloadPinned(const HttpGetter& http, const std::string& url, std::strin
             too_large = true;
             return false;
         }
+        const float frac = static_cast<float>(received) / static_cast<float>(size);
+        if (job != nullptr) {
+            job->SetBytes(received, size);
+        }
         if (progress) {
-            progress(static_cast<float>(received) / static_cast<float>(size));
+            progress(frac);
+        } else if (job != nullptr) {
+            job->SetProgress(frac);
         }
         return job == nullptr || !job->CancelRequested();
     };
@@ -72,6 +78,9 @@ Status DownloadPinned(const HttpGetter& http, const std::string& url, std::strin
     if (!hash || *hash != sha256) {
         return fail("The download does not match its checksum. Nothing was installed.");
     }
+    if (job != nullptr) {
+        job->SetBytes(size, size);
+    }
     return {};
 }
 
@@ -94,6 +103,9 @@ Status FetchDownload(const HttpGetter& http, const Download& download, const fs:
     if (!hash || (!download.sha256.empty() && *hash != download.sha256)) {
         fs::remove(destination, ec);
         return Status::Fail("The file " + download.file + " does not match its checksum.");
+    }
+    if (job != nullptr && download.size > 0) {
+        job->SetBytes(download.size, download.size);
     }
     if (progress) {
         progress(1.0f);

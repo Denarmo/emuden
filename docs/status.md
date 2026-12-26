@@ -168,6 +168,11 @@ Now implemented and verified (2026-12-18 batch):
 - DenNX `hello()`/`ecp_hello()` capability alignment, ECP `roots.data`/`roots.saves`, manifest
   executable lookup (`engine.<sys>.executables`), `DenSX2/build_retro/android_build.sh` fix,
   Continue quit-order `RecordPlay` fix in `~PlayerScreen`, and `tools/verify_local.ps1`.
+- **Downloads queue and screen (`base/`, `sync/`, `plugins/`, `app/logic/download_queue.{h,cpp}`, `app/include/den/app/downloads.h`, `app/screens/downloads/`, `app/src/rail_frame.cpp`, `app/tests/download_queue_tests.cpp`):**
+  - Added atomic `BytesDone`/`BytesTotal`/`SetBytes` counters on `den::Job` and populated them from `sync::EngineImpl::StartDownload` and `plugins::DownloadPinned`/`FetchDownload`.
+  - Added a pure-logic serial `DownloadQueue` (FIFO scheduling, key deduplication, pause/resume per item or globally, move up/down/to front, preemption for "Download now", retry, history, 60-sample speed ring, peak speed, remaining bytes, and ETA) with unit tests in `download_queue_tests.cpp`.
+  - Added an app-wide download manager and Steam-style `Downloads` rail screen (`route "downloads"`, order 70) with live speed chart, active download hero bar, ordered queue, available console/core and feature-plugin updates (`Update all`, consent routing via `plugin.consent`), completed/failed history, and live rail badges/progress strip.
+  - Wired Library, Details, RemoteGames, Consoles, and Plugins into the shared queue so multiple online games can be queued without leaving the Library or losing progress on screen transitions.
 - **Verification (2026-12-18):** `emuden` Windows `den_app` (`bin\emuden.exe`) + **22/22** CTest
   suites passed (including `den_host_tests` and `den_library_tests` after preserving zip subdirs
   only for multi-patch archives), `emuden` Android `:app:assembleDebug` built cleanly (`2m 19s`),

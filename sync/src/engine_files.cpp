@@ -564,10 +564,12 @@ JobPtr EngineImpl::StartDownload(const RemoteGame& game) {
                     }
                 }
                 if (any_byte_progress || idx > 0) {
-                    const float frac = static_cast<float>(std::clamp(bytes_done / overall_total, 0.0, 1.0));
+                    const double clamped_done = std::min(bytes_done, overall_total);
+                    const float frac = static_cast<float>(std::clamp(clamped_done / overall_total, 0.0, 1.0));
+                    job.SetBytes(static_cast<std::uint64_t>(std::max(0.0, clamped_done)),
+                                 static_cast<std::uint64_t>(std::max(0.0, overall_total)));
                     job.SetProgress(frac);
-                    job.SetMessage(FormatBytes(std::min(bytes_done, overall_total)) + " / " +
-                                   FormatBytes(overall_total));
+                    job.SetMessage(FormatBytes(clamped_done) + " / " + FormatBytes(overall_total));
                     return;
                 }
             } else {
@@ -594,6 +596,10 @@ JobPtr EngineImpl::StartDownload(const RemoteGame& game) {
 
         const Status status = engine->DownloadGameWithProgress(engine->Active(), game.paths, &cancel, on_progress);
         if (status.ok) {
+            const std::uint64_t total = job.BytesTotal() > 0 ? job.BytesTotal() : game.size;
+            if (total > 0) {
+                job.SetBytes(total, total);
+            }
             job.SetProgress(1.0f);
             job.SetMessage("Done");
         }

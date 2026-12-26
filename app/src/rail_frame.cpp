@@ -5,10 +5,12 @@
 // narrow page gets a slim rail of icons with short captions, so the content keeps the width.
 // A page's second level gives the rail up, so no more than two levels show at once.
 
+#include <algorithm>
 #include <cmath>
 #include <numbers>
 
 #include "den/app/app.h"
+#include "den/app/downloads.h"
 #include "den/app/frame.h"
 #include "den/app/registry.h"
 #include "den/base/files.h"
@@ -16,6 +18,7 @@
 #include "den/ui/translate.h"
 #include "den/ui/glyphs.h"
 #include "den/ui/widgets.h"
+#include "engine_loading.h"
 #include "page_widths.h"
 
 namespace den::app {
@@ -66,6 +69,13 @@ bool DrawRailIcon(gfx::Canvas& canvas, const std::string& route, float x, float 
         canvas.FillRect(gfx::Rect{x + 2, y + 13, 9, 9}, ink, 2);
         canvas.FillRect(gfx::Rect{x + 13, y + 13, 9, 9}, ink, 2);
         canvas.StrokeRect(gfx::Rect{x + 13, y + 2, 9, 9}, ink, 2, 2);
+    } else if (route == "downloads") {
+        ui::DrawLine(canvas, c, y + 3, c, y + 14.5f, LINE, ink);
+        ui::DrawLine(canvas, c - 5.5f, y + 10, c, y + 15.5f, LINE, ink);
+        ui::DrawLine(canvas, c + 5.5f, y + 10, c, y + 15.5f, LINE, ink);
+        ui::DrawLine(canvas, x + 3, y + 16, x + 3, y + 20.5f, LINE, ink);
+        ui::DrawLine(canvas, x + 21, y + 16, x + 21, y + 20.5f, LINE, ink);
+        ui::DrawLine(canvas, x + 3, y + 20.5f, x + 21, y + 20.5f, LINE, ink);
     } else if (route == "settings") {
         for (int k = 0; k < 8; ++k) {
             const float a = static_cast<float>(k) * std::numbers::pi_v<float> / 4;
@@ -110,11 +120,64 @@ protected:
         ui::DrawTextIn(ctx, gfx::Rect{rect.x + 2, rect.y + (bottom_ ? 25.0f : 35.0f), rect.w - 4, 15},
                        ui::Translate(text_), bottom_ ? 10 : 12, lit ? gfx::FONT_BOLD : gfx::FONT_REGULAR,
                        theme.fg, ui::Align::Center);
+        if (route_ == "downloads") {
+            const DownloadsOverview info = GetDownloadsOverview();
+            const std::size_t pending_total = info.active_count + info.queued_count + info.paused_count;
+            const std::size_t badge_count = pending_total > 0 ? pending_total : info.updates_available;
+            const LoadingPalette palette = ComputeLoadingPalette(theme);
+            if (info.has_active && info.active_progress >= 0.0f) {
+                const float frac = std::clamp(info.active_progress, 0.0f, 1.0f);
+                const gfx::Rect strip{rect.x + 4, rect.Bottom() - 4, rect.w - 8, 3};
+                ctx.canvas->FillRect(strip, palette.bar_track, 1.5f);
+                ctx.canvas->FillRect(gfx::Rect{strip.x, strip.y, strip.w * frac, strip.h}, palette.bar_fill, 1.5f);
+            }
+            if (badge_count > 0) {
+                const std::string text = badge_count > 99 ? std::string("99+") : std::to_string(badge_count);
+                const float bw = std::max(16.0f, ctx.Text().Measure(text, 10.0f, gfx::FONT_BOLD) + 8.0f);
+                const gfx::Rect pill{rect.Right() - bw - 3.0f, rect.y + 3.0f, bw, 15.0f};
+                ctx.canvas->FillRect(pill, palette.bar_fill, 7.5f);
+                ui::DrawTextIn(ctx, pill, text, 10.0f, gfx::FONT_BOLD, palette.page, ui::Align::Center);
+            }
+        }
     }
 
 private:
     std::string route_, text_;
     bool bottom_ = false;
+};
+
+class DownloadsRailButton final : public ui::Button {
+public:
+    using ui::Button::Button;
+
+protected:
+    void DrawContent(ui::Context& ctx) override {
+        ui::Button::DrawContent(ctx);
+        const DownloadsOverview info = GetDownloadsOverview();
+        const LoadingPalette palette = ComputeLoadingPalette(*ctx.theme);
+        if (info.has_active && info.active_progress >= 0.0f) {
+            const float frac = std::clamp(info.active_progress, 0.0f, 1.0f);
+            const gfx::Rect strip{rect.x + 6, rect.Bottom() - 4, rect.w - 12, 3};
+            ctx.canvas->FillRect(strip, palette.bar_track, 1.5f);
+            ctx.canvas->FillRect(gfx::Rect{strip.x, strip.y, strip.w * frac, strip.h}, palette.bar_fill, 1.5f);
+        }
+        std::string pill_text;
+        const std::size_t queue_total = info.active_count + info.queued_count + info.paused_count;
+        if (info.has_active && info.active_progress >= 0.0f) {
+            pill_text = std::to_string(std::clamp(static_cast<int>(std::lround(info.active_progress * 100.0f)), 0, 100)) + "%";
+        } else if (queue_total > 0) {
+            pill_text = std::to_string(queue_total);
+        } else if (info.updates_available > 0) {
+            pill_text = std::to_string(info.updates_available);
+        }
+        if (!pill_text.empty()) {
+            const float tw = ctx.Text().Measure(pill_text, 11.0f, gfx::FONT_BOLD);
+            const float pw = std::max(22.0f, tw + 12.0f);
+            const gfx::Rect pill{rect.Right() - pw - 10.0f, rect.CenterY() - 9.0f, pw, 18.0f};
+            ctx.canvas->FillRect(pill, palette.bar_fill, 9.0f);
+            ui::DrawTextIn(ctx, pill, pill_text, 11.0f, gfx::FONT_BOLD, palette.page, ui::Align::Center);
+        }
+    }
 };
 
 // A square with a chevron pointing back, for a finger.
@@ -241,6 +304,11 @@ ui::Node* BuildRailFrame(ui::Page& page, const std::string& title) {
                 auto* icon = rail->Emplace<RailIcon>(entry.route, entry.label, false);
                 icon->selected = entry.route == page.Route();
                 item = icon;
+            } else if (entry.route == "downloads") {
+                auto* button = rail->Emplace<DownloadsRailButton>(entry.label);
+                button->centered = false;
+                button->selected = entry.route == page.Route();
+                item = button;
             } else {
                 auto* button = rail->Emplace<ui::Button>(entry.label);
                 button->centered = false;

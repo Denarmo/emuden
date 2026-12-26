@@ -14,6 +14,7 @@
 #include "den/app/bios_import.h"
 #include "den/app/console_state.h"
 #include "den/app/app.h"
+#include "den/app/downloads.h"
 #include "den/app/engine_setup.h"
 #include "den/app/gpu_driver_ui.h"
 #include "den/app/frame.h"
@@ -131,6 +132,7 @@ public:
     void Build() override {
         Services& svc = Svc();
         revision_ = svc.plugins->Revision();
+        downloads_revision_ = DownloadsRevision();
         bios_imports_ = BiosImports();
         const std::string system = Param("system");
         const auto console = svc.plugins->FindConsole(system);
@@ -363,7 +365,8 @@ public:
     }
 
     void Update(ui::Context&) override {
-        if (Svc().plugins->Revision() != revision_ || BiosImports() != bios_imports_) {
+        if (Svc().plugins->Revision() != revision_ || DownloadsRevision() != downloads_revision_ ||
+            BiosImports() != bios_imports_) {
             Rebuild();
         }
     }
@@ -373,8 +376,9 @@ private:
         if (ConsoleJob(console.id)) {
             return;
         }
-        const auto install = [id = console.id, name = console.name, done] {
-            TrackConsoleJob(id, name, done, Svc().plugins->Install(id));
+        const bool is_update = std::string_view(done) == "updated";
+        const auto install = [id = console.id, name = console.name, done, is_update] {
+            EnqueueConsoleDownload(id, name, done, is_update);
         };
         // A core from an added source is a program EmuDEN did not check: asked before the first install.
         if (!console.source.empty() && !console.installed) {
@@ -391,6 +395,10 @@ private:
         Services& svc = Svc();
         const std::string system = console.id;
         if (const JobPtr job = ConsoleJob(system)) {
+            rows.push_back(ActionRow("console.downloads", "View in Downloads", [] {
+                Svc().stage->PopToRoot();
+                Svc().stage->Replace("downloads");
+            }));
             rows.push_back(ActionRow("console.cancel", "Cancel", [job] { job->Cancel(); }));
         } else if (!console.installed && !console.available) {
             rows.push_back(ValueRow("console.unavailable", "Core", [] {
@@ -477,6 +485,10 @@ private:
         const bool is_android_app =
             app && app->runner == plugins::Runner::Engine && !app->engine.package.empty();
         if (const JobPtr job = ConsoleJob(system)) {
+            rows.push_back(ActionRow("console.downloads", "View in Downloads", [] {
+                Svc().stage->PopToRoot();
+                Svc().stage->Replace("downloads");
+            }));
             rows.push_back(ActionRow("console.cancel", "Cancel", [job] { job->Cancel(); }));
         } else if (console.engine_download && !console.engine_downloaded) {
             if (console.update_available) {
@@ -671,6 +683,7 @@ private:
     }
 
     std::uint64_t revision_ = 0;
+    std::uint64_t downloads_revision_ = 0;
     int bios_imports_ = 0;
 };
 
