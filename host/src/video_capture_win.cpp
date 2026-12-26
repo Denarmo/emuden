@@ -283,6 +283,7 @@ struct VideoCapturePipeline::Impl {
     std::vector<std::uint8_t> cursor_bgra;
     bool cursor_shape_dirty = false;
     std::atomic<std::uint64_t> last_mouse_input_ms{0};
+    std::atomic<bool> cursor_hidden{false};
     std::mutex observed_cursor_mu;
     ObservedCursorSnapshot observed_cursor{};
 
@@ -1095,6 +1096,10 @@ struct VideoCapturePipeline::Impl {
     }
 
     void PollWin32CursorFallback(bool dxgi_updated_this_frame) {
+        if (cursor_hidden.load(std::memory_order_relaxed)) {
+            cursor_visible = false;
+            return;
+        }
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
         const bool ci_ok = (GetCursorInfo(&ci) != FALSE);
@@ -2375,7 +2380,7 @@ struct VideoCapturePipeline::Impl {
                     dxgi_pointer_visible = (fi.PointerPosition.Visible != FALSE);
                     dxgi_pointer_x = fi.PointerPosition.Position.x;
                     dxgi_pointer_y = fi.PointerPosition.Position.y;
-                    cursor_visible = dxgi_pointer_visible;
+                    cursor_visible = dxgi_pointer_visible && !cursor_hidden.load(std::memory_order_relaxed);
                     cursor_x = dxgi_pointer_x;
                     cursor_y = dxgi_pointer_y;
                     if (fi.PointerShapeBufferSize > 0) {
@@ -2712,6 +2717,16 @@ void VideoCapturePipeline::NotifyMouseActivity() {
     }
 }
 
+void VideoCapturePipeline::SetCursorHidden(bool hidden) {
+    if (!impl_) {
+        return;
+    }
+    impl_->cursor_hidden.store(hidden, std::memory_order_relaxed);
+    if (hidden) {
+        impl_->last_mouse_input_ms.store(0, std::memory_order_relaxed);
+    }
+}
+
 void VideoCapturePipeline::UpdateObservedInputCursor(const ObservedCursorSnapshot& obs) {
     if (impl_) {
         impl_->last_mouse_input_ms.store(NowSteadyMs(), std::memory_order_relaxed);
@@ -2730,7 +2745,7 @@ bool CursorBgraHasVisiblePixels(std::span<const std::uint8_t> bgra) {
 }
 
 CursorVisibilityResult EvaluateHostCursorVisibility(const CursorVisibilityInput& in) {
-    if (!in.on_output) {
+    if (!in.on_output || in.hide_cursor) {
         return {};
     }
 

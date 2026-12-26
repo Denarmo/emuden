@@ -978,6 +978,14 @@ struct HostServer::Impl {
             if (sess->video) {
                 sess->video->SetTargetBitrateKbps(clamped);
             }
+        } else if (ptype == 0x0E03u && body.size() >= 1) { // EMUDEN_SET_CURSOR_VISIBLE (U8 0=hidden, 1=visible)
+            const bool visible = (body[0] != 0);
+            if (sess->video) {
+                sess->video->SetCursorHidden(!visible);
+                if (visible) {
+                    sess->video->NotifyMouseActivity();
+                }
+            }
         } else if (ptype == 0x0206u) { // INPUT_DATA
             bool is_mouse_pkt = false;
             if (body.size() >= 8) {
@@ -988,7 +996,12 @@ struct HostServer::Impl {
                     is_mouse_pkt = true;
                     sess->mouse_packets.fetch_add(1, std::memory_order_relaxed);
                     if (sess->video) {
+                        sess->video->SetCursorHidden(false);
                         sess->video->NotifyMouseActivity();
+                    }
+                } else if (inner_type == 0x55000001u) {
+                    if (sess->video) {
+                        sess->video->SetCursorHidden(true);
                     }
                 } else if (inner_type == 0x0000000Cu) {
                     sess->gamepad_packets.fetch_add(1, std::memory_order_relaxed);

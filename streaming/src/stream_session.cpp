@@ -999,6 +999,9 @@ void StreamSession::Start(const StreamSessionConfig& config) {
         idr_requested_.store(false, std::memory_order_release);
         alt_f4_requested_.store(false, std::memory_order_release);
         bitrate_update_pending_.store(false, std::memory_order_release);
+        remote_cursor_visible_.store(config.settings.trackpad_mode != TrackpadMode::Off,
+                                     std::memory_order_release);
+        cursor_vis_update_pending_.store(true, std::memory_order_release);
         bitrate_override_kbps_.store(0, std::memory_order_release);
         initial_bitrate_kbps_.store(0, std::memory_order_release);
         target_fps_.store(60, std::memory_order_release);
@@ -1197,6 +1200,11 @@ void StreamSession::SetFramePacingMode(FramePacingMode mode) {
     frame_pacing_mode_.store(mode, std::memory_order_release);
     std::lock_guard lock(state_mu_);
     stats_.frame_pacing = mode;
+}
+
+void StreamSession::SetRemoteCursorVisible(bool visible) {
+    remote_cursor_visible_.store(visible, std::memory_order_release);
+    cursor_vis_update_pending_.store(true, std::memory_order_release);
 }
 
 void StreamSession::SetSuspended(bool suspended) {
@@ -1968,6 +1976,13 @@ void StreamSession::ControlLoop(std::string host_address,
                     static_cast<std::uint8_t>((kbps >> 24) & 0xFFu),
                 };
                 send_control(0x0E01u, br_payload, 1); // EMUDEN_SET_BITRATE
+            }
+            if (cursor_vis_update_pending_.exchange(false, std::memory_order_acq_rel) &&
+                is_emuden_host_.load(std::memory_order_acquire)) {
+                const std::array<std::uint8_t, 1> vis_payload = {
+                    remote_cursor_visible_.load(std::memory_order_acquire) ? std::uint8_t{1}
+                                                                           : std::uint8_t{0}};
+                send_control(0x0E03u, vis_payload, 1); // EMUDEN_SET_CURSOR_VISIBLE
             }
             if (!alt_f4_held && alt_f4_requested_.exchange(false, std::memory_order_acq_rel)) {
                 constexpr std::uint16_t kVkLMenu = 0xA4u;

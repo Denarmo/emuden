@@ -307,6 +307,7 @@ public:
     TextInputFocusEvent LatestTextInputState() const;
     void SetBitrateOverrideKbps(int kbps);
     void SetFramePacingMode(FramePacingMode mode);
+    void SetRemoteCursorVisible(bool visible);
     /// Suspends decode/audio and keepalive timeouts while keeping control and UDP pings alive
     /// (e.g., when a handheld screen turns off). Resuming resets timers and requests an IDR frame.
     void SetSuspended(bool suspended);
@@ -354,6 +355,8 @@ private:
     std::atomic<bool> idr_requested_{false};
     std::atomic<bool> alt_f4_requested_{false};
     std::atomic<bool> bitrate_update_pending_{false};
+    std::atomic<bool> remote_cursor_visible_{true};
+    std::atomic<bool> cursor_vis_update_pending_{false};
     std::atomic<int> bitrate_override_kbps_{0};
     std::atomic<int> initial_bitrate_kbps_{0};
     std::atomic<int> target_fps_{60};

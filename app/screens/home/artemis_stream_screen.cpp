@@ -1280,6 +1280,7 @@ private:
                     CloseRemoteKeyboard(false);
                 }
                 touch_router_.SetMode(mode);
+                session_.SetRemoteCursorVisible(mode != streaming::TrackpadMode::Off);
                 edit_settings_.trackpad_mode = mode;
                 SaveStreamSetting("trackpad_mode", streaming::ToString(mode), false);
             }));

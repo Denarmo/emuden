@@ -1286,7 +1286,17 @@ TEST_CASE("EvaluateHostCursorVisibility restores cursor on UAC overlay, desktop 
     CHECK_FALSE(tp_res.use_dxgi_shape);
     CHECK(tp_res.allow_fallback_arrow);
 
-    // 6. All-transparent DXGI shape check helper.
+    // 6. Direct Touch mode explicitly hides the host cursor even on desktop / UAC / stale DXGI pointer.
+    CursorVisibilityInput direct_touch = desktop_return;
+    direct_touch.win32_showing = true;
+    direct_touch.dxgi_pointer_visible = true;
+    direct_touch.dxgi_shape_has_opaque = true;
+    direct_touch.has_recent_mouse_activity = true;
+    direct_touch.secure_or_nondefault_desktop = true;
+    direct_touch.hide_cursor = true;
+    CHECK_FALSE(EvaluateHostCursorVisibility(direct_touch).visible);
+
+    // 7. All-transparent DXGI shape check helper.
     const std::vector<std::uint8_t> blank(16, 0);
     CHECK_FALSE(CursorBgraHasVisiblePixels(blank));
     std::vector<std::uint8_t> arrow = blank;

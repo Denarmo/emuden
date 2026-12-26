@@ -47,6 +47,7 @@ struct CursorVisibilityInput {
     bool always_show_if_no_mouse = false;
     bool has_recent_mouse_activity = false;
     bool on_output = true;
+    bool hide_cursor = false;
 };
 
 struct CursorVisibilityResult {
@@ -112,6 +113,7 @@ public:
 
     void RequestIdr();
     void NotifyMouseActivity();
+    void SetCursorHidden(bool hidden);
     void UpdateObservedInputCursor(const ObservedCursorSnapshot& obs);
     void SetTargetBitrateKbps(int kbps);
     void SetClientEndpoint(std::string_view ip, std::uint16_t port);
