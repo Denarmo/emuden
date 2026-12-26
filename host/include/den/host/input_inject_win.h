@@ -36,8 +36,10 @@ struct UiaFocusProps {
     bool has_value_pattern = false;
     bool value_is_readonly = false;
     bool has_text_edit_pattern = false;
+    bool has_text_pattern = false;
     bool has_caret = false;
     std::string class_name;
+    std::string aria_role;
 };
 
 bool IsEditableTextFocus(const UiaFocusProps& props);

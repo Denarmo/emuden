@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -106,6 +107,19 @@ std::string WideToUtf8Small(const wchar_t* s) {
     return out;
 }
 
+bool AsciiEqualsInsensitive(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool RectsDifferSignificantly(const streaming::TextInputFocusEvent& a,
                               const streaming::TextInputFocusEvent& b) {
     if (a.active != b.active || a.has_rect != b.has_rect ||
@@ -159,7 +173,7 @@ public:
         {
             std::lock_guard lock(mu_);
             pending_tap_ = true;
-            tap_followup_ = false;
+            tap_step_ = 0;
             tap_x_ = screen_x;
             tap_y_ = screen_y;
             tap_time_ = std::chrono::steady_clock::now();
@@ -271,11 +285,68 @@ private:
         return ok;
     }
 
+    static bool TryExtractEditableElement(IUIAutomationElement* start_el,
+                                          IUIAutomationCacheRequest* cache_req,
+                                          IUIAutomationTreeWalker* walker,
+                                          int max_parent_hops,
+                                          bool require_kb_focus,
+                                          DWORD required_pid,
+                                          bool win32_caret,
+                                          UiaFocusProps& out_props,
+                                          ScreenRect& out_rect,
+                                          bool& out_has_rect,
+                                          ComPtr<IUIAutomationElement>& out_el) {
+        if (!start_el || !cache_req) {
+            return false;
+        }
+        ComPtr<IUIAutomationElement> cur = start_el;
+        for (int hop = 0; hop <= max_parent_hops && cur; ++hop) {
+            const long el_pid = ReadLongProp(cur.Get(), UIA_ProcessIdPropertyId, true);
+            if (required_pid != 0 && el_pid != 0 && static_cast<DWORD>(el_pid) != required_pid) {
+                return false;
+            }
+            UiaFocusProps props{};
+            props.control_type = ReadLongProp(cur.Get(), UIA_ControlTypePropertyId, true);
+            props.is_enabled = ReadBoolProp(cur.Get(), UIA_IsEnabledPropertyId, true) || win32_caret;
+            props.is_password = ReadBoolProp(cur.Get(), UIA_IsPasswordPropertyId, true);
+            props.has_value_pattern =
+                ReadBoolProp(cur.Get(), UIA_IsValuePatternAvailablePropertyId, true);
+            props.value_is_readonly =
+                ReadBoolProp(cur.Get(), UIA_ValueIsReadOnlyPropertyId, true);
+            props.has_text_edit_pattern =
+                ReadBoolProp(cur.Get(), UIA_IsTextEditPatternAvailablePropertyId, true);
+            props.has_text_pattern =
+                ReadBoolProp(cur.Get(), UIA_IsTextPatternAvailablePropertyId, true);
+            props.has_caret = win32_caret;
+            props.class_name = ReadStringProp(cur.Get(), UIA_ClassNamePropertyId, true);
+            props.aria_role = ReadStringProp(cur.Get(), UIA_AriaRolePropertyId, true);
+            const bool has_kb_focus = ReadBoolProp(cur.Get(), UIA_HasKeyboardFocusPropertyId, true);
+
+            if (IsEditableTextFocus(props) && (!require_kb_focus || has_kb_focus)) {
+                out_props = std::move(props);
+                out_has_rect =
+                    ReadRectProp(cur.Get(), UIA_BoundingRectanglePropertyId, true, out_rect);
+                out_el = cur;
+                return true;
+            }
+            if (!walker || hop >= max_parent_hops) {
+                break;
+            }
+            ComPtr<IUIAutomationElement> parent;
+            if (FAILED(walker->GetParentElementBuildCache(cur.Get(), cache_req, &parent)) || !parent) {
+                break;
+            }
+            cur = std::move(parent);
+        }
+        return false;
+    }
+
     void Run() {
         const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
             ComPtr<IUIAutomation> uia;
             ComPtr<IUIAutomationCacheRequest> cache_req;
+            ComPtr<IUIAutomationTreeWalker> walker;
             if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
                                            IID_PPV_ARGS(&uia))) && uia) {
                 ComPtr<IUIAutomation2> uia2;
@@ -291,39 +362,51 @@ private:
                     cache_req->AddProperty(UIA_IsValuePatternAvailablePropertyId);
                     cache_req->AddProperty(UIA_ValueIsReadOnlyPropertyId);
                     cache_req->AddProperty(UIA_IsTextEditPatternAvailablePropertyId);
+                    cache_req->AddProperty(UIA_IsTextPatternAvailablePropertyId);
                     cache_req->AddProperty(UIA_ClassNamePropertyId);
+                    cache_req->AddProperty(UIA_AriaRolePropertyId);
+                    cache_req->AddProperty(UIA_HasKeyboardFocusPropertyId);
+                    cache_req->AddProperty(UIA_ProcessIdPropertyId);
                     cache_req->put_TreeScope(TreeScope_Element);
                 }
+                (void)uia->get_ControlViewWalker(&walker);
             }
 
+            static constexpr std::array<int, 3> kTapDelaysMs = {45, 140, 300};
             streaming::TextInputFocusEvent last_emitted{};
             bool has_last_elem_rect = false;
             ScreenRect last_elem_rect{};
             std::uint16_t focus_seq = 0;
             std::uint64_t last_seen_tap_gen = 0;
+            DWORD last_active_pid = 0;
+            bool has_last_active_point = false;
+            int last_active_x = 0;
+            int last_active_y = 0;
 
             while (!stop_.load(std::memory_order_acquire)) {
                 bool user_triggered = false;
                 int tap_x = 0;
                 int tap_y = 0;
                 bool tap_in_cycle = false;
+                std::uint64_t seen_tap_gen = 0;
                 {
                     std::unique_lock lock(mu_);
                     if (pending_tap_) {
-                        const auto due = tap_time_ + std::chrono::milliseconds(tap_followup_ ? 140 : 45);
+                        const int delay_ms = kTapDelaysMs[std::min<int>(tap_step_, 2)];
+                        const auto due = tap_time_ + std::chrono::milliseconds(delay_ms);
                         if (cv_.wait_until(lock, due, [&] { return stop_.load(std::memory_order_acquire); })) {
                             break;
                         }
                         tap_x = tap_x_;
                         tap_y = tap_y_;
                         user_triggered = true;
+                        seen_tap_gen = tap_gen_;
                         tap_in_cycle = (tap_gen_ != last_seen_tap_gen);
                         last_seen_tap_gen = tap_gen_;
-                        if (!tap_followup_) {
-                            tap_followup_ = true;
-                        } else {
+                        ++tap_step_;
+                        if (tap_step_ >= static_cast<int>(kTapDelaysMs.size())) {
                             pending_tap_ = false;
-                            tap_followup_ = false;
+                            tap_step_ = 0;
                         }
                     } else if (last_emitted.active) {
                         cv_.wait_for(lock, std::chrono::milliseconds(250), [&] {
@@ -352,6 +435,10 @@ private:
                 cur.user_triggered = user_triggered;
                 bool have_elem_rect = false;
                 ScreenRect elem_rect{};
+                DWORD fg_pid = 0;
+                if (HWND fg = GetForegroundWindow()) {
+                    GetWindowThreadProcessId(fg, &fg_pid);
+                }
 
                 if (!IsActiveInputDesktopNonDefault()) {
                     GUITHREADINFO gti{};
@@ -375,31 +462,52 @@ private:
                     props.is_enabled = win32_caret;
                     bool has_uia_caret_rect = false;
                     ScreenRect uia_caret_rect{};
+                    bool matched_editable = false;
+                    ComPtr<IUIAutomationElement> matched_el;
 
                     if (uia && cache_req) {
-                        ComPtr<IUIAutomationElement> el;
-                        if (SUCCEEDED(uia->GetFocusedElementBuildCache(cache_req.Get(), &el)) && el) {
-                            props.control_type = ReadLongProp(el.Get(), UIA_ControlTypePropertyId, true);
-                            props.is_enabled = ReadBoolProp(el.Get(), UIA_IsEnabledPropertyId, true) || win32_caret;
-                            props.is_password = ReadBoolProp(el.Get(), UIA_IsPasswordPropertyId, true);
-                            props.has_value_pattern =
-                                ReadBoolProp(el.Get(), UIA_IsValuePatternAvailablePropertyId, true);
-                            props.value_is_readonly =
-                                ReadBoolProp(el.Get(), UIA_ValueIsReadOnlyPropertyId, true);
-                            props.has_text_edit_pattern =
-                                ReadBoolProp(el.Get(), UIA_IsTextEditPatternAvailablePropertyId, true);
-                            props.class_name = ReadStringProp(el.Get(), UIA_ClassNamePropertyId, true);
-                            have_elem_rect =
-                                ReadRectProp(el.Get(), UIA_BoundingRectanglePropertyId, true, elem_rect);
-                            if (IsEditableTextFocus(props)) {
-                                has_uia_caret_rect = ReadCaretRectFromUia(el.Get(), uia_caret_rect);
+                        ComPtr<IUIAutomationElement> focused_el;
+                        if (SUCCEEDED(uia->GetFocusedElementBuildCache(cache_req.Get(), &focused_el)) &&
+                            focused_el) {
+                            matched_editable = TryExtractEditableElement(
+                                focused_el.Get(), cache_req.Get(), walker.Get(),
+                                2, false, 0, win32_caret,
+                                props, elem_rect, have_elem_rect, matched_el);
+                        }
+                        if (!matched_editable &&
+                            (user_triggered ||
+                             (last_emitted.active && last_active_pid == fg_pid &&
+                              has_last_active_point))) {
+                            const POINT hit_pt = user_triggered
+                                                     ? POINT{tap_x, tap_y}
+                                                     : POINT{last_active_x, last_active_y};
+                            ComPtr<IUIAutomationElement> hit_el;
+                            if (SUCCEEDED(uia->ElementFromPointBuildCache(hit_pt, cache_req.Get(), &hit_el)) &&
+                                hit_el) {
+                                matched_editable = TryExtractEditableElement(
+                                    hit_el.Get(), cache_req.Get(), walker.Get(),
+                                    4, true, fg_pid, false,
+                                    props, elem_rect, have_elem_rect, matched_el);
                             }
+                        }
+                        if (matched_editable && matched_el) {
+                            has_uia_caret_rect = ReadCaretRectFromUia(matched_el.Get(), uia_caret_rect);
                         }
                     }
 
-                    if (IsEditableTextFocus(props)) {
+                    if (matched_editable || IsEditableTextFocus(props)) {
                         cur.active = true;
                         cur.is_password = props.is_password;
+                        last_active_pid = fg_pid;
+                        if (user_triggered) {
+                            last_active_x = tap_x;
+                            last_active_y = tap_y;
+                            has_last_active_point = true;
+                        } else if (have_elem_rect && !has_last_active_point) {
+                            last_active_x = (elem_rect.left + elem_rect.right) / 2;
+                            last_active_y = (elem_rect.top + elem_rect.bottom) / 2;
+                            has_last_active_point = true;
+                        }
                         if (has_uia_caret_rect) {
                             const int mw = std::max(1, monitor.right - monitor.left);
                             const int mh = std::max(1, monitor.bottom - monitor.top);
@@ -438,6 +546,20 @@ private:
                             cur.norm_right = nr.right;
                             cur.norm_bottom = nr.bottom;
                         }
+                    } else {
+                        last_active_pid = 0;
+                        has_last_active_point = false;
+                    }
+                } else {
+                    last_active_pid = 0;
+                    has_last_active_point = false;
+                }
+
+                if (cur.active && user_triggered) {
+                    std::lock_guard lock(mu_);
+                    if (tap_gen_ == seen_tap_gen) {
+                        pending_tap_ = false;
+                        tap_step_ = 0;
                     }
                 }
 
@@ -483,7 +605,7 @@ private:
     std::condition_variable cv_;
     std::atomic<bool> stop_{true};
     bool pending_tap_ = false;
-    bool tap_followup_ = false;
+    int tap_step_ = 0;
     int tap_x_ = 0;
     int tap_y_ = 0;
     std::uint64_t tap_gen_ = 0;
@@ -1171,14 +1293,21 @@ bool IsEditableTextFocus(const UiaFocusProps& props) {
     if (props.is_password || props.has_caret) {
         return true;
     }
+    if (AsciiEqualsInsensitive(props.aria_role, "textbox") ||
+        AsciiEqualsInsensitive(props.aria_role, "searchbox") ||
+        AsciiEqualsInsensitive(props.aria_role, "spinbutton")) {
+        return !(props.has_value_pattern && props.value_is_readonly);
+    }
     if (props.control_type == 50004L) { // UIA_EditControlTypeId
         return !(props.has_value_pattern && props.value_is_readonly);
     }
+    if (props.control_type == 50003L) { // UIA_ComboBoxControlTypeId
+        return props.has_text_edit_pattern ||
+               (props.has_value_pattern && !props.value_is_readonly &&
+                (props.has_text_pattern || props.has_caret));
+    }
     if (props.control_type == 50030L) { // UIA_DocumentControlTypeId
         return props.has_text_edit_pattern || (props.has_value_pattern && !props.value_is_readonly);
-    }
-    if (props.control_type == 50003L) { // UIA_ComboBoxControlTypeId
-        return props.has_value_pattern && !props.value_is_readonly && props.has_caret;
     }
     if (props.class_name == "ConsoleWindowClass" ||
         props.class_name == "CASCADIA_HOSTING_WINDOW_CLASS" ||

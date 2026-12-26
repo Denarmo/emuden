@@ -155,6 +155,42 @@ TEST_CASE("Direct touch coordinate mapping, rect normalization, and editable foc
     term.is_enabled = true;
     term.class_name = "CASCADIA_HOSTING_WINDOW_CLASS";
     CHECK(IsEditableTextFocus(term));
+
+    // Antigravity/Electron editable ARIA combobox composer (no Win32 caret).
+    UiaFocusProps antigravity_combo;
+    antigravity_combo.control_type = 50003L;
+    antigravity_combo.is_enabled = true;
+    antigravity_combo.has_value_pattern = true;
+    antigravity_combo.value_is_readonly = false;
+    antigravity_combo.has_text_pattern = true;
+    antigravity_combo.has_caret = false;
+    CHECK(IsEditableTextFocus(antigravity_combo));
+
+    // Non-editable <select> dropdown stays rejected.
+    UiaFocusProps readonly_select;
+    readonly_select.control_type = 50003L;
+    readonly_select.is_enabled = true;
+    readonly_select.has_value_pattern = true;
+    readonly_select.value_is_readonly = true;
+    readonly_select.has_text_pattern = false;
+    CHECK_FALSE(IsEditableTextFocus(readonly_select));
+
+    // ARIA textbox/searchbox on Group/Custom controls.
+    UiaFocusProps aria_textbox;
+    aria_textbox.control_type = 50026L;
+    aria_textbox.is_enabled = true;
+    aria_textbox.aria_role = "TextBox";
+    CHECK(IsEditableTextFocus(aria_textbox));
+
+    aria_textbox.has_value_pattern = true;
+    aria_textbox.value_is_readonly = true;
+    CHECK_FALSE(IsEditableTextFocus(aria_textbox));
+
+    UiaFocusProps aria_search;
+    aria_search.control_type = 50025L;
+    aria_search.is_enabled = true;
+    aria_search.aria_role = "searchbox";
+    CHECK(IsEditableTextFocus(aria_search));
 }
 #endif
 
