@@ -67,7 +67,8 @@ public:
                               bool force_idr_hint,
                               std::uint32_t timeout_ms,
                               std::vector<std::uint8_t>& out_bitstream,
-                              bool& out_is_idr);
+                              bool& out_is_idr,
+                              bool* out_timed_out = nullptr);
 
     bool SetBitrateKbps(int kbps);
     void Shutdown();

@@ -2212,10 +2212,52 @@ void StreamSession::VideoLoop(std::string host_address,
     video_queue_cv_.notify_all();
 }
 
+void DecoderStallWatchdog::Reset(double now_s) {
+    submitted_since_output_ = 0;
+    consecutive_recoveries_ = 0;
+    last_output_s_ = now_s;
+    last_recovery_s_ = -1.0;
+}
+
+void DecoderStallWatchdog::OnFrameSubmitted(double now_s) {
+    if (last_output_s_ < 0.0) {
+        last_output_s_ = now_s;
+    }
+    ++submitted_since_output_;
+}
+
+void DecoderStallWatchdog::OnFrameDecoded(double now_s) {
+    submitted_since_output_ = 0;
+    consecutive_recoveries_ = 0;
+    last_output_s_ = now_s;
+    last_recovery_s_ = -1.0;
+}
+
+DecoderRecoveryAction DecoderStallWatchdog::CheckStall(double now_s) {
+    if (submitted_since_output_ < 20 || last_output_s_ < 0.0) {
+        return DecoderRecoveryAction::None;
+    }
+    if ((now_s - last_output_s_) < 1.0) {
+        return DecoderRecoveryAction::None;
+    }
+    if (last_recovery_s_ >= 0.0 && (now_s - last_recovery_s_) < 1.5) {
+        return DecoderRecoveryAction::None;
+    }
+    last_recovery_s_ = now_s;
+    submitted_since_output_ = 0;
+    ++consecutive_recoveries_;
+    if (consecutive_recoveries_ >= 3) {
+        consecutive_recoveries_ = 0;
+        return DecoderRecoveryAction::RecreateDecoderAndRequestIdr;
+    }
+    return DecoderRecoveryAction::FlushAndRequestIdr;
+}
+
 void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
     std::unique_ptr<pal::media::VideoDecoder> hw_decoder;
     std::unique_ptr<DenWaveDecoder> denwave_decoder;
     std::string backend_name;
+    pal::media::VideoCodec media_codec = pal::media::VideoCodec::H264;
 
     if (profile.codec == Codec::DenWave) {
         denwave_decoder = std::make_unique<DenWaveDecoder>();
@@ -2228,7 +2270,7 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
         }
         backend_name = "DenWave 4:4:4";
     } else {
-        const pal::media::VideoCodec media_codec =
+        media_codec =
             profile.codec == Codec::Av1   ? pal::media::VideoCodec::Av1
             : profile.codec == Codec::Hevc ? pal::media::VideoCodec::Hevc
                                            : pal::media::VideoCodec::H264;
@@ -2259,9 +2301,61 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
     int in_flight = 0;
     int empty_pops = 0;
     double last_decoded_s = -1.0;
+    double last_awaiting_idr_req_s = -1.0;
     std::uint16_t last_host_latency_tenth_ms = 0;
     std::deque<std::pair<std::uint64_t, double>> submit_times;
     pal::media::DecodedVideoFrame decoded;
+    DecoderStallWatchdog stall_watchdog;
+    stall_watchdog.Reset(decode_start);
+
+    auto run_stall_check = [&](double now) -> bool {
+        if (!hw_decoder) {
+            return true;
+        }
+        const DecoderRecoveryAction act = stall_watchdog.CheckStall(now);
+        if (act == DecoderRecoveryAction::FlushAndRequestIdr) {
+            log::Warn("artemis",
+                      "[Video] Hardware decoder stalled with 0 output frames; flushing and requesting IDR.");
+            hw_decoder->Flush();
+            in_flight = 0;
+            empty_pops = 0;
+            last_decoded_s = -1.0;
+            submit_times.clear();
+            decoder_awaiting_idr = true;
+            need_flush_before_idr = false;
+            last_awaiting_idr_req_s = now;
+            RequestIdrFrame();
+        } else if (act == DecoderRecoveryAction::RecreateDecoderAndRequestIdr) {
+            log::Warn("artemis",
+                      "[Video] Hardware decoder remained stalled after flush; recreating decoder and requesting IDR.");
+            hw_decoder.reset();
+            std::string rec_err;
+            hw_decoder =
+                pal::media::VideoDecoder::Create(media_codec, profile.width, profile.height, profile.fps, &rec_err);
+            if (!hw_decoder) {
+                log::Error("artemis", "[Video] Decoder recreation failed: {}", rec_err);
+                const std::string err = "[Video] Video decoder recreate failed: " + rec_err;
+                SetStatus(StreamState::Failed, err, err);
+                stop_requested_.store(true, std::memory_order_release);
+                video_queue_cv_.notify_all();
+                return false;
+            }
+            backend_name = hw_decoder->BackendName();
+            {
+                std::lock_guard lock(state_mu_);
+                stats_.decoder_backend = backend_name;
+            }
+            in_flight = 0;
+            empty_pops = 0;
+            last_decoded_s = -1.0;
+            submit_times.clear();
+            decoder_awaiting_idr = true;
+            need_flush_before_idr = false;
+            last_awaiting_idr_req_s = now;
+            RequestIdrFrame();
+        }
+        return true;
+    };
 
     auto consume_submit_time = [&](std::uint64_t pts_us, double now) -> double {
         while (!submit_times.empty()) {
@@ -2280,6 +2374,7 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
 
     auto publish_decoded = [&](double now, double decode_ms, std::uint16_t host_latency_tenth_ms) {
         decoded_any_frame = true;
+        stall_watchdog.OnFrameDecoded(now);
         if (!logged_first_frame) {
             logged_first_frame = true;
             log::Info("artemis", "[Video] First frame decoded in {:.1f} ms ({}x{}, backend={})",
@@ -2357,6 +2452,7 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
                 empty_pops = 0;
                 last_decoded_s = -1.0;
                 submit_times.clear();
+                stall_watchdog.Reset(pal::NowSeconds());
                 continue;
             }
             if (hw_decoder && hw_decoder->TryPopDecodedFrame(decoded, 2000)) {
@@ -2364,9 +2460,14 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
                 empty_pops = 0;
                 const double now = pal::NowSeconds();
                 publish_decoded(now, consume_submit_time(decoded.pts_us, now), last_host_latency_tenth_ms);
-            } else if (++empty_pops >= 25) {
-                in_flight = 0;
-                empty_pops = 0;
+            } else {
+                if (!run_stall_check(pal::NowSeconds())) {
+                    break;
+                }
+                if (++empty_pops >= 25) {
+                    in_flight = 0;
+                    empty_pops = 0;
+                }
             }
             continue;
         }
@@ -2376,14 +2477,22 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             empty_pops = 0;
             last_decoded_s = -1.0;
             submit_times.clear();
+            stall_watchdog.Reset(pal::NowSeconds());
             continue;
         }
         if (resume_idr_pending_.exchange(false, std::memory_order_acq_rel)) {
             decoder_awaiting_idr = true;
             need_flush_before_idr = true;
+            last_awaiting_idr_req_s = pal::NowSeconds();
+            stall_watchdog.Reset(last_awaiting_idr_req_s);
             RequestIdrFrame();
         }
         if (decoder_awaiting_idr && !df.is_idr) {
+            const double wait_now = pal::NowSeconds();
+            if (last_awaiting_idr_req_s < 0.0 || (wait_now - last_awaiting_idr_req_s) >= 1.5) {
+                last_awaiting_idr_req_s = wait_now;
+                RequestIdrFrame();
+            }
             continue;
         }
         if (df.is_idr && need_flush_before_idr && decoded_any_frame) {
@@ -2422,6 +2531,7 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             got = hw_decoder->DecodeFrame(df.bitstream, df.timestamp_us, df.is_idr, decoded, &input_accepted);
             if (input_accepted) {
                 ++in_flight;
+                stall_watchdog.OnFrameSubmitted(t0);
                 last_host_latency_tenth_ms = df.host_latency_tenth_ms;
                 if (submit_times.size() >= 16) {
                     submit_times.pop_front();
@@ -2434,12 +2544,14 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
                       df.frame_index, df.bitstream.size());
             decoder_awaiting_idr = true;
             need_flush_before_idr = true;
+            last_awaiting_idr_req_s = pal::NowSeconds();
             decoder_recovery_requested_.store(true, std::memory_order_release);
             RequestIdrFrame();
             continue;
         }
         if (df.is_idr) {
             decoder_awaiting_idr = false;
+            last_awaiting_idr_req_s = -1.0;
         }
         if (got) {
             const double now = pal::NowSeconds();
@@ -2453,6 +2565,8 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
                 }
             }
             publish_decoded(now, dec_ms, df.host_latency_tenth_ms);
+        } else if (!run_stall_check(pal::NowSeconds())) {
+            break;
         }
     }
 }

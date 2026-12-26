@@ -3164,3 +3164,48 @@ TEST_CASE("udp wait readable: times out when empty and wakes on loopback datagra
     REQUIRE(dg.has_value());
     CHECK(dg->data.size() == payload.size());
 }
+
+TEST_CASE("DecoderStallWatchdog recovers from zero-output stalls via flush then decoder recreate") {
+    DecoderStallWatchdog wd;
+    wd.Reset(10.0);
+
+    // Normal decoding never triggers recovery.
+    for (int i = 0; i < 60; ++i) {
+        const double t = 10.0 + i * 0.016;
+        wd.OnFrameSubmitted(t);
+        CHECK(wd.CheckStall(t) == DecoderRecoveryAction::None);
+        wd.OnFrameDecoded(t + 0.005);
+    }
+
+    // 20+ frames submitted over >= 1.0s without any decoded output triggers flush + IDR.
+    double t = 20.0;
+    wd.Reset(t);
+    for (int i = 0; i < 19; ++i) {
+        wd.OnFrameSubmitted(t + i * 0.06);
+        CHECK(wd.CheckStall(t + i * 0.06) == DecoderRecoveryAction::None);
+    }
+    wd.OnFrameSubmitted(t + 1.2);
+    CHECK(wd.CheckStall(t + 1.2) == DecoderRecoveryAction::FlushAndRequestIdr);
+
+    // Throttled during the 1.5s cooldown window.
+    for (int i = 0; i < 25; ++i) {
+        wd.OnFrameSubmitted(t + 1.3 + i * 0.02);
+    }
+    CHECK(wd.CheckStall(t + 2.0) == DecoderRecoveryAction::None);
+
+    // 2nd stall after cooldown flushes again.
+    CHECK(wd.CheckStall(t + 2.8) == DecoderRecoveryAction::FlushAndRequestIdr);
+
+    // 3rd consecutive stall without output recreates the decoder.
+    for (int i = 0; i < 22; ++i) {
+        wd.OnFrameSubmitted(t + 3.0 + i * 0.05);
+    }
+    CHECK(wd.CheckStall(t + 4.4) == DecoderRecoveryAction::RecreateDecoderAndRequestIdr);
+
+    // Decoding a frame resets consecutive recovery count back to 0.
+    wd.OnFrameDecoded(t + 4.6);
+    for (int i = 0; i < 22; ++i) {
+        wd.OnFrameSubmitted(t + 4.7 + i * 0.05);
+    }
+    CHECK(wd.CheckStall(t + 5.8) == DecoderRecoveryAction::FlushAndRequestIdr);
+}

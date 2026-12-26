@@ -605,9 +605,13 @@ bool NvEncEncoder::WaitAndReadSlotAsync(std::size_t slot,
                                         bool force_idr_hint,
                                         std::uint32_t timeout_ms,
                                         std::vector<std::uint8_t>& out_bitstream,
-                                        bool& out_is_idr) {
+                                        bool& out_is_idr,
+                                        bool* out_timed_out) {
     out_bitstream.clear();
     out_is_idr = false;
+    if (out_timed_out) {
+        *out_timed_out = false;
+    }
     if (!impl_ || !impl_->active || !impl_->async_mode || slot >= impl_->completion_events.size() ||
         slot >= impl_->bitstream_ring.size() || slot >= impl_->mapped_ring.size()) {
         return false;
@@ -617,27 +621,33 @@ bool NvEncEncoder::WaitAndReadSlotAsync(std::size_t slot,
     const DWORD wr = WaitForSingleObject(ev, timeout_ms);
 
     std::lock_guard lock(impl_->api_mutex);
-    bool ok = false;
-    if (wr == WAIT_OBJECT_0) {
-        NV_ENC_LOCK_BITSTREAM lb{};
-        lb.version = NV_ENC_LOCK_BITSTREAM_VER;
-        lb.outputBitstream = impl_->bitstream_ring[slot];
-        const NVENCSTATUS lb_st = impl_->lib.fn.nvEncLockBitstream(impl_->session, &lb);
-        if (lb_st == NV_ENC_SUCCESS) {
-            if (lb.bitstreamBufferPtr && lb.bitstreamSizeInBytes > 0) {
-                const auto* bytes = static_cast<const std::uint8_t*>(lb.bitstreamBufferPtr);
-                out_bitstream.assign(bytes, bytes + lb.bitstreamSizeInBytes);
-                out_is_idr = force_idr_hint || (lb.pictureType == NV_ENC_PIC_TYPE_IDR) ||
-                             (lb.pictureType == NV_ENC_PIC_TYPE_I);
-                ok = true;
-            }
-            impl_->lib.fn.nvEncUnlockBitstream(impl_->session, impl_->bitstream_ring[slot]);
-        } else {
-            impl_->LogErrorLocked("nvEncLockBitstream(async)", lb_st);
+    if (wr != WAIT_OBJECT_0) {
+        if (out_timed_out) {
+            *out_timed_out = (wr == WAIT_TIMEOUT);
         }
-    } else {
         impl_->LogErrorLocked(wr == WAIT_TIMEOUT ? "WaitForSingleObject(timeout)" : "WaitForSingleObject",
                               NV_ENC_ERR_GENERIC);
+        // Do not unmap mapped_ring[slot] while the async encode may still be in flight on the GPU;
+        // destroying the encoder session during recycle releases it safely.
+        return false;
+    }
+
+    bool ok = false;
+    NV_ENC_LOCK_BITSTREAM lb{};
+    lb.version = NV_ENC_LOCK_BITSTREAM_VER;
+    lb.outputBitstream = impl_->bitstream_ring[slot];
+    const NVENCSTATUS lb_st = impl_->lib.fn.nvEncLockBitstream(impl_->session, &lb);
+    if (lb_st == NV_ENC_SUCCESS) {
+        if (lb.bitstreamBufferPtr && lb.bitstreamSizeInBytes > 0) {
+            const auto* bytes = static_cast<const std::uint8_t*>(lb.bitstreamBufferPtr);
+            out_bitstream.assign(bytes, bytes + lb.bitstreamSizeInBytes);
+            out_is_idr = force_idr_hint || (lb.pictureType == NV_ENC_PIC_TYPE_IDR) ||
+                         (lb.pictureType == NV_ENC_PIC_TYPE_I);
+            ok = true;
+        }
+        impl_->lib.fn.nvEncUnlockBitstream(impl_->session, impl_->bitstream_ring[slot]);
+    } else {
+        impl_->LogErrorLocked("nvEncLockBitstream(async)", lb_st);
     }
 
     if (impl_->mapped_ring[slot]) {

@@ -249,6 +249,7 @@ struct VideoCapturePipeline::Impl {
     std::deque<AsyncInFlightJob> async_in_flight_queue;
     std::array<bool, kRingSize> slot_in_use{};
     std::atomic<bool> encode_stop{false};
+    std::atomic<bool> encoder_needs_reinit{false};
 
     // Kept across capture-session recycles so RTP/encoder timestamps remain monotonic.
     std::chrono::steady_clock::time_point stream_start{};
@@ -1977,6 +1978,8 @@ struct VideoCapturePipeline::Impl {
             sender_queue.push_back(std::move(job));
         }
         if (dropped > 0) {
+            // Evicting a non-IDR breaks the receiver's reference chain (infinite GOP); force IDR.
+            idr_requested.store(true);
             std::lock_guard lock(stats_mutex);
             stats.sender_queue_dropped += dropped;
         }
@@ -2400,9 +2403,10 @@ struct VideoCapturePipeline::Impl {
             }
 
             bool is_idr = false;
-            const std::uint32_t timeout_ms = stop.load() ? 100u : 250u;
+            bool timed_out = false;
+            const std::uint32_t timeout_ms = stop.load() ? 100u : 1000u;
             const bool ok = nvenc.WaitAndReadSlotAsync(job.slot, job.force_idr, timeout_ms,
-                                                       encoded_scratch, is_idr);
+                                                       encoded_scratch, is_idr, &timed_out);
             const auto done_time = std::chrono::steady_clock::now();
             const double enc_ms =
                 std::chrono::duration<double, std::milli>(done_time - job.submit_time).count();
@@ -2421,7 +2425,16 @@ struct VideoCapturePipeline::Impl {
                     stats.last_nvenc_status = nvenc.LastErrorStatus();
                 }
             }
-            if (ok && !encoded_scratch.empty()) {
+            if (!ok || encoded_scratch.empty()) {
+                // Dropping a frame advances NVENC's DPB without advancing RTP frame_index; force an
+                // immediate IDR burst so the guest never freezes on broken infinite-GOP references.
+                force_idr_burst.store(2);
+                idr_requested.store(true);
+                if (timed_out && !stop.load()) {
+                    log::Warn("host", "Async NVENC encode timed out; flagging encoder session for recycle.");
+                    encoder_needs_reinit.store(true, std::memory_order_release);
+                }
+            } else {
                 EnqueueEncodedFrame(encoded_scratch, is_idr, tenth_ms, job.ts_90khz);
                 if (!job.is_fresh) {
                     std::lock_guard lock(stats_mutex);
@@ -2518,6 +2531,7 @@ struct VideoCapturePipeline::Impl {
             slot_in_use.fill(false);
         }
         encode_stop.store(false);
+        encoder_needs_reinit.store(false, std::memory_order_release);
         if (use_async_nvenc_events) {
             encode_thread = std::thread(&Impl::RunEncodeThread, this);
         }
@@ -2670,6 +2684,11 @@ struct VideoCapturePipeline::Impl {
         };
 
         while (!stop.load()) {
+            if (encoder_needs_reinit.exchange(false, std::memory_order_acq_rel)) {
+                log::Warn("host", "Recycling capture/NVENC session after async encoder timeout.");
+                needs_reinit = true;
+                break;
+            }
             if (!duplication) {
                 if (try_recover_or_recycle(S_OK)) {
                     break;
@@ -2915,6 +2934,8 @@ struct VideoCapturePipeline::Impl {
                             if (!submitted) {
                                 stats.encode_failed++;
                                 stats.last_nvenc_status = nvenc.LastErrorStatus();
+                                force_idr_burst.store(2);
+                                idr_requested.store(true);
                             }
                         }
                         if (submitted) {
@@ -2958,6 +2979,8 @@ struct VideoCapturePipeline::Impl {
                             if (!enc_ok) {
                                 stats.encode_failed++;
                                 stats.last_nvenc_status = nvenc.LastErrorStatus();
+                                force_idr_burst.store(2);
+                                idr_requested.store(true);
                             }
                         }
                         if (enc_ok) {

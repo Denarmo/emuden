@@ -155,6 +155,28 @@ struct DepacketizedFrame {
     std::vector<std::uint8_t> bitstream;
 };
 
+enum class DecoderRecoveryAction {
+    None,
+    FlushAndRequestIdr,
+    RecreateDecoderAndRequestIdr,
+};
+
+/// Detects when a hardware decoder keeps accepting frames (`input_accepted == true`) without
+/// producing any decoded pictures (for example after a broken AV1/HEVC reference chain).
+class DecoderStallWatchdog {
+public:
+    void Reset(double now_s);
+    void OnFrameSubmitted(double now_s);
+    void OnFrameDecoded(double now_s);
+    DecoderRecoveryAction CheckStall(double now_s);
+
+private:
+    int submitted_since_output_ = 0;
+    int consecutive_recoveries_ = 0;
+    double last_output_s_ = -1.0;
+    double last_recovery_s_ = -1.0;
+};
+
 struct DepacketizerStats {
     std::uint64_t packets_received = 0;
     std::uint64_t packets_recovered_fec = 0;
