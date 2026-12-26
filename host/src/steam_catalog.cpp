@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include "win_session_user.h"
 #endif
 
 namespace den::host {
@@ -89,9 +90,14 @@ bool IsSteamProcessRunning() {
 
 void LaunchShellUri(std::string_view uri) {
     const std::wstring wide = Utf8ToWide(uri);
-    if (!wide.empty()) {
-        ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (wide.empty()) {
+        return;
     }
+    // Launch via the active console user's non-elevated explorer.exe token when running as SYSTEM.
+    if (LaunchUriAsActiveConsoleUser(wide)) {
+        return;
+    }
+    ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void LaunchSteamExecutable(const std::filesystem::path& steam_root, const std::wstring& args) {
@@ -158,6 +164,7 @@ bool IsSteamAppRunningInRegistry(std::string_view steam_appid) {
         return false;
     }
 
+    ScopedActiveUserImpersonation user_imp;
     HKEY hkcu = nullptr;
     bool close_hkcu = false;
     if (RegOpenCurrentUser(KEY_READ, &hkcu) == ERROR_SUCCESS && hkcu != nullptr) {
@@ -457,12 +464,7 @@ Status LaunchHostApp(const HostAppEntry& app, const std::optional<std::filesyste
         return {};
     }
     const bool steam_running = IsSteamProcessRunning();
-    if (!steam_running) {
-        // Launch via unelevated Explorer so Steam never starts under the elevated worker token.
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", L"steam://open/bigpicture", nullptr, SW_SHOWNORMAL);
-    } else {
-        LaunchShellUri("steam://open/bigpicture");
-    }
+    LaunchShellUri("steam://open/bigpicture");
 
     if (!app.is_big_picture && !app.steam_appid.empty()) {
         // Give Steam Big Picture a moment to switch onto the newly isolated virtual display

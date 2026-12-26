@@ -430,10 +430,70 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
             return ok != FALSE;
         };
 
-        // Prefer the user's elevated linked token (+UIAccess if allowed) so SendInput can drive
-        // Administrator windows across UIPI, falling back to plain linked token then unelevated user_tok.
-        bool launched = false;
-        if (has_linked) {
+        auto try_launch_system = [&](bool try_uiaccess) -> bool {
+            HANDLE self_tok = nullptr;
+            if (!OpenProcessToken(GetCurrentProcess(),
+                                  TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY |
+                                      TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT |
+                                      TOKEN_ADJUST_PRIVILEGES,
+                                  &self_tok)) {
+                return false;
+            }
+            HANDLE primary_tok = nullptr;
+            if (!DuplicateTokenEx(self_tok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation,
+                                  TokenPrimary, &primary_tok)) {
+                CloseHandle(self_tok);
+                return false;
+            }
+            CloseHandle(self_tok);
+
+            DWORD target_sid = sid;
+            if (!SetTokenInformation(primary_tok, TokenSessionId, &target_sid,
+                                     sizeof(target_sid))) {
+                CloseHandle(primary_tok);
+                return false;
+            }
+            if (try_uiaccess) {
+                DWORD ui_access = 1;
+                if (!SetTokenInformation(primary_tok, TokenUIAccess, &ui_access,
+                                         sizeof(ui_access))) {
+                    CloseHandle(primary_tok);
+                    return false;
+                }
+            }
+            LPVOID env = nullptr;
+            CreateEnvironmentBlock(&env, primary_tok, FALSE);
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            std::wstring cmd_copy = cmd;
+            const DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+            const BOOL ok = CreateProcessAsUserW(primary_tok, exe_path.c_str(), cmd_copy.data(),
+                                                 nullptr, nullptr, FALSE, flags, env,
+                                                 exe_path.parent_path().c_str(), &si, &pi);
+            if (ok) {
+                CloseHandle(pi.hThread);
+                worker_proc = pi.hProcess;
+                worker_session = sid;
+            }
+            if (env) {
+                DestroyEnvironmentBlock(env);
+            }
+            CloseHandle(primary_tok);
+            return ok != FALSE;
+        };
+
+        // Prefer LocalSystem in the active console session (+UIAccess if allowed) so desktop
+        // duplication and SendInput can capture and interact with UAC prompts on WinSta0\Winlogon.
+        // Fall back to the user's elevated linked token, then the unelevated user token.
+        bool launched = try_launch_system(true);
+        if (!launched) {
+            launched = try_launch_system(false);
+        }
+        if (!launched && has_linked) {
             launched = try_launch(linked.LinkedToken, true);
             if (!launched) {
                 launched = try_launch(linked.LinkedToken, false);

@@ -196,6 +196,34 @@ TEST_CASE("Direct touch coordinate mapping, rect normalization, and editable foc
     aria_search.aria_role = "searchbox";
     CHECK(IsEditableTextFocus(aria_search));
 }
+
+TEST_CASE("Direct touch keyboard hit-testing rejects off-target taps and app switches") {
+    const ScreenRect chat_box{1200, 900, 1880, 1010};
+    const ScreenRect single_line{500, 500, 900, 532};
+    const ScreenRect empty_rect{100, 100, 100, 100};
+    const ScreenRect inverted_rect{300, 300, 200, 200};
+    const ScreenRect caret_rect{620, 505, 622, 525};
+
+    CHECK(PointInScreenRectWithMargin(1400, 950, chat_box, 12));
+    CHECK(PointInScreenRectWithMargin(600, 492, single_line, 12));
+    CHECK_FALSE(PointInScreenRectWithMargin(600, 480, single_line, 12));
+    CHECK_FALSE(PointInScreenRectWithMargin(100, 100, empty_rect, 12));
+    CHECK_FALSE(PointInScreenRectWithMargin(250, 250, inverted_rect, 12));
+
+    // Tapping taskbar or empty area while a distant text box holds focus must not open keyboard.
+    CHECK_FALSE(TouchHitsEditableArea(500, 1060, true, chat_box, false, {}, false, {}, 12));
+    CHECK_FALSE(TouchHitsEditableArea(400, 300, true, chat_box, false, {}, false, {}, 12));
+
+    // Tapping directly inside the text box or within its border padding opens the keyboard.
+    CHECK(TouchHitsEditableArea(1400, 950, true, chat_box, false, {}, false, {}, 12));
+    CHECK(TouchHitsEditableArea(600, 492, true, single_line, false, {}, false, {}, 12));
+
+    // Caret fallback matches only near the caret when element rect is missing.
+    CHECK(TouchHitsEditableArea(625, 515, false, {}, true, caret_rect, false, {}, 12));
+    CHECK(TouchHitsEditableArea(638, 515, false, {}, false, {}, true, caret_rect, 12));
+    CHECK_FALSE(TouchHitsEditableArea(900, 515, false, {}, true, caret_rect, false, {}, 12));
+    CHECK_FALSE(TouchHitsEditableArea(625, 515, false, {}, false, {}, false, {}, 12));
+}
 #endif
 
 } // namespace

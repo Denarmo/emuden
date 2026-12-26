@@ -32,10 +32,35 @@
 #include "den/streaming/reverse_bridge.h"
 #include "den/streaming/stun.h"
 #include "den/streaming/udp_reliable.h"
+#include "win_session_user.h"
 
 namespace den::host {
 
 namespace {
+
+class SessionUserSecrets final : public pal::Secrets {
+public:
+    std::optional<std::string> Get(const std::string& key) override {
+        if (auto val = pal::GetSecrets().Get(key)) {
+            return val;
+        }
+        ScopedActiveUserImpersonation imp;
+        if (!imp.active()) {
+            return std::nullopt;
+        }
+        return pal::GetSecrets().Get(key);
+    }
+
+    Status Set(const std::string& key, const std::string& value) override {
+        ScopedActiveUserImpersonation imp;
+        return pal::GetSecrets().Set(key, value);
+    }
+
+    void Remove(const std::string& key) override {
+        ScopedActiveUserImpersonation imp;
+        pal::GetSecrets().Remove(key);
+    }
+};
 
 int MaskPrefixLength(std::uint32_t mask) {
     int bits = 0;
@@ -1357,8 +1382,10 @@ struct ParentLanBridge::Impl {
     }
 
     void RunWanRendezvousLoop() {
+        SessionUserSecrets user_secrets;
         streaming::GoogleDriveRendezvousConfig cfg;
         cfg.data_dir = gdrive_data_dir;
+        cfg.secrets = &user_secrets;
         streaming::GoogleDriveRendezvousClient drive(std::move(cfg));
 
         auto sleep_interruptible = [&](int total_ms) {

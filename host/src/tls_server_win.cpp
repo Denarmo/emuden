@@ -453,6 +453,7 @@ struct WinHttpServer::Impl {
     NCRYPT_PROV_HANDLE ncrypt_prov = 0;
     NCRYPT_KEY_HANDLE ncrypt_key = 0;
     std::wstring ksp_key_name;
+    bool ksp_machine_key = false;
     PCCERT_CONTEXT cert_ctx = nullptr;
     CredHandle cred{};
     bool has_cred = false;
@@ -478,6 +479,7 @@ struct WinHttpServer::Impl {
             NCryptFreeObject(ncrypt_prov);
             ncrypt_prov = 0;
         }
+        ksp_machine_key = false;
     }
 
     Status InitTlsCreds(std::string_view cert_pem, std::string_view key_pem) {
@@ -489,85 +491,104 @@ struct WinHttpServer::Impl {
         if (!key_blob) {
             return key_blob.status();
         }
-        if (NCryptOpenStorageProvider(&ncrypt_prov, MS_KEY_STORAGE_PROVIDER, 0) != ERROR_SUCCESS) {
-            return Status::Fail("NCryptOpenStorageProvider failed.");
-        }
 
         // Windows SChannel SECPKG_CRED_INBOUND (lsass.exe) requires a named key in KSP referenced
         // via CERT_KEY_PROV_INFO_PROP_ID rather than an ephemeral in-memory handle.
-        static std::atomic<std::uint64_t> seq{0};
-        ksp_key_name = std::format(L"EmuDEN_Host_TLS_{}_{}",
-                                   GetCurrentProcessId(),
-                                   ++seq);
+        auto try_init = [&](bool machine_key) -> Status {
+            CleanupTls();
+            if (NCryptOpenStorageProvider(&ncrypt_prov, MS_KEY_STORAGE_PROVIDER, 0) != ERROR_SUCCESS) {
+                return Status::Fail("NCryptOpenStorageProvider failed.");
+            }
 
-        NCryptBuffer name_buf{};
-        name_buf.BufferType = NCRYPTBUFFER_PKCS_KEY_NAME;
-        name_buf.cbBuffer = static_cast<ULONG>((ksp_key_name.size() + 1) * sizeof(wchar_t));
-        name_buf.pvBuffer = ksp_key_name.data();
-        NCryptBufferDesc import_desc{};
-        import_desc.ulVersion = NCRYPTBUFFER_VERSION;
-        import_desc.cBuffers = 1;
-        import_desc.pBuffers = &name_buf;
+            static std::atomic<std::uint64_t> seq{0};
+            ksp_key_name = std::format(L"EmuDEN_Host_TLS_{}_{}",
+                                       GetCurrentProcessId(),
+                                       ++seq);
+            ksp_machine_key = machine_key;
 
-        const SECURITY_STATUS imp_st = NCryptImportKey(
-            ncrypt_prov,
-            0,
-            BCRYPT_RSAPRIVATE_BLOB,
-            &import_desc,
-            &ncrypt_key,
-            key_blob->data(),
-            static_cast<DWORD>(key_blob->size()),
-            NCRYPT_OVERWRITE_KEY_FLAG | NCRYPT_DO_NOT_FINALIZE_FLAG);
-        if (imp_st != ERROR_SUCCESS) {
-            return Status::Fail(std::format("NCryptImportKey failed (0x{:08x}).",
-                                            static_cast<std::uint32_t>(imp_st)));
-        }
-        // Explicitly allow key usage for TLS Server signature/decryption before finalizing.
-        const DWORD usage = NCRYPT_ALLOW_ALL_USAGES;
-        NCryptSetProperty(ncrypt_key, NCRYPT_KEY_USAGE_PROPERTY,
-                          reinterpret_cast<PBYTE>(const_cast<DWORD*>(&usage)), sizeof(usage), 0);
-        const SECURITY_STATUS fin_st = NCryptFinalizeKey(ncrypt_key, 0);
-        if (fin_st != ERROR_SUCCESS) {
-            return Status::Fail(std::format("NCryptFinalizeKey failed (0x{:08x}).",
-                                            static_cast<std::uint32_t>(fin_st)));
-        }
+            NCryptBuffer name_buf{};
+            name_buf.BufferType = NCRYPTBUFFER_PKCS_KEY_NAME;
+            name_buf.cbBuffer = static_cast<ULONG>((ksp_key_name.size() + 1) * sizeof(wchar_t));
+            name_buf.pvBuffer = ksp_key_name.data();
+            NCryptBufferDesc import_desc{};
+            import_desc.ulVersion = NCRYPTBUFFER_VERSION;
+            import_desc.cBuffers = 1;
+            import_desc.pBuffers = &name_buf;
 
-        cert_ctx = CertCreateCertificateContext(X509_ASN_ENCODING, cert_der->data(),
-                                                static_cast<DWORD>(cert_der->size()));
-        if (!cert_ctx) {
-            return Status::Fail("CertCreateCertificateContext failed.");
-        }
-        CRYPT_KEY_PROV_INFO kpi{};
-        kpi.pwszContainerName = ksp_key_name.data();
-        kpi.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
-        kpi.dwProvType = 0;
-        kpi.dwFlags = 0;
-        kpi.dwKeySpec = 0;
-        if (!CertSetCertificateContextProperty(cert_ctx, CERT_KEY_PROV_INFO_PROP_ID, 0, &kpi)) {
-            return Status::Fail(std::format("CertSetCertificateContextProperty failed ({}).", GetLastError()));
-        }
+            DWORD import_flags = NCRYPT_OVERWRITE_KEY_FLAG | NCRYPT_DO_NOT_FINALIZE_FLAG;
+            if (machine_key) {
+                import_flags |= NCRYPT_MACHINE_KEY_FLAG;
+            }
+            const SECURITY_STATUS imp_st = NCryptImportKey(
+                ncrypt_prov,
+                0,
+                BCRYPT_RSAPRIVATE_BLOB,
+                &import_desc,
+                &ncrypt_key,
+                key_blob->data(),
+                static_cast<DWORD>(key_blob->size()),
+                import_flags);
+            if (imp_st != ERROR_SUCCESS) {
+                return Status::Fail(std::format("NCryptImportKey failed (0x{:08x}).",
+                                                static_cast<std::uint32_t>(imp_st)));
+            }
+            // Explicitly allow key usage for TLS Server signature/decryption before finalizing.
+            const DWORD usage = NCRYPT_ALLOW_ALL_USAGES;
+            NCryptSetProperty(ncrypt_key, NCRYPT_KEY_USAGE_PROPERTY,
+                              reinterpret_cast<PBYTE>(const_cast<DWORD*>(&usage)), sizeof(usage), 0);
+            const SECURITY_STATUS fin_st = NCryptFinalizeKey(ncrypt_key, 0);
+            if (fin_st != ERROR_SUCCESS) {
+                return Status::Fail(std::format("NCryptFinalizeKey failed (0x{:08x}).",
+                                                static_cast<std::uint32_t>(fin_st)));
+            }
 
-        SCHANNEL_CRED sc{};
-        sc.dwVersion = SCHANNEL_CRED_VERSION;
-        sc.cCreds = 1;
-        sc.paCred = &cert_ctx;
-        sc.dwFlags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_SYSTEM_MAPPER;
+            cert_ctx = CertCreateCertificateContext(X509_ASN_ENCODING, cert_der->data(),
+                                                    static_cast<DWORD>(cert_der->size()));
+            if (!cert_ctx) {
+                return Status::Fail("CertCreateCertificateContext failed.");
+            }
+            CRYPT_KEY_PROV_INFO kpi{};
+            kpi.pwszContainerName = ksp_key_name.data();
+            kpi.pwszProvName = const_cast<LPWSTR>(MS_KEY_STORAGE_PROVIDER);
+            kpi.dwProvType = 0;
+            kpi.dwFlags = machine_key ? CRYPT_MACHINE_KEYSET : 0;
+            kpi.dwKeySpec = 0;
+            if (!CertSetCertificateContextProperty(cert_ctx, CERT_KEY_PROV_INFO_PROP_ID, 0, &kpi)) {
+                return Status::Fail(std::format("CertSetCertificateContextProperty failed ({}).", GetLastError()));
+            }
 
-        const SECURITY_STATUS st = AcquireCredentialsHandleW(
-            nullptr,
-            const_cast<LPWSTR>(UNISP_NAME_W),
-            SECPKG_CRED_INBOUND,
-            nullptr,
-            &sc,
-            nullptr,
-            nullptr,
-            &cred,
-            nullptr);
-        if (st != SEC_E_OK) {
-            return Status::Fail(std::format("AcquireCredentialsHandleW failed (0x{:08x}).",
-                                            static_cast<std::uint32_t>(st)));
+            SCHANNEL_CRED sc{};
+            sc.dwVersion = SCHANNEL_CRED_VERSION;
+            sc.cCreds = 1;
+            sc.paCred = &cert_ctx;
+            sc.dwFlags = SCH_USE_STRONG_CRYPTO | SCH_CRED_NO_SYSTEM_MAPPER;
+
+            const SECURITY_STATUS st = AcquireCredentialsHandleW(
+                nullptr,
+                const_cast<LPWSTR>(UNISP_NAME_W),
+                SECPKG_CRED_INBOUND,
+                nullptr,
+                &sc,
+                nullptr,
+                nullptr,
+                &cred,
+                nullptr);
+            if (st != SEC_E_OK) {
+                return Status::Fail(std::format("AcquireCredentialsHandleW failed (0x{:08x}).",
+                                                static_cast<std::uint32_t>(st)));
+            }
+            has_cred = true;
+            return {};
+        };
+
+        Status st = try_init(false);
+        if (!st.ok) {
+            Status machine_st = try_init(true);
+            if (!machine_st.ok) {
+                CleanupTls();
+                return machine_st;
+            }
         }
-        has_cred = true;
         return {};
     }
 

@@ -1096,7 +1096,6 @@ public:
                 actions = touch_router_.OnTouchUp(pid, rx, ry, now);
                 if (touch_router_.Mode() == streaming::TrackpadMode::Off &&
                     current_frame_.height > 0) {
-                    has_direct_touch_interaction_ = true;
                     last_direct_touch_norm_y_ = static_cast<float>(
                         std::clamp(ry / static_cast<double>(current_frame_.height), 0.0, 1.0));
                 }
@@ -1554,7 +1553,6 @@ private:
         hud_locked_width_ = 0.0f;
         applied_refresh_hz_ = 0;
         CloseRemoteKeyboard(false);
-        has_direct_touch_interaction_ = false;
         last_direct_touch_norm_y_ = 0.5f;
         last_handled_focus_seq_ = 0;
         dismissed_focus_seq_ = 0;
@@ -1768,7 +1766,7 @@ private:
 
         if (touch_router_.Mode() == streaming::TrackpadMode::Off && !menu_open_ && !stream_suspended_) {
             if (host_text_state_.active &&
-                (host_text_state_.user_triggered || has_direct_touch_interaction_) &&
+                host_text_state_.user_triggered &&
                 host_text_state_.focus_seq != last_handled_focus_seq_ &&
                 host_text_state_.focus_seq != dismissed_focus_seq_) {
                 last_handled_focus_seq_ = host_text_state_.focus_seq;
@@ -2736,7 +2734,6 @@ private:
     bool remote_kb_open_ = false;
     bool remote_kb_manual_ = false;
     std::string remote_kb_shadow_;
-    bool has_direct_touch_interaction_ = false;
     float last_direct_touch_norm_y_ = 0.5f;
     std::uint16_t last_handled_focus_seq_ = 0;
     std::uint16_t dismissed_focus_seq_ = 0;

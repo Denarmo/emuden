@@ -43,6 +43,16 @@ struct UiaFocusProps {
 };
 
 bool IsEditableTextFocus(const UiaFocusProps& props);
+bool PointInScreenRectWithMargin(int x, int y, const ScreenRect& rect, int margin_px = 12);
+bool TouchHitsEditableArea(int tap_x,
+                           int tap_y,
+                           bool have_elem_rect,
+                           const ScreenRect& elem_rect,
+                           bool has_uia_caret_rect,
+                           const ScreenRect& uia_caret_rect,
+                           bool has_win32_caret_rect,
+                           const ScreenRect& win32_caret_rect,
+                           int margin_px = 12);
 std::pair<int, int> MapNormalizedToScreen(float norm_x, float norm_y, const ScreenRect& monitor);
 NormalizedRect NormalizeScreenRectToMonitor(const ScreenRect& rect,
                                             const ScreenRect& monitor,

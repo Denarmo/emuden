@@ -565,6 +565,7 @@ struct VideoCapturePipeline::Impl {
     }
 
     Status InitD3dAndDuplication() {
+        (void)SyncCaptureThreadToInputDesktop();
         ComPtr<IDXGIFactory1> factory;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
             return Status::Fail("CreateDXGIFactory1 failed.");
@@ -1080,6 +1081,144 @@ struct VideoCapturePipeline::Impl {
         }
         return wr.left <= output_rect.left && wr.top <= output_rect.top &&
                wr.right >= output_rect.right && wr.bottom >= output_rect.bottom;
+    }
+
+    static bool QueryDesktopName(HDESK desk, wchar_t* out, std::size_t cap) {
+        if (!desk || !out || cap == 0) {
+            return false;
+        }
+        out[0] = L'\0';
+        DWORD len = 0;
+        return GetUserObjectInformationW(desk, UOI_NAME, out,
+                                         static_cast<DWORD>(cap * sizeof(wchar_t)), &len) != FALSE;
+    }
+
+    static bool IsThreadDesktopDifferentFromInputDesktop() {
+        HDESK input_desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!input_desk) {
+            return false;
+        }
+        wchar_t input_name[64]{};
+        wchar_t thread_name[64]{};
+        const bool ok_in = QueryDesktopName(input_desk, input_name, std::size(input_name));
+        CloseDesktop(input_desk);
+        if (!ok_in) {
+            return false;
+        }
+        const bool ok_th = QueryDesktopName(GetThreadDesktop(GetCurrentThreadId()), thread_name,
+                                            std::size(thread_name));
+        if (!ok_th) {
+            return true;
+        }
+        return _wcsicmp(input_name, thread_name) != 0;
+    }
+
+    static bool SyncCaptureThreadToInputDesktop() {
+        HDESK desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+        if (!desk) {
+            desk = OpenInputDesktop(0, FALSE,
+                                    DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+                                        DESKTOP_SWITCHDESKTOP | DESKTOP_CREATEWINDOW |
+                                        DESKTOP_ENUMERATE);
+        }
+        if (!desk) {
+            desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        }
+        if (!desk) {
+            return false;
+        }
+        const BOOL ok = SetThreadDesktop(desk);
+        CloseDesktop(desk);
+        return ok != FALSE;
+    }
+
+    bool RefreshTargetOutput() {
+        if (!d3d_dev) {
+            return false;
+        }
+        ComPtr<IDXGIDevice> dxgi_dev;
+        ComPtr<IDXGIAdapter> adapter;
+        if (FAILED(d3d_dev.As(&dxgi_dev)) || !dxgi_dev ||
+            FAILED(dxgi_dev->GetAdapter(&adapter)) || !adapter) {
+            return false;
+        }
+        std::string want_gdi;
+        {
+            std::lock_guard lock(stats_mutex);
+            want_gdi = ToLower(stats.capture_gdi);
+        }
+        if (want_gdi.empty()) {
+            want_gdi = ToLower(params.target_gdi_device);
+        }
+
+        ComPtr<IDXGIOutput> first_out;
+        ComPtr<IDXGIOutput> matched_out;
+        for (UINT o = 0;; ++o) {
+            ComPtr<IDXGIOutput> out;
+            if (adapter->EnumOutputs(o, &out) == DXGI_ERROR_NOT_FOUND) {
+                break;
+            }
+            if (!first_out) {
+                first_out = out;
+            }
+            if (!want_gdi.empty()) {
+                DXGI_OUTPUT_DESC od{};
+                if (SUCCEEDED(out->GetDesc(&od)) && ToLower(WideToUtf8(od.DeviceName)) == want_gdi) {
+                    matched_out = out;
+                    break;
+                }
+            }
+        }
+        ComPtr<IDXGIOutput> chosen = matched_out ? matched_out : first_out;
+        if (!chosen) {
+            return false;
+        }
+        ComPtr<IDXGIOutput1> out1;
+        if (FAILED(chosen.As(&out1)) || !out1) {
+            return false;
+        }
+        target_output = out1;
+        return true;
+    }
+
+    bool TryRecreateDuplication(int& consecutive_failures) {
+        (void)SyncCaptureThreadToInputDesktop();
+        if (!target_output) {
+            if (!RefreshTargetOutput()) {
+                ++consecutive_failures;
+                return false;
+            }
+        }
+        HRESULT hr = target_output->DuplicateOutput(d3d_dev.Get(), &duplication);
+        if (FAILED(hr)) {
+            ++consecutive_failures;
+            if (consecutive_failures >= 6 && (consecutive_failures % 6) == 0) {
+                if (RefreshTargetOutput()) {
+                    hr = target_output->DuplicateOutput(d3d_dev.Get(), &duplication);
+                }
+            }
+            if (FAILED(hr)) {
+                duplication.Reset();
+                return false;
+            }
+        }
+        consecutive_failures = 0;
+        DXGI_OUTPUT_DESC od{};
+        if (SUCCEEDED(target_output->GetDesc(&od))) {
+            output_desktop_rect = od.DesktopCoordinates;
+        }
+        DXGI_OUTDUPL_DESC new_dd{};
+        duplication->GetDesc(&new_dd);
+        const UINT new_w = std::max<UINT>(1, new_dd.ModeDesc.Width);
+        const UINT new_h = std::max<UINT>(1, new_dd.ModeDesc.Height);
+        const DXGI_FORMAT new_fmt =
+            new_dd.ModeDesc.Format != DXGI_FORMAT_UNKNOWN ? new_dd.ModeDesc.Format : src_format;
+        if (new_w != src_width || new_h != src_height || new_fmt != src_format) {
+            (void)CreateCaptureSurfaces(new_w, new_h, new_fmt);
+        }
+        force_idr_burst.store(2);
+        idr_requested.store(true);
+        return true;
     }
 
     static bool IsCaptureInputDesktopNonDefault() {
@@ -2386,13 +2525,31 @@ struct VideoCapturePipeline::Impl {
             return false;
         };
 
+        int dupl_recreate_failures = 0;
+        std::uint64_t last_desk_check_ms = 0;
+        auto reset_duplication_state = [&] {
+            has_desktop_frame = false;
+            has_converted_frame = false;
+            deferred_fresh_frame = false;
+            in_flight_full_last = false;
+            has_dxgi_pointer = false;
+            dxgi_has_shape = false;
+            dxgi_shape_has_opaque = false;
+            dxgi_pointer_visible = false;
+            last_win32_cursor = nullptr;
+            last_cursor_from_dxgi = false;
+            cursor_w = 0;
+            cursor_h = 0;
+            has_probe_cache = false;
+            duplication.Reset();
+        };
+
         while (!stop.load()) {
             if (!duplication) {
-                if (FAILED(target_output->DuplicateOutput(d3d_dev.Get(), &duplication))) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                if (!TryRecreateDuplication(dupl_recreate_failures)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
                     continue;
                 }
-                idr_requested.store(true);
             }
             ComPtr<IDXGIResource> res;
             DXGI_OUTDUPL_FRAME_INFO fi{};
@@ -2410,38 +2567,24 @@ struct VideoCapturePipeline::Impl {
             const HRESULT acr = duplication->AcquireNextFrame(acq_ms, &fi, &res);
             const auto acq_done = std::chrono::steady_clock::now();
             if (acr == DXGI_ERROR_ACCESS_LOST) {
-                has_desktop_frame = false;
-                has_converted_frame = false;
-                deferred_fresh_frame = false;
-                in_flight_full_last = false;
-                has_dxgi_pointer = false;
-                dxgi_has_shape = false;
-                dxgi_shape_has_opaque = false;
-                dxgi_pointer_visible = false;
-                last_win32_cursor = nullptr;
-                last_cursor_from_dxgi = false;
-                cursor_w = 0;
-                cursor_h = 0;
-                duplication.Reset();
-                if (FAILED(target_output->DuplicateOutput(d3d_dev.Get(), &duplication))) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                } else {
-                    DXGI_OUTPUT_DESC od{};
-                    if (SUCCEEDED(target_output->GetDesc(&od))) {
-                        output_desktop_rect = od.DesktopCoordinates;
-                    }
-                    DXGI_OUTDUPL_DESC new_dd{};
-                    duplication->GetDesc(&new_dd);
-                    const UINT new_w = std::max<UINT>(1, new_dd.ModeDesc.Width);
-                    const UINT new_h = std::max<UINT>(1, new_dd.ModeDesc.Height);
-                    const DXGI_FORMAT new_fmt =
-                        new_dd.ModeDesc.Format != DXGI_FORMAT_UNKNOWN ? new_dd.ModeDesc.Format : src_format;
-                    if (new_w != src_width || new_h != src_height || new_fmt != src_format) {
-                        (void)CreateCaptureSurfaces(new_w, new_h, new_fmt);
+                reset_duplication_state();
+                if (!TryRecreateDuplication(dupl_recreate_failures)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                }
+                continue;
+            }
+            if (FAILED(acr)) {
+                const std::uint64_t now_desk_ms = NowSteadyMs();
+                if (now_desk_ms < last_desk_check_ms || (now_desk_ms - last_desk_check_ms) >= 100ULL) {
+                    last_desk_check_ms = now_desk_ms;
+                    if (IsThreadDesktopDifferentFromInputDesktop()) {
+                        reset_duplication_state();
+                        if (!TryRecreateDuplication(dupl_recreate_failures)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                        }
+                        continue;
                     }
                 }
-                idr_requested.store(true);
-                continue;
             }
             bool desktop_dirty = false;
             bool dxgi_mouse = false;
