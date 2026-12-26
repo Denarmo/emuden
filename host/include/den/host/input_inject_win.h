@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "den/host/video_capture_win.h"
 #include "den/streaming/moonlight_protocol.h"
@@ -41,6 +42,19 @@ struct UiaFocusProps {
     std::string class_name;
     std::string aria_role;
 };
+
+struct SynthesizedKeyEvent {
+    std::uint16_t vk = 0;
+    std::uint16_t scan = 0;
+    bool key_up = false;
+    bool unicode = false;
+};
+
+void AppendSynthesizedKeyEventsForChar(wchar_t ch,
+                                       short vk_scan_result,
+                                       std::uint16_t key_scan,
+                                       std::uint16_t shift_scan,
+                                       std::vector<SynthesizedKeyEvent>& out);
 
 bool IsEditableTextFocus(const UiaFocusProps& props);
 bool PointInScreenRectWithMargin(int x, int y, const ScreenRect& rect, int margin_px = 12);
@@ -92,6 +106,9 @@ public:
 
     /// Returns the most recent cursor state sampled on the active input desktop (including UAC).
     ObservedCursorSnapshot LatestObservedCursor() const;
+
+    /// Syncs to the active input desktop and nudges DWM on secure desktops (e.g. lock/PIN screen).
+    void WakeActiveDesktop();
 
     bool HasViGEm() const;
 

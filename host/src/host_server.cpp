@@ -662,6 +662,8 @@ struct HostServer::Impl {
             const DisplayResolution vd_res = ResolveVirtualDisplaySize(sess->width, sess->height);
             if (auto vd = vdisplay->IsolateVirtualDisplay(vd_res.width, vd_res.height, sess->fps)) {
                 capture_gdi = vd->virtual_gdi_name;
+            } else {
+                log::Warn("host", "Virtual display isolation unavailable on current desktop; capturing primary display.");
             }
         }
 
@@ -777,6 +779,8 @@ struct HostServer::Impl {
             }
         }
         sess->input->Initialize();
+        SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        sess->input->WakeActiveDesktop();
 
         if (!sess->video) {
             sess->video = std::make_unique<VideoCapturePipeline>();

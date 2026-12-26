@@ -134,6 +134,7 @@ bool RectsDifferSignificantly(const streaming::TextInputFocusEvent& a,
 }
 
 bool IsActiveInputDesktopNonDefault();
+void EnsureThreadOnActiveInputDesktop(bool force = false);
 
 bool TapWindowMatchesForeground(int tap_x, int tap_y, HWND fg_hwnd) {
     if (!fg_hwnd) {
@@ -445,6 +446,7 @@ private:
                     }
                 }
 
+                EnsureThreadOnActiveInputDesktop(false);
                 const ScreenRect monitor = get_monitor_ ? get_monitor_() : ScreenRect{};
                 streaming::TextInputFocusEvent cur{};
                 cur.focus_seq = focus_seq;
@@ -457,7 +459,7 @@ private:
                     GetWindowThreadProcessId(fg_hwnd, &fg_pid);
                 }
 
-                if (!IsActiveInputDesktopNonDefault()) {
+                {
                     const bool allow_match =
                         !user_triggered || TapWindowMatchesForeground(tap_x, tap_y, fg_hwnd);
 
@@ -628,9 +630,6 @@ private:
                         last_active_pid = 0;
                         has_last_active_point = false;
                     }
-                } else {
-                    last_active_pid = 0;
-                    has_last_active_point = false;
                 }
 
                 if (user_triggered && !cur.active && last_emitted.active && !is_final_tap_step) {
@@ -769,7 +768,7 @@ std::uint64_t NowInputSteadyMs() {
             .count());
 }
 
-void EnsureThreadOnActiveInputDesktop(bool force = false) {
+void EnsureThreadOnActiveInputDesktop(bool force) {
     thread_local std::uint64_t tls_last_sync_ms = 0;
     thread_local wchar_t tls_desktop_name[64]{};
 
@@ -1144,36 +1143,54 @@ struct WinInputInjector::Impl {
         std::wstring wide(static_cast<std::size_t>(wlen), L'\0');
         MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(p),
                             static_cast<int>(rem), wide.data(), wlen);
-        std::vector<INPUT> inputs;
-        inputs.reserve(wide.size() * 2u);
-        for (wchar_t ch : wide) {
-            if (ch == L'\r') {
-                continue;
-            }
-            if (ch == L'\n') {
-                INPUT down{};
-                down.type = INPUT_KEYBOARD;
-                down.ki.wVk = VK_RETURN;
-                down.ki.wScan = static_cast<WORD>(MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC));
-                INPUT up = down;
-                up.ki.dwFlags = KEYEVENTF_KEYUP;
-                inputs.push_back(down);
-                inputs.push_back(up);
-            } else {
-                INPUT down{};
-                down.type = INPUT_KEYBOARD;
-                down.ki.wScan = static_cast<WORD>(ch);
-                down.ki.dwFlags = KEYEVENTF_UNICODE;
-                INPUT up = down;
-                up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
-                inputs.push_back(down);
-                inputs.push_back(up);
-            }
+
+        EnsureThreadOnActiveInputDesktop(false);
+        HWND fg = GetForegroundWindow();
+        DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        HKL hkl = fg_tid ? GetKeyboardLayout(fg_tid) : GetKeyboardLayout(0);
+        if (!hkl) {
+            hkl = GetKeyboardLayout(0);
         }
-        if (inputs.empty()) {
+        const auto shift_scan =
+            static_cast<std::uint16_t>(MapVirtualKeyExW(VK_SHIFT, MAPVK_VK_TO_VSC, hkl));
+        const auto return_scan =
+            static_cast<std::uint16_t>(MapVirtualKeyExW(VK_RETURN, MAPVK_VK_TO_VSC, hkl));
+
+        std::vector<SynthesizedKeyEvent> events;
+        events.reserve(wide.size() * 4u);
+        for (wchar_t ch : wide) {
+            short vk_scan = -1;
+            std::uint16_t key_scan = 0;
+            if (ch == L'\n') {
+                key_scan = return_scan;
+            } else if (ch >= 0x20 && ch <= 0x7E) {
+                vk_scan = VkKeyScanExW(ch, hkl);
+                if (vk_scan != -1) {
+                    key_scan = static_cast<std::uint16_t>(
+                        MapVirtualKeyExW(LOBYTE(vk_scan), MAPVK_VK_TO_VSC, hkl));
+                }
+            }
+            AppendSynthesizedKeyEventsForChar(ch, vk_scan, key_scan, shift_scan, events);
+        }
+        if (events.empty()) {
             return;
         }
-        EnsureThreadOnActiveInputDesktop(false);
+
+        std::vector<INPUT> inputs;
+        inputs.reserve(events.size());
+        for (const SynthesizedKeyEvent& ev : events) {
+            INPUT in{};
+            in.type = INPUT_KEYBOARD;
+            if (ev.unicode) {
+                in.ki.wScan = ev.scan;
+                in.ki.dwFlags = KEYEVENTF_UNICODE | (ev.key_up ? KEYEVENTF_KEYUP : 0);
+            } else {
+                in.ki.wVk = ev.vk;
+                in.ki.wScan = ev.scan;
+                in.ki.dwFlags = ev.key_up ? KEYEVENTF_KEYUP : 0;
+            }
+            inputs.push_back(in);
+        }
         if (SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) == 0) {
             EnsureThreadOnActiveInputDesktop(true);
             (void)SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
@@ -1398,6 +1415,39 @@ struct WinInputInjector::Impl {
     }
 };
 
+void AppendSynthesizedKeyEventsForChar(wchar_t ch,
+                                       short vk_scan_result,
+                                       std::uint16_t key_scan,
+                                       std::uint16_t shift_scan,
+                                       std::vector<SynthesizedKeyEvent>& out) {
+    if (ch == L'\r') {
+        return;
+    }
+    if (ch == L'\n') {
+        out.push_back({VK_RETURN, key_scan, false, false});
+        out.push_back({VK_RETURN, key_scan, true, false});
+        return;
+    }
+    if (ch >= 0x20 && ch <= 0x7E && vk_scan_result != -1) {
+        const auto vk = static_cast<std::uint16_t>(vk_scan_result & 0xFF);
+        const auto mods = static_cast<unsigned>((vk_scan_result >> 8) & 0xFF);
+        if (vk != 0 && (mods & ~1u) == 0) {
+            const bool need_shift = (mods & 1u) != 0;
+            if (need_shift) {
+                out.push_back({VK_SHIFT, shift_scan, false, false});
+            }
+            out.push_back({vk, key_scan, false, false});
+            out.push_back({vk, key_scan, true, false});
+            if (need_shift) {
+                out.push_back({VK_SHIFT, shift_scan, true, false});
+            }
+            return;
+        }
+    }
+    out.push_back({0, static_cast<std::uint16_t>(ch), false, true});
+    out.push_back({0, static_cast<std::uint16_t>(ch), true, true});
+}
+
 bool IsEditableTextFocus(const UiaFocusProps& props) {
     if (!props.is_enabled) {
         return false;
@@ -1578,6 +1628,16 @@ ObservedCursorSnapshot WinInputInjector::LatestObservedCursor() const {
     }
     std::lock_guard lock(impl_->cursor_mu);
     return impl_->observed_cursor;
+}
+
+void WinInputInjector::WakeActiveDesktop() {
+    EnsureThreadOnActiveInputDesktop(true);
+    if (IsActiveInputDesktopNonDefault()) {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = MOUSEEVENTF_MOVE;
+        SendInputReliable(in);
+    }
 }
 
 bool WinInputInjector::HasViGEm() const {

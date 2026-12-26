@@ -4,6 +4,7 @@
 #pragma once
 
 #include <filesystem>
+#include <span>
 #include <string>
 
 #include "den/base/result.h"
@@ -15,6 +16,10 @@ inline constexpr const wchar_t* kHostServiceDisplayName = L"EmuDEN PC Streaming 
 
 /// Default per-user data folder (`%APPDATA%\EmuDEN`).
 std::filesystem::path DefaultUserDataDir();
+
+/// Picks the best existing EmuDEN user-data directory from candidate paths (preferring one
+/// with `host/paired_clients.json`, then most recently modified `host/host_config.json`).
+std::filesystem::path SelectBestHostDataDir(std::span<const std::filesystem::path> candidates);
 
 /// Runs as the SCM Windows Service supervisor (Session 0 -> interactive session worker).
 int RunServiceSupervisor();

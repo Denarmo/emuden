@@ -36,6 +36,7 @@
 #include "den/host/host_server.h"
 #include "den/host/input_inject_win.h"
 #include "den/host/parent_lan_bridge_win.h"
+#include "den/host/service_win.h"
 #include "den/host/tls_server_win.h"
 #include "den/host/video_capture_win.h"
 #include "den/host/virtual_display_win.h"
@@ -223,6 +224,86 @@ TEST_CASE("Direct touch keyboard hit-testing rejects off-target taps and app swi
     CHECK(TouchHitsEditableArea(638, 515, false, {}, false, {}, true, caret_rect, 12));
     CHECK_FALSE(TouchHitsEditableArea(900, 515, false, {}, true, caret_rect, false, {}, 12));
     CHECK_FALSE(TouchHitsEditableArea(625, 515, false, {}, false, {}, false, {}, 12));
+}
+
+TEST_CASE("SelectBestHostDataDir prefers paired host data directory") {
+    const auto root = std::filesystem::temp_directory_path() / "emuden_host_dir_pick_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+
+    const auto empty_dir = root / "empty";
+    const auto cfg_only = root / "cfg_only";
+    const auto paired_dir = root / "paired";
+    std::filesystem::create_directories(empty_dir, ec);
+    std::filesystem::create_directories(HostDir(cfg_only), ec);
+    std::filesystem::create_directories(HostDir(paired_dir), ec);
+
+    CHECK(WriteFileAtomic(HostDir(cfg_only) / "host_config.json", "{}\n"));
+    CHECK(WriteFileAtomic(HostDir(paired_dir) / "paired_clients.json", "[]\n"));
+
+    std::vector<std::filesystem::path> none = {empty_dir};
+    CHECK(SelectBestHostDataDir(none).empty());
+
+    std::vector<std::filesystem::path> only_cfg = {empty_dir, cfg_only};
+    CHECK(SelectBestHostDataDir(only_cfg) == cfg_only);
+
+    std::vector<std::filesystem::path> all = {empty_dir, cfg_only, paired_dir};
+    CHECK(SelectBestHostDataDir(all) == paired_dir);
+
+    std::filesystem::remove_all(root, ec);
+}
+
+TEST_CASE("AppendSynthesizedKeyEventsForChar emits real virtual keys for PIN/ASCII") {
+    std::vector<SynthesizedKeyEvent> out;
+
+    // PIN digit '5' -> VK 0x35 down/up without Shift.
+    AppendSynthesizedKeyEventsForChar(L'5', 0x0035, 0x06, 0x2A, out);
+    REQUIRE(out.size() == 2);
+    CHECK_FALSE(out[0].unicode);
+    CHECK(out[0].vk == 0x35);
+    CHECK(out[0].scan == 0x06);
+    CHECK_FALSE(out[0].key_up);
+    CHECK(out[1].vk == 0x35);
+    CHECK(out[1].key_up);
+
+    // Uppercase 'A' -> Shift down, 'A' down/up, Shift up.
+    out.clear();
+    AppendSynthesizedKeyEventsForChar(L'A', 0x0141, 0x1E, 0x2A, out);
+    REQUIRE(out.size() == 4);
+    CHECK(out[0].vk == VK_SHIFT);
+    CHECK_FALSE(out[0].key_up);
+    CHECK(out[1].vk == 0x41);
+    CHECK_FALSE(out[1].key_up);
+    CHECK(out[2].vk == 0x41);
+    CHECK(out[2].key_up);
+    CHECK(out[3].vk == VK_SHIFT);
+    CHECK(out[3].key_up);
+
+    // Newline -> VK_RETURN down/up.
+    out.clear();
+    AppendSynthesizedKeyEventsForChar(L'\n', -1, 0x1C, 0x2A, out);
+    REQUIRE(out.size() == 2);
+    CHECK_FALSE(out[0].unicode);
+    CHECK(out[0].vk == VK_RETURN);
+    CHECK(out[1].key_up);
+
+    // AltGr and non-ASCII -> KEYEVENTF_UNICODE fallback.
+    out.clear();
+    AppendSynthesizedKeyEventsForChar(L'@', 0x0632, 0x03, 0x2A, out);
+    REQUIRE(out.size() == 2);
+    CHECK(out[0].unicode);
+    CHECK(out[0].scan == static_cast<std::uint16_t>(L'@'));
+
+    out.clear();
+    AppendSynthesizedKeyEventsForChar(L'\u00F1', -1, 0, 0x2A, out);
+    REQUIRE(out.size() == 2);
+    CHECK(out[0].unicode);
+    CHECK(out[0].scan == 0x00F1u);
+
+    // CR ignored.
+    out.clear();
+    AppendSynthesizedKeyEventsForChar(L'\r', -1, 0, 0x2A, out);
+    CHECK(out.empty());
 }
 #endif
 

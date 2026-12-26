@@ -12,10 +12,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <format>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "den/base/files.h"
 #include "den/base/json.h"
@@ -62,6 +64,115 @@ std::filesystem::path ResolveRoamingAppData(HANDLE token) {
         return p;
     }
     return {};
+}
+
+std::filesystem::path ProgramDataRootDir() {
+    PWSTR raw = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramData, 0, nullptr, &raw)) && raw) {
+        std::filesystem::path p = std::filesystem::path(raw) / "EmuDEN";
+        CoTaskMemFree(raw);
+        return p;
+    }
+    return std::filesystem::path("C:\\ProgramData\\EmuDEN");
+}
+
+std::filesystem::path HostDataDirPointerPath() {
+    return ProgramDataRootDir() / "host_data_dir.txt";
+}
+
+bool HasHostStateFiles(const std::filesystem::path& data_dir) {
+    if (data_dir.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::is_regular_file(HostDir(data_dir) / "paired_clients.json", ec) ||
+           std::filesystem::is_regular_file(HostDir(data_dir) / "host_config.json", ec);
+}
+
+bool SameDataDirPath(const std::filesystem::path& a, const std::filesystem::path& b) {
+    if (a.empty() || b.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (std::filesystem::equivalent(a, b, ec) && !ec) {
+        return true;
+    }
+    return ToLower(PathToUtf8(a.lexically_normal())) == ToLower(PathToUtf8(b.lexically_normal()));
+}
+
+void PersistLastKnownUserDataDir(const std::filesystem::path& data_dir) {
+    if (data_dir.empty()) {
+        return;
+    }
+    const std::string want = PathToUtf8(data_dir.lexically_normal());
+    if (want.empty()) {
+        return;
+    }
+    const std::filesystem::path pointer = HostDataDirPointerPath();
+    if (const auto existing = ReadTextFile(pointer)) {
+        if (Trim(*existing) == want) {
+            return;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(pointer.parent_path(), ec);
+    (void)WriteFileAtomic(pointer, want + "\n");
+}
+
+std::filesystem::path ResolvePreLogonDataDir() {
+    const std::filesystem::path pointer = HostDataDirPointerPath();
+    if (const auto text = ReadTextFile(pointer)) {
+        const std::string saved = Trim(*text);
+        if (!saved.empty()) {
+            const std::filesystem::path p = PathFromUtf8(saved);
+            if (HasHostStateFiles(p)) {
+                return p;
+            }
+        }
+    }
+
+    std::vector<std::filesystem::path> candidates;
+    HKEY prof_root = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList",
+                      0, KEY_READ, &prof_root) == ERROR_SUCCESS && prof_root) {
+        for (DWORD idx = 0;; ++idx) {
+            wchar_t subkey_name[256]{};
+            DWORD subkey_len = static_cast<DWORD>(std::size(subkey_name));
+            const LONG rc = RegEnumKeyExW(prof_root, idx, subkey_name, &subkey_len,
+                                          nullptr, nullptr, nullptr, nullptr);
+            if (rc != ERROR_SUCCESS) {
+                break;
+            }
+            if (_wcsnicmp(subkey_name, L"S-1-5-21-", 9) != 0) {
+                continue;
+            }
+            HKEY sub = nullptr;
+            if (RegOpenKeyExW(prof_root, subkey_name, 0, KEY_READ, &sub) != ERROR_SUCCESS || !sub) {
+                continue;
+            }
+            wchar_t raw_path[1024]{};
+            DWORD type = 0;
+            DWORD bytes = sizeof(raw_path);
+            if (RegQueryValueExW(sub, L"ProfileImagePath", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(raw_path), &bytes) == ERROR_SUCCESS &&
+                (type == REG_SZ || type == REG_EXPAND_SZ)) {
+                wchar_t expanded[1024]{};
+                const DWORD n = ExpandEnvironmentStringsW(raw_path, expanded,
+                                                          static_cast<DWORD>(std::size(expanded)));
+                const wchar_t* final_path = (n > 0 && n < std::size(expanded)) ? expanded : raw_path;
+                candidates.push_back(std::filesystem::path(final_path) / "AppData" / "Roaming" / "EmuDEN");
+            }
+            RegCloseKey(sub);
+        }
+        RegCloseKey(prof_root);
+    }
+
+    if (const std::filesystem::path best = SelectBestHostDataDir(candidates); !best.empty()) {
+        PersistLastKnownUserDataDir(best);
+        return best;
+    }
+    return ProgramDataRootDir();
 }
 
 bool IsProcessElevated() {
@@ -350,6 +461,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 
     HANDLE worker_proc = nullptr;
     DWORD worker_session = 0xFFFFFFFFu;
+    std::filesystem::path worker_data_dir;
 
     auto stop_worker = [&] {
         if (!worker_proc) {
@@ -365,20 +477,28 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
         CloseHandle(worker_proc);
         worker_proc = nullptr;
         worker_session = 0xFFFFFFFFu;
+        worker_data_dir.clear();
     };
 
     auto spawn_worker_in_active_session = [&] {
         const DWORD sid = WTSGetActiveConsoleSessionId();
-        if (sid == 0xFFFFFFFFu) {
+        if (sid == 0xFFFFFFFFu || sid == 0u) {
             return;
         }
         HANDLE user_tok = nullptr;
-        if (!WTSQueryUserToken(sid, &user_tok)) {
-            return;
+        const bool have_user_tok = WTSQueryUserToken(sid, &user_tok) && user_tok != nullptr;
+
+        std::filesystem::path data_dir;
+        if (have_user_tok) {
+            const std::filesystem::path appdata = ResolveRoamingAppData(user_tok);
+            data_dir = appdata.empty() ? ResolvePreLogonDataDir() : (appdata / "EmuDEN");
+            if (!appdata.empty()) {
+                PersistLastKnownUserDataDir(data_dir);
+            }
+        } else {
+            data_dir = ResolvePreLogonDataDir();
         }
 
-        const std::filesystem::path appdata = ResolveRoamingAppData(user_tok);
-        const std::filesystem::path data_dir = appdata.empty() ? std::filesystem::path{} : (appdata / "EmuDEN");
         std::wstring cmd = std::format(L"\"{}\" --worker", exe_path.wstring());
         if (!data_dir.empty()) {
             cmd += std::format(L" --user-data \"{}\"", data_dir.wstring());
@@ -387,6 +507,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
         TOKEN_LINKED_TOKEN linked{};
         DWORD linked_len = 0;
         const bool has_linked =
+            have_user_tok &&
             GetTokenInformation(user_tok, TokenLinkedToken, &linked, sizeof(linked), &linked_len) &&
             linked.LinkedToken != nullptr;
 
@@ -422,6 +543,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
                 CloseHandle(pi.hThread);
                 worker_proc = pi.hProcess;
                 worker_session = sid;
+                worker_data_dir = data_dir;
             }
             if (env) {
                 DestroyEnvironmentBlock(env);
@@ -430,7 +552,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
             return ok != FALSE;
         };
 
-        auto try_launch_system = [&](bool try_uiaccess) -> bool {
+        auto try_launch_system = [&](bool try_uiaccess, const wchar_t* desktop_name) -> bool {
             HANDLE self_tok = nullptr;
             if (!OpenProcessToken(GetCurrentProcess(),
                                   TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY |
@@ -465,7 +587,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
             CreateEnvironmentBlock(&env, primary_tok, FALSE);
             STARTUPINFOW si{};
             si.cb = sizeof(si);
-            si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+            si.lpDesktop = const_cast<LPWSTR>(desktop_name);
             si.dwFlags = STARTF_USESHOWWINDOW;
             si.wShowWindow = SW_HIDE;
             PROCESS_INFORMATION pi{};
@@ -478,6 +600,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
                 CloseHandle(pi.hThread);
                 worker_proc = pi.hProcess;
                 worker_session = sid;
+                worker_data_dir = data_dir;
             }
             if (env) {
                 DestroyEnvironmentBlock(env);
@@ -487,40 +610,68 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
         };
 
         // Prefer LocalSystem in the active console session (+UIAccess if allowed) so desktop
-        // duplication and SendInput can capture and interact with UAC prompts on WinSta0\Winlogon.
-        // Fall back to the user's elevated linked token, then the unelevated user token.
-        bool launched = try_launch_system(true);
-        if (!launched) {
-            launched = try_launch_system(false);
-        }
-        if (!launched && has_linked) {
-            launched = try_launch(linked.LinkedToken, true);
-            if (!launched) {
-                launched = try_launch(linked.LinkedToken, false);
+        // duplication and SendInput work on WinSta0\Winlogon both before login (PIN screen) and
+        // on UAC prompts after login.
+        bool launched = false;
+        if (!have_user_tok) {
+            launched = try_launch_system(true, L"winsta0\\winlogon");
+            if (!launched) launched = try_launch_system(false, L"winsta0\\winlogon");
+            if (!launched) launched = try_launch_system(true, L"winsta0\\default");
+            if (!launched) launched = try_launch_system(false, L"winsta0\\default");
+        } else {
+            launched = try_launch_system(true, L"winsta0\\default");
+            if (!launched) launched = try_launch_system(false, L"winsta0\\default");
+            if (!launched) launched = try_launch_system(true, L"winsta0\\winlogon");
+            if (!launched) launched = try_launch_system(false, L"winsta0\\winlogon");
+            if (!launched && has_linked) {
+                launched = try_launch(linked.LinkedToken, true);
+                if (!launched) {
+                    launched = try_launch(linked.LinkedToken, false);
+                }
             }
-        }
-        if (!launched) {
-            (void)try_launch(user_tok, false);
+            if (!launched) {
+                (void)try_launch(user_tok, false);
+            }
         }
 
         if (has_linked) {
             CloseHandle(linked.LinkedToken);
         }
-        CloseHandle(user_tok);
+        if (user_tok) {
+            CloseHandle(user_tok);
+        }
     };
 
     for (;;) {
         HANDLE wait_handles[2] = {g_svc_stop_event, g_svc_session_event};
         const DWORD wait_count = g_svc_session_event ? 2u : 1u;
-        const DWORD w = WaitForMultipleObjects(wait_count, wait_handles, FALSE, 1500);
+        const DWORD poll_ms = worker_proc ? 1500u : 500u;
+        const DWORD w = WaitForMultipleObjects(wait_count, wait_handles, FALSE, poll_ms);
         if (w == WAIT_OBJECT_0) {
             break;
         }
         const DWORD active_sid = WTSGetActiveConsoleSessionId();
         if (worker_proc) {
             const DWORD st = WaitForSingleObject(worker_proc, 0);
-            if (st == WAIT_OBJECT_0 || (active_sid != 0xFFFFFFFFu && active_sid != worker_session)) {
+            if (st == WAIT_OBJECT_0 ||
+                (active_sid != 0xFFFFFFFFu && active_sid != 0u && active_sid != worker_session)) {
                 stop_worker();
+            } else if (active_sid == worker_session) {
+                HANDLE cur_tok = nullptr;
+                if (WTSQueryUserToken(active_sid, &cur_tok) && cur_tok) {
+                    const std::filesystem::path appdata = ResolveRoamingAppData(cur_tok);
+                    CloseHandle(cur_tok);
+                    if (!appdata.empty()) {
+                        const std::filesystem::path cur_dir = appdata / "EmuDEN";
+                        PersistLastKnownUserDataDir(cur_dir);
+                        // Keep the running worker alive when the same user logs in from the PIN screen
+                        // so any active stream transitions smoothly onto the desktop. Restart only if a
+                        // different user profile signed in (or worker started on the ProgramData fallback).
+                        if (!worker_data_dir.empty() && !SameDataDirPath(cur_dir, worker_data_dir)) {
+                            stop_worker();
+                        }
+                    }
+                }
             }
         }
         if (!worker_proc) {
@@ -555,6 +706,35 @@ std::uint16_t ReadLocalHttpPortFromStatus(const std::filesystem::path& user_data
 }
 
 } // namespace
+
+std::filesystem::path SelectBestHostDataDir(std::span<const std::filesystem::path> candidates) {
+    std::filesystem::path best;
+    int best_score = 0;
+    std::filesystem::file_time_type best_time = std::filesystem::file_time_type::min();
+    for (const auto& dir : candidates) {
+        if (dir.empty()) {
+            continue;
+        }
+        std::error_code ec;
+        const std::filesystem::path paired = HostDir(dir) / "paired_clients.json";
+        const std::filesystem::path cfg = HostDir(dir) / "host_config.json";
+        const bool has_paired = std::filesystem::is_regular_file(paired, ec);
+        ec.clear();
+        const bool has_cfg = std::filesystem::is_regular_file(cfg, ec);
+        const int score = (has_paired ? 100 : 0) + (has_cfg ? 10 : 0);
+        if (score == 0) {
+            continue;
+        }
+        ec.clear();
+        const auto mtime = std::filesystem::last_write_time(has_paired ? paired : cfg, ec);
+        if (best.empty() || score > best_score || (score == best_score && !ec && mtime > best_time)) {
+            best = dir;
+            best_score = score;
+            best_time = ec ? std::filesystem::file_time_type::min() : mtime;
+        }
+    }
+    return best;
+}
 
 std::filesystem::path DefaultUserDataDir() {
     if (const auto appdata = ResolveRoamingAppData(nullptr); !appdata.empty()) {
@@ -636,6 +816,9 @@ Status InstallAndStartHostService(const std::filesystem::path& exe_path,
     }
 
     if (IsProcessElevated()) {
+        if (!user_data_dir.empty()) {
+            PersistLastKnownUserDataDir(user_data_dir);
+        }
         EnsureFirewallRules(exe_path);
 
         SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT);
