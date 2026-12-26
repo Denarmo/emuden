@@ -278,8 +278,11 @@ Status NvEncEncoder::Init(ID3D11Device* device,
     const bool cap_ir =
         QueryCap(impl->lib.fn, impl->session, encode_guid, NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) != 0;
 
-    // P4 keeps 1080p120 encode time around ~1 ms on modern NVENC; P5 adds precision below 120 fps.
-    const GUID preset_guid = (cfg.fps >= 120) ? NV_ENC_PRESET_P4_GUID : NV_ENC_PRESET_P5_GUID;
+    // P3 single-pass ULL keeps 1080p120 encode time minimal on NVENC; P5 adds precision below 120 fps.
+    const bool high_fps = (cfg.fps >= 120);
+    const GUID preset_guid = high_fps ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P5_GUID;
+    const bool want_multipass = !high_fps;
+    const bool want_temp_aq = !high_fps && cap_temp_aq;
     const NV_ENC_TUNING_INFO tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
     auto configure_and_init = [&](bool try_multipass, bool try_temp_aq, bool try_ir) -> NVENCSTATUS {
@@ -388,14 +391,14 @@ Status NvEncEncoder::Init(ID3D11Device* device,
         return impl->lib.fn.nvEncInitializeEncoder(impl->session, &impl->init_params);
     };
 
-    NVENCSTATUS init_st = configure_and_init(true, cap_temp_aq, cap_ir);
-    if (init_st != NV_ENC_SUCCESS && cap_temp_aq) {
-        init_st = configure_and_init(true, false, cap_ir);
+    NVENCSTATUS init_st = configure_and_init(want_multipass, want_temp_aq, cap_ir);
+    if (init_st != NV_ENC_SUCCESS && want_temp_aq) {
+        init_st = configure_and_init(want_multipass, false, cap_ir);
     }
     if (init_st != NV_ENC_SUCCESS && cap_ir) {
-        init_st = configure_and_init(true, false, false);
+        init_st = configure_and_init(want_multipass, false, false);
     }
-    if (init_st != NV_ENC_SUCCESS) {
+    if (init_st != NV_ENC_SUCCESS && want_multipass) {
         init_st = configure_and_init(false, false, false);
     }
     if (init_st != NV_ENC_SUCCESS) {

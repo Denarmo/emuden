@@ -3072,3 +3072,22 @@ TEST_CASE("stream session live controls: bitrate override, frame pacing, and Alt
     CHECK(f4_up[10] == 0x00);
     CHECK(f4_up[11] == 0x04);
 }
+
+TEST_CASE("udp wait readable: times out when empty and wakes on loopback datagram") {
+    den::pal::net::SetLoopbackOnly(true);
+    auto rx_res = den::pal::net::OpenUdp(0, false);
+    auto tx_res = den::pal::net::OpenUdp(0, false);
+    REQUIRE(rx_res.ok());
+    REQUIRE(tx_res.ok());
+    auto rx = rx_res.take();
+    auto tx = tx_res.take();
+
+    CHECK_FALSE(rx->WaitReadable(10));
+
+    const std::array<std::uint8_t, 4> payload = {1, 2, 3, 4};
+    REQUIRE(tx->SendTo(den::pal::net::Address::Loopback(rx->Port()), payload));
+    CHECK(rx->WaitReadable(100));
+    auto dg = rx->Receive();
+    REQUIRE(dg.has_value());
+    CHECK(dg->data.size() == payload.size());
+}

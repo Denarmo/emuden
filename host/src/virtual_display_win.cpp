@@ -262,10 +262,32 @@ void ApplyGdiMode(const std::string& gdi_name,
     if (!EnumDisplaySettingsW(wname.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
         return;
     }
+    const int target_hz = std::clamp(fps, 30, 240);
+    DWORD chosen_hz = static_cast<DWORD>(target_hz);
+    bool matched_mode = false;
+    int best_diff = 3;
+    DEVMODEW cand{};
+    cand.dmSize = sizeof(cand);
+    for (DWORD idx = 0; EnumDisplaySettingsW(wname.c_str(), idx, &cand); ++idx) {
+        if (static_cast<int>(cand.dmPelsWidth) == width &&
+            static_cast<int>(cand.dmPelsHeight) == height &&
+            cand.dmDisplayFrequency >= 24) {
+            const int hz = static_cast<int>(cand.dmDisplayFrequency);
+            const int diff = hz > target_hz ? (hz - target_hz) : (target_hz - hz);
+            if (diff <= 2 && diff < best_diff) {
+                best_diff = diff;
+                chosen_hz = cand.dmDisplayFrequency;
+                matched_mode = true;
+            }
+        }
+        cand = {};
+        cand.dmSize = sizeof(cand);
+    }
+
     dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
     dm.dmPelsWidth = static_cast<DWORD>(width);
     dm.dmPelsHeight = static_cast<DWORD>(height);
-    dm.dmDisplayFrequency = static_cast<DWORD>(std::clamp(fps, 30, 240));
+    dm.dmDisplayFrequency = chosen_hz;
     dm.dmPosition.x = pos_x;
     dm.dmPosition.y = pos_y;
 
@@ -274,7 +296,14 @@ void ApplyGdiMode(const std::string& gdi_name,
     if (rc != DISP_CHANGE_SUCCESSFUL) {
         // Retry without forcing refresh rate if virtual display enumerates a slightly different Hz.
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
-        ChangeDisplaySettingsExW(wname.c_str(), &dm, nullptr, cds_flags, nullptr);
+        rc = ChangeDisplaySettingsExW(wname.c_str(), &dm, nullptr, cds_flags, nullptr);
+    }
+    DEVMODEW cur{};
+    cur.dmSize = sizeof(cur);
+    if (EnumDisplaySettingsW(wname.c_str(), ENUM_CURRENT_SETTINGS, &cur)) {
+        log::Info("host", "Virtual display active mode: {} -> {}x{}@{} Hz (req {} Hz, matched={}, rc={})",
+                  gdi_name, cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency,
+                  target_hz, matched_mode, rc);
     }
 }
 

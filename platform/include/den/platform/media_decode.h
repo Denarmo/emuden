@@ -89,6 +89,12 @@ public:
                              bool is_idr,
                              DecodedVideoFrame& out_frame,
                              bool* input_accepted = nullptr) = 0;
+    /// Pops a single already-decoded frame without queueing new input, waiting up to `timeout_us`.
+    virtual bool TryPopDecodedFrame(DecodedVideoFrame& out_frame, int timeout_us) {
+        (void)out_frame;
+        (void)timeout_us;
+        return false;
+    }
     virtual void Flush() = 0;
     virtual bool IsHardwareAccelerated() const = 0;
     virtual std::string BackendName() const = 0;

@@ -2161,7 +2161,7 @@ void StreamSession::VideoLoop(std::string host_address,
         }
 
         if (!got_packet) {
-            pal::SleepMs(1);
+            sock->WaitReadable(2);
         }
     }
     video_queue_cv_.notify_all();
@@ -2211,23 +2211,103 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
     bool decoded_any_frame = false;
     bool need_flush_before_idr = false;
     bool decoder_awaiting_idr = false;
+    int in_flight = 0;
+    int empty_pops = 0;
+    double last_decoded_s = -1.0;
+    std::uint16_t last_host_latency_tenth_ms = 0;
     pal::media::DecodedVideoFrame decoded;
+
+    auto publish_decoded = [&](double now, double decode_ms, std::uint16_t host_latency_tenth_ms) {
+        decoded_any_frame = true;
+        if (!logged_first_frame) {
+            logged_first_frame = true;
+            log::Info("artemis", "[Video] First frame decoded in {:.1f} ms ({}x{}, backend={})",
+                      (now - decode_start) * 1000.0, decoded.width, decoded.height, backend_name);
+        }
+        {
+            std::lock_guard f_lock(frame_mu_);
+            std::swap(latest_frame_, decoded);
+            latest_frame_ready_ = true;
+            ++latest_frame_seq_;
+        }
+        double measured_ft_ms = 0.0;
+        if (last_decoded_s >= 0.0) {
+            const double dt_ms = (now - last_decoded_s) * 1000.0;
+            if (dt_ms > 0.0 && dt_ms < 500.0) {
+                measured_ft_ms = dt_ms;
+            }
+        }
+        last_decoded_s = now;
+        ++fps_window_frames;
+        const double elapsed = now - fps_window_start;
+        std::lock_guard lock(state_mu_);
+        ++stats_.frames_decoded;
+        if (decode_ms >= 0.0) {
+            stats_.decode_ms = stats_.decode_ms <= 0.0
+                                   ? decode_ms
+                                   : (stats_.decode_ms * 0.85 + decode_ms * 0.15);
+        }
+        if (measured_ft_ms > 0.0) {
+            stats_.frame_time_ms = stats_.frame_time_ms <= 0.0
+                                       ? measured_ft_ms
+                                       : (stats_.frame_time_ms * 0.75 + measured_ft_ms * 0.25);
+        }
+        if (stats_.decoder_backend.empty()) {
+            stats_.decoder_backend = backend_name;
+        }
+        stats_.net_to_glass_ms = stats_.rtt_ms * 0.5 + (host_latency_tenth_ms * 0.1) + stats_.decode_ms;
+        if (elapsed >= 0.5) {
+            stats_.presented_fps = static_cast<double>(fps_window_frames) / elapsed;
+            fps_window_start = now;
+            fps_window_frames = 0;
+        }
+    };
 
     while (!stop_requested_.load(std::memory_order_acquire)) {
         DepacketizedFrame df;
+        bool have_input = false;
         {
             std::unique_lock q_lock(video_queue_mu_);
-            video_queue_cv_.wait(q_lock, [&] {
-                return stop_requested_.load(std::memory_order_acquire) || !video_frame_queue_.empty();
-            });
+            if (video_frame_queue_.empty() && hw_decoder && in_flight > 0 &&
+                !suspended_.load(std::memory_order_acquire)) {
+                // Keep popping async hardware outputs while waiting for the next network frame.
+            } else {
+                video_queue_cv_.wait(q_lock, [&] {
+                    return stop_requested_.load(std::memory_order_acquire) || !video_frame_queue_.empty();
+                });
+            }
             if (stop_requested_.load(std::memory_order_acquire)) {
                 break;
             }
-            df = std::move(video_frame_queue_.front());
-            video_frame_queue_.pop_front();
+            if (!video_frame_queue_.empty()) {
+                df = std::move(video_frame_queue_.front());
+                video_frame_queue_.pop_front();
+                have_input = true;
+            }
+        }
+
+        if (!have_input) {
+            if (suspended_.load(std::memory_order_acquire)) {
+                in_flight = 0;
+                empty_pops = 0;
+                last_decoded_s = -1.0;
+                continue;
+            }
+            if (hw_decoder && hw_decoder->TryPopDecodedFrame(decoded, 2000)) {
+                in_flight = std::max(0, in_flight - 1);
+                empty_pops = 0;
+                publish_decoded(pal::NowSeconds(), -1.0, last_host_latency_tenth_ms);
+            } else if (++empty_pops >= 25) {
+                in_flight = 0;
+                empty_pops = 0;
+            }
+            continue;
         }
 
         if (suspended_.load(std::memory_order_acquire)) {
+            in_flight = 0;
+            empty_pops = 0;
+            last_decoded_s = -1.0;
             continue;
         }
         if (resume_idr_pending_.exchange(false, std::memory_order_acq_rel)) {
@@ -2244,6 +2324,9 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             } else if (hw_decoder) {
                 hw_decoder->Flush();
             }
+            in_flight = 0;
+            empty_pops = 0;
+            last_decoded_s = -1.0;
             need_flush_before_idr = false;
         }
 
@@ -2268,6 +2351,10 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             }
         } else {
             got = hw_decoder->DecodeFrame(df.bitstream, df.timestamp_us, df.is_idr, decoded, &input_accepted);
+            if (input_accepted) {
+                ++in_flight;
+                last_host_latency_tenth_ms = df.host_latency_tenth_ms;
+            }
         }
         if (!input_accepted) {
             log::Warn("artemis", "[Video] Decoder did not accept frame {} ({} bytes); requesting IDR recovery",
@@ -2282,36 +2369,12 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             decoder_awaiting_idr = false;
         }
         if (got) {
+            if (hw_decoder) {
+                in_flight = std::max(0, in_flight - 1);
+                empty_pops = 0;
+            }
             const double now = pal::NowSeconds();
-            const double decode_ms = (now - t0) * 1000.0;
-            decoded_any_frame = true;
-            if (!logged_first_frame) {
-                logged_first_frame = true;
-                log::Info("artemis", "[Video] First frame decoded in {:.1f} ms ({}x{}, backend={})",
-                          (now - decode_start) * 1000.0, decoded.width, decoded.height, backend_name);
-            }
-            {
-                std::lock_guard f_lock(frame_mu_);
-                std::swap(latest_frame_, decoded);
-                latest_frame_ready_ = true;
-                ++latest_frame_seq_;
-            }
-            ++fps_window_frames;
-            const double elapsed = now - fps_window_start;
-            std::lock_guard lock(state_mu_);
-            ++stats_.frames_decoded;
-            stats_.decode_ms = stats_.decode_ms <= 0.0
-                                   ? decode_ms
-                                   : (stats_.decode_ms * 0.85 + decode_ms * 0.15);
-            if (stats_.decoder_backend.empty()) {
-                stats_.decoder_backend = backend_name;
-            }
-            stats_.net_to_glass_ms = stats_.rtt_ms * 0.5 + (df.host_latency_tenth_ms * 0.1) + stats_.decode_ms;
-            if (elapsed >= 1.0) {
-                stats_.presented_fps = static_cast<double>(fps_window_frames) / elapsed;
-                fps_window_start = now;
-                fps_window_frames = 0;
-            }
+            publish_decoded(now, (now - t0) * 1000.0, df.host_latency_tenth_ms);
         }
     }
 }

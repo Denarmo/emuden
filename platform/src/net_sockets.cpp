@@ -128,6 +128,13 @@ public:
         datagram.data.assign(buffer.begin(), buffer.begin() + got);
         return datagram;
     }
+    bool WaitReadable(int timeout_ms) override {
+        pollfd fd{};
+        fd.fd = socket_;
+        fd.events = POLLIN;
+        const int rc = DEN_POLL(&fd, 1, std::max(0, timeout_ms));
+        return rc > 0 && (fd.revents & (POLLIN | POLLERR | POLLHUP)) != 0;
+    }
     bool SetReceiveBufferSize(int bytes) override {
         if (bytes <= 0) {
             return false;

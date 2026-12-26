@@ -403,8 +403,11 @@ int Run(int argc, char** argv) {
                 TrimMemory(true);
             }
             // Without vsync (a hidden or occluded window) the loop must not spin.
-            if (pal::NowSeconds() - now < 0.002) {
+            const double frame_elapsed = pal::NowSeconds() - now;
+            if (hidden && frame_elapsed < 0.002) {
                 pal::SleepMs(8);
+            } else if (!hidden && frame_elapsed < 0.0005) {
+                pal::SleepMs(2);
             }
         }
         log::Info("app", "closing");

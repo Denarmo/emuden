@@ -38,6 +38,8 @@
 #include "den/streaming/moonlight_protocol.h"
 #include "den/streaming/stream_session.h"
 #include "den/streaming/types.h"
+#include "den/ui/glyphs.h"
+#include "stream_hud.h"
 
 #if defined(__ANDROID__)
 #include <EGL/egl.h>
@@ -956,6 +958,7 @@ public:
                         pal::RequestMainRefresh(*Svc().window,
                                                 static_cast<float>(caps.display_refresh_hz));
                     }
+                    applied_refresh_hz_ = 0;
                 }
                 log::Info("artemis", "Screen turned on; resuming PC stream.");
             }
@@ -967,6 +970,10 @@ public:
             focus_after_build_.clear();
         }
         const auto stats = session_.Stats();
+        if (stats.target_fps > 0 && stats.target_fps != applied_refresh_hz_ && Svc().window) {
+            pal::RequestMainRefresh(*Svc().window, static_cast<float>(stats.target_fps));
+            applied_refresh_hz_ = stats.target_fps;
+        }
         if (stats.state == streaming::StreamState::Failed) {
             const std::string msg = stats.error.empty() ? "PC stream failed." : stats.error;
             DisconnectAndLeave(msg);
@@ -1493,6 +1500,10 @@ private:
         active_upscaler_tag_.clear();
         active_fingers_.clear();
         touch_router_.Reset();
+        hud_history_.Reset();
+        hud_width_key_.clear();
+        hud_locked_width_ = 0.0f;
+        applied_refresh_hz_ = 0;
     }
 
     void StartSessionWithCurrentSettings(const streaming::HostProfile& host) {
@@ -2401,47 +2412,131 @@ private:
 
     void DrawPerfHud(ui::Context& ctx, const gfx::Rect& area) const {
         const auto stats = session_.Stats();
-        hud_rtt_hist_[hud_hist_at_ % hud_rtt_hist_.size()] = static_cast<float>(stats.net_to_glass_ms);
-        ++hud_hist_at_;
+        const float live_frame_ms =
+            stats.frame_time_ms > 0.0
+                ? static_cast<float>(stats.frame_time_ms)
+                : (stats.presented_fps > 0.0 ? static_cast<float>(1000.0 / stats.presented_fps) : 0.0f);
+        hud_history_.Sample(pal::NowSeconds(), live_frame_ms, static_cast<float>(stats.net_to_glass_ms));
+
         const Services::SafePadding safe = SafeMargins();
+        const std::string codec_name = streaming::ToString(stats.codec);
         const std::string backend = stats.decoder_backend.empty() ? std::string("?") : stats.decoder_backend;
         const std::string up_suffix = active_upscaler_tag_.empty() ? std::string() : (" + " + active_upscaler_tag_);
+        const float sz = ctx.theme->text_small;
+        const float max_avail_w = std::max(0.0f, area.w - safe.left - safe.right - 24.0f);
+        const std::string width_key =
+            std::format("{}|{}|{}|{}x{}|{}|{:.1f}|{:.0f}", codec_name, backend, up_suffix,
+                        stats.width, stats.height, stats.target_fps, sz, max_avail_w);
+        if (width_key != hud_width_key_) {
+            hud_width_key_ = width_key;
+            const std::string tpl1 =
+                std::format("{} ({}{}) {}x{} @ 240/240 fps  |  150.0 Mbps",
+                            codec_name, backend, up_suffix, stats.width, stats.height);
+            const std::string tpl2 =
+                "RTT 99.9 ms  |  Dec 99.9 ms  |  N2G 99.9 ms  |  Loss 100.0%  |  Drop 9999  |  FEC 50% (9999)";
+            hud_locked_width_ = ComputeLockedHudWidth(
+                ctx.Text().Measure(tpl1, sz, gfx::FONT_BOLD),
+                ctx.Text().Measure(tpl2, sz, gfx::FONT_REGULAR), max_avail_w, 24.0f);
+        }
+
+        const double shown_fps =
+            stats.presented_fps > 0.0 ? stats.presented_fps : static_cast<double>(stats.target_fps);
         const std::string line1 = std::format(
-            "{} ({}{}) {}x{} @ {:.0f} fps  |  {:.1f} Mbps",
-            streaming::ToString(stats.codec), backend, up_suffix, stats.width, stats.height,
-            stats.presented_fps > 0.0 ? stats.presented_fps : static_cast<double>(stats.target_fps),
+            "{} ({}{}) {}x{} @ {:.0f}/{} fps  |  {:.1f} Mbps",
+            codec_name, backend, up_suffix, stats.width, stats.height, shown_fps, stats.target_fps,
             stats.bitrate_kbps / 1000.0);
         const std::string line2 = std::format(
             "RTT {:.1f} ms  |  Dec {:.1f} ms  |  N2G {:.1f} ms  |  Loss {:.1f}%  |  Drop {}  |  FEC {}% ({})",
             stats.rtt_ms, stats.decode_ms, stats.net_to_glass_ms, stats.packet_loss_pct,
             stats.frames_dropped, stats.fec_percentage, stats.packets_recovered_fec);
 
-        const float sz = ctx.theme->text_small;
-        const float w = std::max(ctx.Text().Measure(line1, sz, gfx::FONT_BOLD),
-                                 ctx.Text().Measure(line2, sz, gfx::FONT_REGULAR)) +
-                        24.0f;
-        const float spark_h = 20.0f;
-        const gfx::Rect box{area.x + safe.left + 12.0f, area.y + safe.top + 12.0f, w,
-                            sz * 2.0f + spark_h + 28.0f};
-        ctx.canvas->FillRect(box, gfx::Color{12, 16, 24, 195}, 8.0f);
-        ctx.canvas->DrawText(line1, box.x + 12.0f, box.y + 8.0f, sz, gfx::Color::Rgb(0x6FF7D0),
-                             gfx::FONT_BOLD);
-        ctx.canvas->DrawText(line2, box.x + 12.0f, box.y + 12.0f + sz, sz,
-                             gfx::Color::Rgb(0xE0E6F0), gfx::FONT_REGULAR);
-        const float bar_x = box.x + 12.0f;
-        const float bar_y = box.y + 18.0f + sz * 2.0f;
-        const float bar_w = std::max(1.0f, (w - 24.0f) / static_cast<float>(hud_rtt_hist_.size()));
-        for (std::size_t i = 0; i < hud_rtt_hist_.size(); ++i) {
-            const float val = hud_rtt_hist_[(hud_hist_at_ + i) % hud_rtt_hist_.size()];
-            const float frac = std::clamp(val / 50.0f, 0.05f, 1.0f);
-            const float bh = frac * spark_h;
-            const gfx::Color col = val > 33.0f ? gfx::Color::Rgb(0xFF6B6B)
-                                 : val > 18.0f ? gfx::Color::Rgb(0xFFD166)
-                                               : gfx::Color::Rgb(0x6FF7D0);
-            ctx.canvas->FillRect({bar_x + static_cast<float>(i) * bar_w, bar_y + (spark_h - bh),
-                                  std::max(1.0f, bar_w - 1.0f), bh},
-                                 col, 0.0f);
+        const float card_w = hud_locked_width_;
+        const float plot_h = 52.0f;
+        const float card_h = sz * 2.0f + plot_h + 44.0f;
+        const gfx::Rect box{area.x + safe.left + 12.0f, area.y + safe.top + 12.0f, card_w, card_h};
+        gfx::Canvas& canvas = *ctx.canvas;
+        canvas.FillRect(box, gfx::Color{12, 16, 24, 195}, 8.0f);
+        canvas.PushClip(box);
+        canvas.DrawText(line1, box.x + 12.0f, box.y + 8.0f, sz, gfx::Color::Rgb(0x6FF7D0),
+                        gfx::FONT_BOLD);
+        canvas.DrawText(line2, box.x + 12.0f, box.y + 12.0f + sz, sz,
+                        gfx::Color::Rgb(0xE0E6F0), gfx::FONT_REGULAR);
+
+        const float ceiling_ms = hud_history_.CeilingMs();
+        const float plot_y = box.y + card_h - plot_h - 10.0f;
+        const gfx::Rect plot{box.x + 12.0f, plot_y, std::max(40.0f, card_w - 24.0f), plot_h};
+
+        const float legend_sz = std::clamp(sz * 0.8f, 9.0f, 13.0f);
+        const float legend_y = std::max(box.y + 15.0f + sz * 2.0f, plot_y - legend_sz - 4.0f);
+        const gfx::Color frame_ok = gfx::Color::Rgb(0x6FF7D0);
+        const gfx::Color frame_warn = gfx::Color::Rgb(0xFFD166);
+        const gfx::Color frame_bad = gfx::Color::Rgb(0xFF6B6B);
+        const gfx::Color n2g_col = gfx::Color::Rgb(0x4C9AFF).WithAlpha(0.85f);
+
+        float lx = plot.x;
+        canvas.FillRect({lx, legend_y + legend_sz * 0.45f, 10.0f, 2.0f}, frame_ok, 1.0f);
+        lx += 14.0f;
+        canvas.DrawText("Frame ms", lx, legend_y, legend_sz, frame_ok, gfx::FONT_REGULAR);
+        lx += ctx.Text().Measure("Frame ms", legend_sz, gfx::FONT_REGULAR) + 14.0f;
+        canvas.FillRect({lx, legend_y + legend_sz * 0.45f, 10.0f, 2.0f}, n2g_col, 1.0f);
+        lx += 14.0f;
+        canvas.DrawText("N2G ms", lx, legend_y, legend_sz, gfx::Color::Rgb(0x4C9AFF), gfx::FONT_REGULAR);
+
+        const std::string ceil_text =
+            std::fabs(ceiling_ms - 33.3f) < 0.2f ? std::string("33.3 ms")
+                                                 : std::format("{:.0f} ms", ceiling_ms);
+        const float ceil_w = ctx.Text().Measure(ceil_text, legend_sz, gfx::FONT_REGULAR);
+        canvas.DrawText(ceil_text, plot.Right() - ceil_w, legend_y, legend_sz,
+                        gfx::Color{224, 230, 240, 175}, gfx::FONT_REGULAR);
+
+        canvas.FillRect(plot, gfx::Color{6, 10, 16, 195}, 4.0f);
+        const gfx::Color border_col{255, 255, 255, 28};
+        canvas.FillRect({plot.x, plot.y, plot.w, 1.0f}, border_col, 0.0f);
+        canvas.FillRect({plot.x, plot.Bottom() - 1.0f, plot.w, 1.0f}, border_col, 0.0f);
+        canvas.FillRect({plot.x, plot.y, 1.0f, plot.h}, border_col, 0.0f);
+        canvas.FillRect({plot.Right() - 1.0f, plot.y, 1.0f, plot.h}, border_col, 0.0f);
+
+        const float inner_top = plot.y + 3.0f;
+        const float inner_bottom = plot.Bottom() - 3.0f;
+        const float mid_y = HudGraphY(ceiling_ms * 0.5f, ceiling_ms, inner_top, inner_bottom);
+        canvas.FillRect({plot.x + 1.0f, mid_y, std::max(0.0f, plot.w - 2.0f), 1.0f},
+                        gfx::Color{255, 255, 255, 22}, 0.0f);
+
+        const float budget_ms = 1000.0f / static_cast<float>(std::max(30, stats.target_fps));
+        const float budget_y = HudGraphY(budget_ms, ceiling_ms, inner_top, inner_bottom);
+        canvas.FillRect({plot.x + 1.0f, budget_y, std::max(0.0f, plot.w - 2.0f), 1.0f},
+                        frame_ok.WithAlpha(0.32f), 0.0f);
+
+        const std::size_t n = hud_history_.Count();
+        if (n >= 2) {
+            const float step = plot.w / static_cast<float>(StreamHudHistory::kSamples - 1);
+            const float first_x = plot.Right() - step * static_cast<float>(n - 1);
+
+            float prev_x = first_x;
+            float prev_y = HudGraphY(hud_history_.N2gMsAt(0), ceiling_ms, inner_top, inner_bottom);
+            for (std::size_t i = 1; i < n; ++i) {
+                const float x = first_x + step * static_cast<float>(i);
+                const float y = HudGraphY(hud_history_.N2gMsAt(i), ceiling_ms, inner_top, inner_bottom);
+                ui::DrawLine(canvas, prev_x, prev_y, x, y, 1.5f, n2g_col);
+                prev_x = x;
+                prev_y = y;
+            }
+
+            prev_x = first_x;
+            prev_y = HudGraphY(hud_history_.FrameMsAt(0), ceiling_ms, inner_top, inner_bottom);
+            for (std::size_t i = 1; i < n; ++i) {
+                const float x = first_x + step * static_cast<float>(i);
+                const float fms = hud_history_.FrameMsAt(i);
+                const float y = HudGraphY(fms, ceiling_ms, inner_top, inner_bottom);
+                const gfx::Color seg_col = fms <= budget_ms * 1.35f ? frame_ok
+                                         : fms <= budget_ms * 2.0f  ? frame_warn
+                                                                    : frame_bad;
+                ui::DrawLine(canvas, prev_x, prev_y, x, y, 2.0f, seg_col);
+                prev_x = x;
+                prev_y = y;
+            }
         }
+        canvas.PopClip();
     }
 
     struct TouchFinger {
@@ -2466,8 +2561,10 @@ private:
     bool menu_built_emuden_host_ = false;
     bool settings_need_restart_ = false;
     bool show_perf_hud_ = false;
-    mutable std::array<float, 60> hud_rtt_hist_{};
-    mutable std::size_t hud_hist_at_ = 0;
+    mutable StreamHudHistory hud_history_;
+    mutable std::string hud_width_key_;
+    mutable float hud_locked_width_ = 0.0f;
+    int applied_refresh_hz_ = 0;
     bool had_stream_ = false;
     bool has_first_frame_ = false;
     bool stream_suspended_ = false;

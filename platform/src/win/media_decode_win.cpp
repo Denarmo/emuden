@@ -147,18 +147,28 @@ public:
         in_sample->AddBuffer(in_buf.Get());
         in_sample->SetSampleTime(static_cast<LONGLONG>(pts_us * 10ULL));
 
+        bool pre_got = false;
         HRESULT hr = mft_->ProcessInput(0, in_sample.Get(), 0);
         if (hr == MF_E_NOTACCEPTING) {
-            DrainOutputs(out_frame);
+            pre_got = PopOneOutputLocked(out_frame);
             hr = mft_->ProcessInput(0, in_sample.Get(), 0);
         }
         if (FAILED(hr)) {
-            return false;
+            return pre_got;
         }
         if (input_accepted) {
             *input_accepted = true;
         }
-        return DrainOutputs(out_frame);
+        return pre_got ? true : PopOneOutputLocked(out_frame);
+    }
+
+    bool TryPopDecodedFrame(DecodedVideoFrame& out_frame, int timeout_us) override {
+        (void)timeout_us;
+        if (!mft_) {
+            return false;
+        }
+        std::lock_guard lock(mu_);
+        return PopOneOutputLocked(out_frame);
     }
 
     void Flush() override {
@@ -221,13 +231,12 @@ private:
         }
     }
 
-    bool DrainOutputs(DecodedVideoFrame& out_frame) {
+    bool PopOneOutputLocked(DecodedVideoFrame& out_frame) {
         MFT_OUTPUT_STREAM_INFO stream_info{};
         mft_->GetOutputStreamInfo(0, &stream_info);
         const bool mft_provides = (stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) != 0;
 
-        bool got = false;
-        for (int iter = 0; iter < 8; ++iter) {
+        for (int iter = 0; iter < 4; ++iter) {
             MFT_OUTPUT_DATA_BUFFER odb{};
             MfPtr<IMFSample> alloc_sample;
             if (!mft_provides) {
@@ -260,9 +269,10 @@ private:
                 if (mft_provides && odb.pSample) {
                     odb.pSample->Release();
                 }
-                break;
+                return false;
             }
 
+            bool got = false;
             IMFSample* sample = odb.pSample;
             if (sample) {
                 LONGLONG sample_time = 0;
@@ -272,10 +282,9 @@ private:
                     BYTE* ptr = nullptr;
                     DWORD len = 0;
                     if (SUCCEEDED(contig->Lock(&ptr, nullptr, &len)) && ptr && len > 0) {
-                        if (CopyFrame(ptr, len, static_cast<std::uint64_t>(std::max<LONGLONG>(0, sample_time / 10)),
-                                      out_frame)) {
-                            got = true;
-                        }
+                        got = CopyFrame(ptr, len,
+                                        static_cast<std::uint64_t>(std::max<LONGLONG>(0, sample_time / 10)),
+                                        out_frame);
                         contig->Unlock();
                     }
                 }
@@ -283,8 +292,9 @@ private:
                     sample->Release();
                 }
             }
+            return got;
         }
-        return got;
+        return false;
     }
 
     bool CopyFrame(const BYTE* src, DWORD len, std::uint64_t pts_us, DecodedVideoFrame& out) const {

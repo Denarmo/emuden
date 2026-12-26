@@ -253,6 +253,7 @@ struct StreamStats {
     int height = 0;
     int target_fps = 60;
     double presented_fps = 0.0;
+    double frame_time_ms = 0.0;
     double rtt_ms = 0.0;
     double decode_ms = 0.0;
     double net_to_glass_ms = 0.0;

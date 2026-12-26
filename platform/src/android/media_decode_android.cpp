@@ -139,54 +139,15 @@ public:
         }
         std::lock_guard lock(mu_);
 
-        bool got_frame = false;
-        auto drain_outputs = [&](int64_t first_wait_us) {
-            AMediaCodecBufferInfo info{};
-            for (int attempt = 0; attempt < 8; ++attempt) {
-                const int64_t wait_us = (attempt == 0) ? first_wait_us : 0;
-                const ssize_t out_idx = AMediaCodec_dequeueOutputBuffer(mc_, &info, wait_us);
-                if (out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-                    RefreshOutputFormat();
-                    continue;
-                }
-                if (out_idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
-                    continue;
-                }
-                if (out_idx < 0) {
-                    break;
-                }
-
-                if (reader_holder_ && reader_holder_->reader) {
-                    const std::uint64_t pts = static_cast<std::uint64_t>(std::max<int64_t>(0, info.presentationTimeUs));
-                    AMediaCodec_releaseOutputBuffer(mc_, static_cast<std::size_t>(out_idx), true);
-                    if (AcquireLatestSurfaceFrame(pts, out_frame)) {
-                        got_frame = true;
-                    }
-                } else {
-                    std::size_t buf_cap = 0;
-                    const std::uint8_t* raw =
-                        AMediaCodec_getOutputBuffer(mc_, static_cast<std::size_t>(out_idx), &buf_cap);
-                    if (raw && info.size > 0 && static_cast<std::size_t>(info.offset) < buf_cap) {
-                        const std::size_t avail = std::min<std::size_t>(
-                            static_cast<std::size_t>(info.size), buf_cap - static_cast<std::size_t>(info.offset));
-                        if (ExtractFrame(raw + info.offset, avail, static_cast<std::uint64_t>(info.presentationTimeUs),
-                                         out_frame)) {
-                            got_frame = true;
-                        }
-                    }
-                    AMediaCodec_releaseOutputBuffer(mc_, static_cast<std::size_t>(out_idx), false);
-                }
-            }
-        };
-
-        // Drain any already-decoded frames before requesting an input buffer so the codec cannot stall.
-        drain_outputs(0);
+        // Pop at most one ready output before requesting an input buffer so queued frames are not dropped.
+        bool got_frame = PopOneOutputLocked(0, out_frame);
 
         const int64_t in_wait_us = has_output_ ? 4000 : 8000;
-        const int64_t out_wait_us = has_output_ ? 1500 : 4000;
         ssize_t in_idx = AMediaCodec_dequeueInputBuffer(mc_, in_wait_us);
         if (in_idx < 0) {
-            drain_outputs(out_wait_us);
+            if (!got_frame) {
+                got_frame = PopOneOutputLocked(2000, out_frame);
+            }
             in_idx = AMediaCodec_dequeueInputBuffer(mc_, in_wait_us);
         }
         if (in_idx >= 0) {
@@ -205,11 +166,18 @@ public:
             }
         }
 
-        drain_outputs(got_frame ? 0 : out_wait_us);
-        if (got_frame) {
-            has_output_ = true;
+        if (!got_frame) {
+            got_frame = PopOneOutputLocked(0, out_frame);
         }
         return got_frame;
+    }
+
+    bool TryPopDecodedFrame(DecodedVideoFrame& out_frame, int timeout_us) override {
+        if (!mc_) {
+            return false;
+        }
+        std::lock_guard lock(mu_);
+        return PopOneOutputLocked(std::max(0, timeout_us), out_frame);
     }
 
     void Flush() override {
@@ -237,6 +205,46 @@ public:
     }
 
 private:
+    bool PopOneOutputLocked(int64_t first_wait_us, DecodedVideoFrame& out_frame) {
+        AMediaCodecBufferInfo info{};
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const int64_t wait_us = (attempt == 0) ? first_wait_us : 0;
+            const ssize_t out_idx = AMediaCodec_dequeueOutputBuffer(mc_, &info, wait_us);
+            if (out_idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                RefreshOutputFormat();
+                continue;
+            }
+            if (out_idx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+                continue;
+            }
+            if (out_idx < 0) {
+                return false;
+            }
+            bool got = false;
+            if (reader_holder_ && reader_holder_->reader) {
+                const std::uint64_t pts = static_cast<std::uint64_t>(std::max<int64_t>(0, info.presentationTimeUs));
+                AMediaCodec_releaseOutputBuffer(mc_, static_cast<std::size_t>(out_idx), true);
+                got = AcquireLatestSurfaceFrame(pts, out_frame);
+            } else {
+                std::size_t buf_cap = 0;
+                const std::uint8_t* raw =
+                    AMediaCodec_getOutputBuffer(mc_, static_cast<std::size_t>(out_idx), &buf_cap);
+                if (raw && info.size > 0 && static_cast<std::size_t>(info.offset) < buf_cap) {
+                    const std::size_t avail = std::min<std::size_t>(
+                        static_cast<std::size_t>(info.size), buf_cap - static_cast<std::size_t>(info.offset));
+                    got = ExtractFrame(raw + info.offset, avail,
+                                       static_cast<std::uint64_t>(info.presentationTimeUs), out_frame);
+                }
+                AMediaCodec_releaseOutputBuffer(mc_, static_cast<std::size_t>(out_idx), false);
+            }
+            if (got) {
+                has_output_ = true;
+            }
+            return got;
+        }
+        return false;
+    }
+
     bool AcquireLatestSurfaceFrame(std::uint64_t pts_us, DecodedVideoFrame& out) {
         if (!reader_holder_ || !reader_holder_->reader) {
             return false;
@@ -689,7 +697,7 @@ std::unique_ptr<VideoDecoder> VideoDecoder::Create(VideoCodec codec,
         ANativeWindow* window = nullptr;
         // Signature: AImageReader_newWithUsage(width, height, format, usage, maxImages, &reader)
         if (AImageReader_newWithUsage(eff_w, eff_h, AIMAGE_FORMAT_PRIVATE,
-                                      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 6, &raw_reader) == AMEDIA_OK &&
+                                      AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 8, &raw_reader) == AMEDIA_OK &&
             raw_reader && AImageReader_getWindow(raw_reader, &window) == AMEDIA_OK && window) {
             auto candidate = std::make_shared<AndroidImageReaderHolder>();
             candidate->reader = raw_reader;

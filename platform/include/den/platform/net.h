@@ -45,6 +45,11 @@ public:
     };
     /// The next datagram that arrived, if any.
     virtual std::optional<Datagram> Receive() = 0;
+    /// Waits up to `timeout_ms` for a datagram to become readable; returns true if readable.
+    virtual bool WaitReadable(int timeout_ms) {
+        (void)timeout_ms;
+        return false;
+    }
     /// Hints the OS socket receive buffer size (SO_RCVBUF); returns true if updated.
     virtual bool SetReceiveBufferSize(int bytes) {
         (void)bytes;

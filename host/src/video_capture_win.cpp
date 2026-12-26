@@ -28,6 +28,7 @@
 #include <deque>
 #include <format>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <thread>
@@ -231,6 +232,21 @@ struct VideoCapturePipeline::Impl {
     bool ring_is_p010 = false;
     std::size_t last_good_slot = 0;
 
+    struct EncodeSlotJob {
+        std::size_t slot = 0;
+        std::uint64_t sample_time_100ns = 0;
+        std::uint64_t duration_100ns = 0;
+        std::uint16_t latency_tenth_ms = 0;
+        std::uint32_t ts_90khz = 0;
+        bool is_fresh = true;
+    };
+    std::thread encode_thread;
+    std::mutex encode_mutex;
+    std::condition_variable encode_cv;
+    std::optional<EncodeSlotJob> pending_encode_job;
+    std::array<bool, kRingSize> slot_in_use{};
+    std::atomic<bool> encode_stop{false};
+
     RECT output_desktop_rect{};
     UINT src_width = 0;
     UINT src_height = 0;
@@ -251,6 +267,13 @@ struct VideoCapturePipeline::Impl {
     int uploaded_cursor_w = 0;
     int uploaded_cursor_h = 0;
     int last_cursor_metric_px = 0;
+    std::uint64_t last_probe_cache_ms = 0;
+    bool has_probe_cache = false;
+    bool cached_desktop_non_default = false;
+    bool cached_fullscreen_clipped = false;
+    bool cached_no_hw_mouse = false;
+    int cached_cursor_metric_px = 0;
+    RECT cached_probe_rect{};
     HCURSOR last_win32_cursor = nullptr;
     bool last_cursor_from_dxgi = false;
     bool has_fallback_cursor_pos = false;
@@ -351,9 +374,16 @@ struct VideoCapturePipeline::Impl {
 
     void StopAll() {
         stop.store(true);
+        encode_stop.store(true);
+        encode_cv.notify_all();
         sender_cv.notify_all();
         if (capture_thread.joinable()) {
             capture_thread.join();
+        }
+        encode_stop.store(true);
+        encode_cv.notify_all();
+        if (encode_thread.joinable()) {
+            encode_thread.join();
         }
         sender_cv.notify_all();
         if (sender_thread.joinable()) {
@@ -447,7 +477,8 @@ struct VideoCapturePipeline::Impl {
         cdesc.InputHeight = h;
         cdesc.OutputWidth = static_cast<UINT>(params.width);
         cdesc.OutputHeight = static_cast<UINT>(params.height);
-        cdesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
+        cdesc.Usage = (params.fps >= 120) ? D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+                                          : D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
         if (FAILED(video_dev->CreateVideoProcessorEnumerator(&cdesc, &vp_enum)) ||
             FAILED(video_dev->CreateVideoProcessor(vp_enum.Get(), 0, &vp))) {
             return Status::Fail("CreateVideoProcessor failed.");
@@ -1078,24 +1109,39 @@ struct VideoCapturePipeline::Impl {
         const std::uint64_t now_ms = NowSteadyMs();
         const bool obs_recent = (obs.updated_ms != 0) && (now_ms >= obs.updated_ms) &&
                                 ((now_ms - obs.updated_ms) <= 30000ULL);
+
+        RECT rect = output_desktop_rect;
+        if (rect.right <= rect.left || rect.bottom <= rect.top) {
+            rect = RECT{0, 0, static_cast<LONG>(std::max<UINT>(1, src_width)),
+                        static_cast<LONG>(std::max<UINT>(1, src_height))};
+        }
+
+        // Cache expensive Win32 desktop/window/metric probes at 10 Hz instead of every 120 Hz frame.
+        const bool rect_changed =
+            !has_probe_cache || rect.left != cached_probe_rect.left || rect.top != cached_probe_rect.top ||
+            rect.right != cached_probe_rect.right || rect.bottom != cached_probe_rect.bottom;
+        if (!has_probe_cache || rect_changed || now_ms < last_probe_cache_ms ||
+            (now_ms - last_probe_cache_ms) >= 100ULL) {
+            cached_desktop_non_default = IsCaptureInputDesktopNonDefault();
+            cached_cursor_metric_px = GetSystemMetrics(SM_CXCURSOR);
+            cached_no_hw_mouse = (GetSystemMetrics(SM_MOUSEPRESENT) == 0);
+            cached_fullscreen_clipped = IsForegroundFullscreenOrClipped(rect);
+            cached_probe_rect = rect;
+            last_probe_cache_ms = now_ms;
+            has_probe_cache = true;
+        }
+
         const bool desktop_non_default =
-            IsCaptureInputDesktopNonDefault() || (obs_recent && obs.non_default_desktop);
+            cached_desktop_non_default || (obs_recent && obs.non_default_desktop);
 
         constexpr DWORD kCursorSuppressed = 0x00000002u;
         const bool win32_showing = ci_ok && ((ci.flags & CURSOR_SHOWING) != 0);
         const bool win32_suppressed = ci_ok && ((ci.flags & kCursorSuppressed) != 0);
         const bool has_hcursor = ci_ok && (ci.hCursor != nullptr);
 
-        const int cur_metric = GetSystemMetrics(SM_CXCURSOR);
-        if (cur_metric != last_cursor_metric_px) {
-            last_cursor_metric_px = cur_metric;
+        if (cached_cursor_metric_px != last_cursor_metric_px) {
+            last_cursor_metric_px = cached_cursor_metric_px;
             last_win32_cursor = nullptr;
-        }
-
-        RECT rect = output_desktop_rect;
-        if (rect.right <= rect.left || rect.bottom <= rect.top) {
-            rect = RECT{0, 0, static_cast<LONG>(std::max<UINT>(1, src_width)),
-                        static_cast<LONG>(std::max<UINT>(1, src_height))};
         }
 
         POINT pos{};
@@ -1131,7 +1177,7 @@ struct VideoCapturePipeline::Impl {
         const bool recent_mouse = (last_mouse_ms != 0) && (now_ms >= last_mouse_ms) &&
                                   ((now_ms - last_mouse_ms) <= 15000ULL);
         const bool secure_or_nondefault = desktop_non_default || !ci_ok;
-        const bool fullscreen_clipped = !secure_or_nondefault && IsForegroundFullscreenOrClipped(rect);
+        const bool fullscreen_clipped = !secure_or_nondefault && cached_fullscreen_clipped;
 
         CursorVisibilityInput ev{};
         ev.has_dxgi_pointer = has_dxgi_pointer;
@@ -1144,7 +1190,7 @@ struct VideoCapturePipeline::Impl {
         ev.has_hcursor = has_hcursor || (obs_recent && obs.non_default_desktop && obs.has_hcursor);
         ev.secure_or_nondefault_desktop = secure_or_nondefault;
         ev.foreground_fullscreen_or_clipped = fullscreen_clipped;
-        ev.no_hw_mouse = (GetSystemMetrics(SM_MOUSEPRESENT) == 0);
+        ev.no_hw_mouse = cached_no_hw_mouse;
         ev.always_show_if_no_mouse = params.always_show_cursor_if_no_mouse;
         ev.has_recent_mouse_activity = recent_mouse;
         ev.on_output = on_output;
@@ -2121,6 +2167,57 @@ struct VideoCapturePipeline::Impl {
         }
     }
 
+    void RunEncodeThread() {
+        DWORD mmcss_task = 0;
+        HANDLE avrt_handle = AvSetMmThreadCharacteristicsW(L"Capture", &mmcss_task);
+        if (!avrt_handle) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        }
+        while (!stop.load() && !encode_stop.load()) {
+            EncodeSlotJob job{};
+            {
+                std::unique_lock lock(encode_mutex);
+                encode_cv.wait(lock, [&] {
+                    return stop.load() || encode_stop.load() || pending_encode_job.has_value();
+                });
+                if (stop.load() || encode_stop.load()) {
+                    break;
+                }
+                job = *pending_encode_job;
+                pending_encode_job.reset();
+            }
+
+            const bool want_idr = idr_requested.exchange(false) || (force_idr_burst.load() > 0);
+            if (want_idr && force_idr_burst.load() > 0) {
+                force_idr_burst.fetch_sub(1);
+            }
+            const int new_br = requested_bitrate_kbps.exchange(0);
+            if (new_br > 0 && nvenc.SetBitrateKbps(new_br)) {
+                std::lock_guard lock(stats_mutex);
+                stats.bitrate_kbps = new_br;
+            }
+            bool is_idr = false;
+            if (nvenc.EncodeSlot(job.slot, job.sample_time_100ns, job.duration_100ns, want_idr,
+                                 encoded_scratch, is_idr) &&
+                !encoded_scratch.empty()) {
+                EnqueueEncodedFrame(encoded_scratch, is_idr, job.latency_tenth_ms, job.ts_90khz);
+                if (!job.is_fresh) {
+                    std::lock_guard lock(stats_mutex);
+                    stats.duplicate_frames_encoded++;
+                }
+            }
+            {
+                std::lock_guard lock(encode_mutex);
+                if (job.slot < kRingSize) {
+                    slot_in_use[job.slot] = false;
+                }
+            }
+        }
+        if (avrt_handle) {
+            AvRevertMmThreadCharacteristics(avrt_handle);
+        }
+    }
+
     void RunCaptureLoop() {
         timeBeginPeriod(1);
         DWORD mmcss_task = 0;
@@ -2132,6 +2229,16 @@ struct VideoCapturePipeline::Impl {
         MFStartup(MF_VERSION, MFSTARTUP_LITE);
 
         const auto fail_exit = [&] {
+            encode_stop.store(true);
+            encode_cv.notify_all();
+            if (encode_thread.joinable()) {
+                encode_thread.join();
+            }
+            {
+                std::lock_guard lock(encode_mutex);
+                pending_encode_job.reset();
+                slot_in_use.fill(false);
+            }
             ReleaseMediaResources();
             if (avrt_handle) {
                 AvRevertMmThreadCharacteristics(avrt_handle);
@@ -2165,6 +2272,17 @@ struct VideoCapturePipeline::Impl {
             return;
         }
 
+        const bool use_async_nvenc = nvenc.Active();
+        {
+            std::lock_guard lock(encode_mutex);
+            pending_encode_job.reset();
+            slot_in_use.fill(false);
+        }
+        encode_stop.store(false);
+        if (use_async_nvenc) {
+            encode_thread = std::thread(&Impl::RunEncodeThread, this);
+        }
+
         const int target_fps = std::max(30, params.fps);
         const std::uint64_t frame_dur_100ns = 10000000ULL / static_cast<std::uint64_t>(target_fps);
         const auto frame_interval = std::chrono::microseconds(1000000 / target_fps);
@@ -2174,6 +2292,7 @@ struct VideoCapturePipeline::Impl {
         const auto idle_keepalive = std::chrono::milliseconds(100);
         const auto stream_start = std::chrono::steady_clock::now();
         auto last_encode_time = stream_start - idle_keepalive;
+        auto last_encode_acq_time = stream_start - idle_keepalive;
         std::uint64_t last_sample_pts = 0;
         bool has_encoded_any = false;
         bool has_converted_frame = false;
@@ -2311,7 +2430,26 @@ struct VideoCapturePipeline::Impl {
                         }
                     }
                 } else {
-                    const std::size_t write_slot = has_converted_frame ? ((last_good_slot + 1) % kRingSize) : 0;
+                    std::size_t write_slot = has_converted_frame ? ((last_good_slot + 1) % kRingSize) : 0;
+                    if (use_async_nvenc) {
+                        std::lock_guard lock(encode_mutex);
+                        bool found_slot = false;
+                        for (std::size_t off = 1; off <= kRingSize; ++off) {
+                            const std::size_t cand = (last_good_slot + off) % kRingSize;
+                            if (!slot_in_use[cand]) {
+                                write_slot = cand;
+                                found_slot = true;
+                                break;
+                            }
+                        }
+                        if (!found_slot && pending_encode_job.has_value()) {
+                            write_slot = pending_encode_job->slot;
+                            if (write_slot < kRingSize) {
+                                slot_in_use[write_slot] = false;
+                            }
+                            pending_encode_job.reset();
+                        }
+                    }
                     const bool need_cursor_compose = cursor_visible && cursor_srv && cursor_w > 0 && cursor_h > 0 &&
                                                      compose_bgra && compose_rtv && compose_in_view;
                     if (!need_cursor_compose && desktop_bgra && desktop_in_view && nv12_out_views[write_slot]) {
@@ -2377,18 +2515,14 @@ struct VideoCapturePipeline::Impl {
 
             const bool urgent_idr = idr_requested.load() || (force_idr_burst.load() > 0);
             const auto since_last_enc = acq_done - last_encode_time;
+            const auto since_last_acq = acq_done - last_encode_acq_time;
             const bool need_keepalive = !fresh_update && (since_last_enc >= idle_keepalive);
-            const bool should_encode = has_converted_frame && ready_for_client &&
+            const bool too_soon = has_encoded_any && !urgent_idr && fresh_update &&
+                                  since_last_acq < (frame_interval * 65 / 100);
+            const bool should_encode = has_converted_frame && ready_for_client && !too_soon &&
                                        (fresh_update || urgent_idr || need_keepalive);
 
             if (should_encode) {
-                // Respect the negotiated fps ceiling when the game renders faster than target_fps.
-                if (has_encoded_any && !urgent_idr && since_last_enc < frame_interval - std::chrono::microseconds(500)) {
-                    const auto wait_rem = frame_interval - since_last_enc;
-                    if (wait_rem > std::chrono::microseconds(250)) {
-                        std::this_thread::sleep_for(wait_rem - std::chrono::microseconds(200));
-                    }
-                }
                 const auto enc_start = std::chrono::steady_clock::now();
                 const std::uint64_t now_100ns = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(enc_start - stream_start).count() / 100);
@@ -2401,9 +2535,35 @@ struct VideoCapturePipeline::Impl {
                     std::chrono::duration_cast<std::chrono::microseconds>(enc_start - acq_done).count();
                 const std::uint16_t tenth_ms = static_cast<std::uint16_t>(std::clamp<long long>(elapsed_us / 100, 1, 500));
                 const std::uint32_t ts90 = static_cast<std::uint32_t>((sample_pts * 9ULL) / 1000ULL);
-                if (EncodeAndEnqueueFrame(last_good_slot, sample_pts, real_dur_100ns, tenth_ms, ts90)) {
+                if (use_async_nvenc) {
+                    bool queued = false;
+                    {
+                        std::lock_guard lock(encode_mutex);
+                        const bool slot_busy =
+                            (last_good_slot < kRingSize) && slot_in_use[last_good_slot];
+                        if (!slot_busy) {
+                            if (pending_encode_job.has_value() && pending_encode_job->slot < kRingSize) {
+                                slot_in_use[pending_encode_job->slot] = false;
+                            }
+                            if (last_good_slot < kRingSize) {
+                                slot_in_use[last_good_slot] = true;
+                            }
+                            pending_encode_job = EncodeSlotJob{
+                                last_good_slot, sample_pts, real_dur_100ns, tenth_ms, ts90, fresh_update};
+                            queued = true;
+                        }
+                    }
+                    if (queued) {
+                        encode_cv.notify_one();
+                        last_sample_pts = sample_pts;
+                        last_encode_time = enc_start;
+                        last_encode_acq_time = acq_done;
+                        has_encoded_any = true;
+                    }
+                } else if (EncodeAndEnqueueFrame(last_good_slot, sample_pts, real_dur_100ns, tenth_ms, ts90)) {
                     last_sample_pts = sample_pts;
                     last_encode_time = enc_start;
+                    last_encode_acq_time = acq_done;
                     has_encoded_any = true;
                     if (!fresh_update) {
                         std::lock_guard lock(stats_mutex);

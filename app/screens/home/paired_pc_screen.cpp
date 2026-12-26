@@ -216,13 +216,13 @@ streaming::ClientCapabilities LocalClientCaps() {
             caps.display_height = h;
         }
         const pal::RefreshRates rates = pal::MainRefreshRates(*Svc().window);
-        if (rates.current >= 24.0f) {
-            hz = static_cast<int>(std::lround(rates.current));
-        } else if (!rates.available.empty()) {
-            const float peak = *std::max_element(rates.available.begin(), rates.available.end());
-            if (peak >= 24.0f) {
-                hz = static_cast<int>(std::lround(peak));
-            }
+        float peak = rates.current;
+        if (!rates.available.empty()) {
+            const float max_avail = *std::max_element(rates.available.begin(), rates.available.end());
+            peak = std::max(peak, max_avail);
+        }
+        if (peak >= 24.0f) {
+            hz = static_cast<int>(std::lround(peak));
         }
     }
     caps.display_refresh_hz = std::clamp(hz, 30, 240);
