@@ -654,6 +654,195 @@ Result<VirtualDisplaySession> VirtualDisplayManager::IsolateVirtualDisplay(int w
     return res;
 }
 
+Result<VirtualDisplaySession> VirtualDisplayManager::EnsureVirtualDisplayActive(int width, int height, int fps) {
+    std::lock_guard lock(mutex_);
+    if (!isolated_) {
+        return Status::Fail("Virtual display is not isolated.");
+    }
+
+    std::vector<QueriedPath> paths = QueryAllAvailablePaths();
+    const QueriedPath* active_virtual = nullptr;
+    int active_physical_count = 0;
+    for (const QueriedPath& q : paths) {
+        if (!q.active) {
+            continue;
+        }
+        if (q.is_virtual) {
+            if (!active_virtual) {
+                active_virtual = &q;
+            }
+        } else {
+            ++active_physical_count;
+        }
+    }
+
+    if (active_virtual && active_physical_count == 0) {
+        if (!active_virtual->gdi_name.empty()) {
+            active_virtual_gdi_ = active_virtual->gdi_name;
+        }
+        VirtualDisplaySession cur;
+        cur.isolated = true;
+        cur.virtual_gdi_name = active_virtual_gdi_;
+        cur.virtual_adapter_name = active_virtual->friendly_name;
+        cur.width = width;
+        cur.height = height;
+        cur.fps = fps;
+        cur.previous_displays = backup_entries_;
+        return cur;
+    }
+
+    log::Info("host",
+              "Re-applying virtual display isolation after topology change (active_virtual={}, active_physical={}).",
+              active_virtual != nullptr, active_physical_count);
+
+    if (backup_entries_.empty()) {
+        for (const QueriedPath& q : paths) {
+            if (!q.active || q.is_virtual) {
+                continue;
+            }
+            ActiveDisplayBackupEntry b;
+            b.adapter_low = q.path.targetInfo.adapterId.LowPart;
+            b.adapter_high = q.path.targetInfo.adapterId.HighPart;
+            b.source_id = q.path.sourceInfo.id;
+            b.target_id = q.path.targetInfo.id;
+            b.gdi_device_name = q.gdi_name;
+            QueryCurrentGdiMode(q.gdi_name, b);
+            backup_entries_.push_back(std::move(b));
+        }
+        if (!backup_entries_.empty() && !backup_file_.empty()) {
+            WriteBackupJson(backup_file_, backup_entries_);
+        }
+    }
+
+    bool has_added_out = false;
+    VirtualDisplayAddOut added_out{};
+    const bool has_existing_vda =
+        std::any_of(paths.begin(), paths.end(), [](const QueriedPath& q) { return q.is_virtual; });
+    if (!has_existing_vda) {
+        if (!sudovda_handle_ || sudovda_handle_ == INVALID_HANDLE_VALUE) {
+            HANDLE sv = OpenSudoVdaDevice();
+            if (sv != nullptr && sv != INVALID_HANDLE_VALUE) {
+                sudovda_handle_ = sv;
+                LUID render_luid{};
+                if (PickPrimaryRenderAdapterLuid(render_luid)) {
+                    VirtualDisplaySetRenderAdapterParams rp{render_luid};
+                    DWORD br = 0;
+                    DeviceIoControl(sv, kIoctlSetRenderAdapter, &rp, sizeof(rp), nullptr, 0, &br, nullptr);
+                }
+            }
+        }
+        if (sudovda_handle_ && sudovda_handle_ != INVALID_HANDLE_VALUE) {
+            HANDLE sv = static_cast<HANDLE>(sudovda_handle_);
+            VirtualDisplayAddParams add_p{};
+            add_p.Width = static_cast<UINT>(std::max(640, width));
+            add_p.Height = static_cast<UINT>(std::max(480, height));
+            add_p.RefreshRate = static_cast<UINT>(std::clamp(fps, 30, 240)) * 1000u;
+            add_p.MonitorGuid = kEmuDenMonitorGuid;
+            std::strncpy(add_p.DeviceName, "EmuDEN-VD", sizeof(add_p.DeviceName) - 1);
+            std::strncpy(add_p.SerialNumber, "EMUDEN0001", sizeof(add_p.SerialNumber) - 1);
+            DWORD add_br = 0;
+            if (DeviceIoControl(sv, kIoctlAddVirtualDisplay, &add_p, sizeof(add_p),
+                                &added_out, sizeof(added_out), &add_br, nullptr)) {
+                sudovda_display_added_ = true;
+                has_added_out = true;
+                log::Info("host", "Re-added SudoVDA virtual monitor ({}x{}@{} Hz, target={}).",
+                          add_p.Width, add_p.Height, fps, added_out.TargetId);
+            } else {
+                log::Warn("host", "EnsureVirtualDisplayActive IOCTL_ADD_VIRTUAL_DISPLAY failed (err={}).",
+                          GetLastError());
+            }
+        }
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    const QueriedPath* vda = nullptr;
+    while (true) {
+        if (has_added_out) {
+            for (const QueriedPath& q : paths) {
+                if (q.path.targetInfo.adapterId.LowPart == added_out.AdapterLuid.LowPart &&
+                    q.path.targetInfo.adapterId.HighPart == added_out.AdapterLuid.HighPart &&
+                    q.path.targetInfo.id == added_out.TargetId) {
+                    vda = &q;
+                    break;
+                }
+            }
+        }
+        if (!vda) {
+            for (const QueriedPath& q : paths) {
+                if (q.is_virtual && q.active) {
+                    vda = &q;
+                    break;
+                }
+            }
+        }
+        if (!vda) {
+            for (const QueriedPath& q : paths) {
+                if (q.is_virtual) {
+                    vda = &q;
+                    break;
+                }
+            }
+        }
+        if (vda || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        paths = QueryAllAvailablePaths();
+    }
+
+    if (!vda) {
+        log::Warn("host", "EnsureVirtualDisplayActive could not find any virtual display target.");
+        return Status::Fail("No SudoVDA / Virtual Display Driver target found.");
+    }
+
+    DISPLAYCONFIG_PATH_INFO sole = vda->path;
+    sole.flags = DISPLAYCONFIG_PATH_ACTIVE;
+    sole.sourceInfo.modeInfoIdx = kModeInfoIdxInvalid;
+    sole.targetInfo.modeInfoIdx = kModeInfoIdxInvalid;
+    sole.targetInfo.refreshRate.Numerator = static_cast<UINT32>(std::clamp(fps, 30, 240)) * 1000u;
+    sole.targetInfo.refreshRate.Denominator = 1000u;
+
+    UINT32 flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE;
+    LONG rc = SetDisplayConfig(1, &sole, 0, nullptr, flags);
+    if (rc != ERROR_SUCCESS) {
+        sole.targetInfo.refreshRate.Numerator = 0;
+        sole.targetInfo.refreshRate.Denominator = 0;
+        flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+        rc = SetDisplayConfig(1, &sole, 0, nullptr, flags);
+    }
+    if (rc != ERROR_SUCCESS) {
+        log::Warn("host", "EnsureVirtualDisplayActive SetDisplayConfig failed (rc={}).", rc);
+        return Status::Fail("SetDisplayConfig failed re-activating virtual display.");
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::string gdi_name = vda->gdi_name;
+    for (const QueriedPath& q : QueryAllAvailablePaths()) {
+        if (q.active &&
+            ((has_added_out && q.path.targetInfo.adapterId.LowPart == added_out.AdapterLuid.LowPart &&
+              q.path.targetInfo.adapterId.HighPart == added_out.AdapterLuid.HighPart &&
+              q.path.targetInfo.id == added_out.TargetId) ||
+             q.is_virtual) &&
+            !q.gdi_name.empty()) {
+            gdi_name = q.gdi_name;
+            break;
+        }
+    }
+    ApplyGdiMode(gdi_name, width, height, fps, 0, 0, true);
+    active_virtual_gdi_ = gdi_name;
+    log::Info("host", "Virtual display re-isolated on '{}'.", gdi_name);
+
+    VirtualDisplaySession res;
+    res.isolated = true;
+    res.virtual_gdi_name = gdi_name;
+    res.virtual_adapter_name = vda->friendly_name;
+    res.width = width;
+    res.height = height;
+    res.fps = fps;
+    res.previous_displays = backup_entries_;
+    return res;
+}
+
 Status VirtualDisplayManager::RestorePhysicalDisplays() {
     std::lock_guard lock(mutex_);
     Status st;

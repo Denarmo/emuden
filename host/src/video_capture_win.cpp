@@ -203,6 +203,7 @@ struct VideoCapturePipeline::Impl {
     static constexpr std::size_t kMaxSenderQueue = 2;
 
     static constexpr std::size_t kRingSize = 4;
+    ComPtr<IDXGIFactory1> dxgi_factory;
     ComPtr<ID3D11Device> d3d_dev;
     ComPtr<ID3D11DeviceContext> d3d_ctx;
     ComPtr<ID3D11VideoDevice> video_dev;
@@ -248,6 +249,11 @@ struct VideoCapturePipeline::Impl {
     std::deque<AsyncInFlightJob> async_in_flight_queue;
     std::array<bool, kRingSize> slot_in_use{};
     std::atomic<bool> encode_stop{false};
+
+    // Kept across capture-session recycles so RTP/encoder timestamps remain monotonic.
+    std::chrono::steady_clock::time_point stream_start{};
+    std::uint64_t last_sample_pts = 0;
+    bool has_encoded_any = false;
 
     RECT output_desktop_rect{};
     UINT src_width = 0;
@@ -365,6 +371,7 @@ struct VideoCapturePipeline::Impl {
         cursor_shape_dirty = false;
         duplication.Reset();
         target_output.Reset();
+        dxgi_factory.Reset();
         vp.Reset();
         vp_enum.Reset();
         video_ctx.Reset();
@@ -565,15 +572,21 @@ struct VideoCapturePipeline::Impl {
     }
 
     Status InitD3dAndDuplication() {
-        (void)SyncCaptureThreadToInputDesktop();
+        DWORD desk_err = 0;
+        if (!SyncCaptureThreadToInputDesktop(&desk_err)) {
+            log::Warn("host", "Initial SyncCaptureThreadToInputDesktop failed (err={}).", desk_err);
+        }
         ComPtr<IDXGIFactory1> factory;
-        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-            return Status::Fail("CreateDXGIFactory1 failed.");
+        const HRESULT fac_hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+        if (FAILED(fac_hr)) {
+            return Status::Fail(std::format("CreateDXGIFactory1 failed (0x{:08X}).",
+                                            static_cast<unsigned>(fac_hr)));
         }
 
+        const std::string want_gdi = ToLower(params.target_gdi_device);
         ComPtr<IDXGIAdapter1> chosen_adapter;
         ComPtr<IDXGIOutput> chosen_output;
-        const std::string want_gdi = ToLower(params.target_gdi_device);
+        int best_rank = -1;
 
         for (UINT a = 0;; ++a) {
             ComPtr<IDXGIAdapter1> adp;
@@ -586,23 +599,27 @@ struct VideoCapturePipeline::Impl {
                     break;
                 }
                 DXGI_OUTPUT_DESC od{};
-                out->GetDesc(&od);
+                if (FAILED(out->GetDesc(&od))) {
+                    continue;
+                }
+                const bool attached = (od.AttachedToDesktop != FALSE);
+                const bool is_primary =
+                    attached && od.DesktopCoordinates.left == 0 && od.DesktopCoordinates.top == 0;
                 const std::string gdi = ToLower(WideToUtf8(od.DeviceName));
-                if (!chosen_adapter) {
+                int rank = 0;
+                if (attached && !want_gdi.empty() && gdi == want_gdi) {
+                    rank = 4;
+                } else if (is_primary) {
+                    rank = 3;
+                } else if (attached) {
+                    rank = 2;
+                } else {
+                    rank = 1;
+                }
+                if (rank > best_rank) {
+                    best_rank = rank;
                     chosen_adapter = adp;
                     chosen_output = out;
-                }
-                if (!want_gdi.empty() && gdi == want_gdi) {
-                    chosen_adapter = adp;
-                    chosen_output = out;
-                    break;
-                }
-            }
-            if (!want_gdi.empty() && chosen_output) {
-                DXGI_OUTPUT_DESC od{};
-                chosen_output->GetDesc(&od);
-                if (ToLower(WideToUtf8(od.DeviceName)) == want_gdi) {
-                    break;
                 }
             }
         }
@@ -611,12 +628,17 @@ struct VideoCapturePipeline::Impl {
             return Status::Fail("No active DXGI output available for desktop capture.");
         }
 
+        dxgi_factory = factory;
+
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         D3D_FEATURE_LEVEL got_level{};
         const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-        if (FAILED(D3D11CreateDevice(chosen_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels, 2,
-                                     D3D11_SDK_VERSION, &d3d_dev, &got_level, &d3d_ctx))) {
-            return Status::Fail("D3D11CreateDevice failed for host capture.");
+        const HRESULT d3d_hr = D3D11CreateDevice(
+            chosen_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels, 2,
+            D3D11_SDK_VERSION, &d3d_dev, &got_level, &d3d_ctx);
+        if (FAILED(d3d_hr)) {
+            return Status::Fail(std::format("D3D11CreateDevice failed (0x{:08X}).",
+                                            static_cast<unsigned>(d3d_hr)));
         }
 
         ComPtr<ID3D10Multithread> mt;
@@ -635,17 +657,26 @@ struct VideoCapturePipeline::Impl {
         if (FAILED(chosen_output.As(&target_output))) {
             return Status::Fail("IDXGIOutput1 unavailable.");
         }
-        if (FAILED(target_output->DuplicateOutput(d3d_dev.Get(), &duplication))) {
-            return Status::Fail("IDXGIOutputDuplication failed.");
+        const HRESULT dup_hr = target_output->DuplicateOutput(d3d_dev.Get(), &duplication);
+        if (FAILED(dup_hr)) {
+            return Status::Fail(std::format("IDXGIOutputDuplication failed (0x{:08X}).",
+                                            static_cast<unsigned>(dup_hr)));
         }
 
         DXGI_OUTPUT_DESC out_desc{};
         chosen_output->GetDesc(&out_desc);
         output_desktop_rect = out_desc.DesktopCoordinates;
+        if (params.on_capture_rect_changed) {
+            params.on_capture_rect_changed(output_desktop_rect.left, output_desktop_rect.top,
+                                           output_desktop_rect.right, output_desktop_rect.bottom);
+        }
         {
             std::lock_guard lock(stats_mutex);
             stats.capture_gdi = WideToUtf8(out_desc.DeviceName);
         }
+        log::Info("host", "Capture initialized on '{}' ({},{} -> {},{}, want='{}').",
+                  WideToUtf8(out_desc.DeviceName), output_desktop_rect.left, output_desktop_rect.top,
+                  output_desktop_rect.right, output_desktop_rect.bottom, params.target_gdi_device);
 
         DXGI_OUTDUPL_DESC dd{};
         duplication->GetDesc(&dd);
@@ -1113,7 +1144,10 @@ struct VideoCapturePipeline::Impl {
         return _wcsicmp(input_name, thread_name) != 0;
     }
 
-    static bool SyncCaptureThreadToInputDesktop() {
+    static bool SyncCaptureThreadToInputDesktop(DWORD* out_err = nullptr) {
+        if (out_err) {
+            *out_err = 0;
+        }
         HDESK desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
         if (!desk) {
             desk = OpenInputDesktop(0, FALSE,
@@ -1125,9 +1159,15 @@ struct VideoCapturePipeline::Impl {
             desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
         }
         if (!desk) {
+            if (out_err) {
+                *out_err = GetLastError();
+            }
             return false;
         }
         const BOOL ok = SetThreadDesktop(desk);
+        if (!ok && out_err) {
+            *out_err = GetLastError();
+        }
         CloseDesktop(desk);
         return ok != FALSE;
     }
@@ -1151,25 +1191,36 @@ struct VideoCapturePipeline::Impl {
             want_gdi = ToLower(params.target_gdi_device);
         }
 
-        ComPtr<IDXGIOutput> first_out;
-        ComPtr<IDXGIOutput> matched_out;
+        ComPtr<IDXGIOutput> chosen;
+        int best_rank = -1;
         for (UINT o = 0;; ++o) {
             ComPtr<IDXGIOutput> out;
             if (adapter->EnumOutputs(o, &out) == DXGI_ERROR_NOT_FOUND) {
                 break;
             }
-            if (!first_out) {
-                first_out = out;
+            DXGI_OUTPUT_DESC od{};
+            if (FAILED(out->GetDesc(&od))) {
+                continue;
             }
-            if (!want_gdi.empty()) {
-                DXGI_OUTPUT_DESC od{};
-                if (SUCCEEDED(out->GetDesc(&od)) && ToLower(WideToUtf8(od.DeviceName)) == want_gdi) {
-                    matched_out = out;
-                    break;
-                }
+            const bool attached = (od.AttachedToDesktop != FALSE);
+            const bool is_primary =
+                attached && od.DesktopCoordinates.left == 0 && od.DesktopCoordinates.top == 0;
+            const std::string gdi = ToLower(WideToUtf8(od.DeviceName));
+            int rank = 0;
+            if (attached && !want_gdi.empty() && gdi == want_gdi) {
+                rank = 4;
+            } else if (is_primary) {
+                rank = 3;
+            } else if (attached) {
+                rank = 2;
+            } else {
+                rank = 1;
+            }
+            if (rank > best_rank) {
+                best_rank = rank;
+                chosen = out;
             }
         }
-        ComPtr<IDXGIOutput> chosen = matched_out ? matched_out : first_out;
         if (!chosen) {
             return false;
         }
@@ -1181,31 +1232,46 @@ struct VideoCapturePipeline::Impl {
         return true;
     }
 
-    bool TryRecreateDuplication(int& consecutive_failures) {
-        (void)SyncCaptureThreadToInputDesktop();
-        if (!target_output) {
-            if (!RefreshTargetOutput()) {
-                ++consecutive_failures;
-                return false;
-            }
-        }
-        HRESULT hr = target_output->DuplicateOutput(d3d_dev.Get(), &duplication);
-        if (FAILED(hr)) {
+    bool TryRecreateDuplication(int& consecutive_failures,
+                                bool& out_desk_ok,
+                                DWORD& out_desk_err,
+                                bool& out_factory_current,
+                                HRESULT& out_dupl_hr) {
+        out_desk_err = 0;
+        out_desk_ok = SyncCaptureThreadToInputDesktop(&out_desk_err);
+        out_factory_current = (!dxgi_factory || dxgi_factory->IsCurrent() != FALSE);
+        out_dupl_hr = S_OK;
+        if (!out_desk_ok || !out_factory_current) {
             ++consecutive_failures;
-            if (consecutive_failures >= 6 && (consecutive_failures % 6) == 0) {
-                if (RefreshTargetOutput()) {
-                    hr = target_output->DuplicateOutput(d3d_dev.Get(), &duplication);
-                }
-            }
-            if (FAILED(hr)) {
-                duplication.Reset();
-                return false;
-            }
+            duplication.Reset();
+            return false;
+        }
+        if (!target_output && !RefreshTargetOutput()) {
+            ++consecutive_failures;
+            out_dupl_hr = DXGI_ERROR_NOT_FOUND;
+            return false;
+        }
+        out_dupl_hr = target_output->DuplicateOutput(d3d_dev.Get(), &duplication);
+        if (FAILED(out_dupl_hr)) {
+            ++consecutive_failures;
+            duplication.Reset();
+            return false;
         }
         consecutive_failures = 0;
         DXGI_OUTPUT_DESC od{};
         if (SUCCEEDED(target_output->GetDesc(&od))) {
+            const bool rect_changed =
+                od.DesktopCoordinates.left != output_desktop_rect.left ||
+                od.DesktopCoordinates.top != output_desktop_rect.top ||
+                od.DesktopCoordinates.right != output_desktop_rect.right ||
+                od.DesktopCoordinates.bottom != output_desktop_rect.bottom;
             output_desktop_rect = od.DesktopCoordinates;
+            if (rect_changed && params.on_capture_rect_changed) {
+                params.on_capture_rect_changed(output_desktop_rect.left, output_desktop_rect.top,
+                                               output_desktop_rect.right, output_desktop_rect.bottom);
+            }
+            std::lock_guard lock(stats_mutex);
+            stats.capture_gdi = WideToUtf8(od.DeviceName);
         }
         DXGI_OUTDUPL_DESC new_dd{};
         duplication->GetDesc(&new_dd);
@@ -2375,7 +2441,13 @@ struct VideoCapturePipeline::Impl {
         }
     }
 
-    void RunCaptureLoop() {
+    bool RunCaptureSession(int& consecutive_init_failures) {
+        // Attach this brand-new thread to the active input desktop before COM/MF/D3D11/NVENC so
+        // SetThreadDesktop succeeds cleanly (no owned windows or hooks yet).
+        DWORD init_desk_err = 0;
+        if (!SyncCaptureThreadToInputDesktop(&init_desk_err)) {
+            log::Warn("host", "Capture session initial SetThreadDesktop failed (err={}).", init_desk_err);
+        }
         timeBeginPeriod(1);
         DWORD mmcss_task = 0;
         HANDLE avrt_handle = AvSetMmThreadCharacteristicsW(L"Capture", &mmcss_task);
@@ -2385,7 +2457,7 @@ struct VideoCapturePipeline::Impl {
         const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_LITE);
 
-        const auto fail_exit = [&] {
+        const auto cleanup = [&] {
             encode_stop.store(true);
             encode_cv.notify_all();
             if (encode_thread.joinable()) {
@@ -2408,26 +2480,35 @@ struct VideoCapturePipeline::Impl {
             }
         };
 
-        Status d3d_st = Status::Fail("D3D11 init failed.");
-        for (int attempt = 0; attempt < 3 && !stop.load(); ++attempt) {
-            d3d_st = InitD3dAndDuplication();
-            if (d3d_st.ok) {
-                break;
-            }
-            ReleaseMediaResources();
-            if (attempt + 1 < 3 && !stop.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(150));
-            }
-        }
+        const Status d3d_st = InitD3dAndDuplication();
         if (!d3d_st.ok) {
-            SetError(d3d_st.error);
-            fail_exit();
-            return;
+            ++consecutive_init_failures;
+            if (consecutive_init_failures == 1 || (consecutive_init_failures % 5) == 0) {
+                log::Warn("host", "Capture D3D/DXGI init failed (attempt {}): {}",
+                          consecutive_init_failures, d3d_st.error);
+            }
+            if (consecutive_init_failures > 10) {
+                std::lock_guard lock(stats_mutex);
+                stats.last_error = d3d_st.error;
+            }
+            cleanup();
+            return !stop.load();
         }
         if (const Status enc_st = InitEncoder(); !enc_st.ok) {
-            SetError(enc_st.error);
-            fail_exit();
-            return;
+            ++consecutive_init_failures;
+            log::Warn("host", "Capture encoder init failed (attempt {}): {}",
+                      consecutive_init_failures, enc_st.error);
+            if (consecutive_init_failures > 10) {
+                std::lock_guard lock(stats_mutex);
+                stats.last_error = enc_st.error;
+            }
+            cleanup();
+            return !stop.load();
+        }
+        consecutive_init_failures = 0;
+        {
+            std::lock_guard lock(stats_mutex);
+            stats.last_error.clear();
         }
 
         const bool use_async_nvenc_events = nvenc.Active() && nvenc.AsyncEnabled();
@@ -2446,23 +2527,43 @@ struct VideoCapturePipeline::Impl {
         // Keep a sparse heartbeat when the desktop is completely idle so late joiners and
         // static screens stay alive without wasting bitrate re-encoding stale game frames.
         const auto idle_keepalive = std::chrono::milliseconds(100);
-        const auto stream_start = std::chrono::steady_clock::now();
-        auto last_encode_time = stream_start - idle_keepalive;
+        auto last_encode_time = std::chrono::steady_clock::now() - idle_keepalive;
         CaptureRatePacer pacer;
         pacer.Reset(target_fps, 0);
-        std::uint64_t last_sample_pts = 0;
-        bool has_encoded_any = false;
         bool has_converted_frame = false;
         bool has_desktop_frame = false;
         bool deferred_fresh_frame = false;
         bool in_flight_full_last = false;
-        auto deferred_acq_time = stream_start;
+        auto deferred_acq_time = std::chrono::steady_clock::now();
         bool prev_cursor_visible = false;
         int prev_cursor_x = 0;
         int prev_cursor_y = 0;
-        auto fps_window_start = stream_start;
+        auto fps_window_start = std::chrono::steady_clock::now();
         std::uint64_t prev_encoded_frames = 0;
         std::uint64_t prev_unique_frames = 0;
+        {
+            std::lock_guard lock(stats_mutex);
+            prev_encoded_frames = stats.frames_encoded;
+            prev_unique_frames = stats.unique_frames_captured;
+        }
+
+        auto update_fps_window = [&] {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - fps_window_start >= std::chrono::seconds(1)) {
+                const double dt = std::chrono::duration<double>(now - fps_window_start).count();
+                std::lock_guard lock(stats_mutex);
+                const std::uint64_t enc_delta = stats.frames_encoded - prev_encoded_frames;
+                const std::uint64_t uniq_delta = stats.unique_frames_captured - prev_unique_frames;
+                stats.encoded_fps = static_cast<double>(enc_delta) / dt;
+                stats.unique_fps = static_cast<double>(uniq_delta) / dt;
+                stats.cursor_visible = cursor_visible;
+                stats.cursor_x = cursor_x;
+                stats.cursor_y = cursor_y;
+                prev_encoded_frames = stats.frames_encoded;
+                prev_unique_frames = stats.unique_frames_captured;
+                fps_window_start = now;
+            }
+        };
 
         auto elapsed_us_since_start = [&](std::chrono::steady_clock::time_point tp) -> std::uint64_t {
             if (tp <= stream_start) {
@@ -2544,12 +2645,37 @@ struct VideoCapturePipeline::Impl {
             duplication.Reset();
         };
 
+        bool needs_reinit = false;
+        auto try_recover_or_recycle = [&](HRESULT acr_hr) -> bool {
+            bool desk_ok = true;
+            DWORD desk_err = 0;
+            bool factory_current = true;
+            HRESULT dupl_hr = S_OK;
+            if (TryRecreateDuplication(dupl_recreate_failures, desk_ok, desk_err, factory_current, dupl_hr)) {
+                return false;
+            }
+            const CaptureRecoveryCheck chk{
+                desk_ok, factory_current, dupl_recreate_failures, static_cast<std::uint32_t>(acr_hr)};
+            if (ShouldRecycleCaptureSession(chk)) {
+                log::Warn("host",
+                          "Recycling capture session (acr=0x{:08X}, desk_ok={}, desk_err={}, "
+                          "factory_current={}, dupl_hr=0x{:08X}, fails={}).",
+                          static_cast<unsigned>(acr_hr), desk_ok, desk_err, factory_current,
+                          static_cast<unsigned>(dupl_hr), dupl_recreate_failures);
+                needs_reinit = true;
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            return false;
+        };
+
         while (!stop.load()) {
             if (!duplication) {
-                if (!TryRecreateDuplication(dupl_recreate_failures)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
-                    continue;
+                if (try_recover_or_recycle(S_OK)) {
+                    break;
                 }
+                update_fps_window();
+                continue;
             }
             ComPtr<IDXGIResource> res;
             DXGI_OUTDUPL_FRAME_INFO fi{};
@@ -2568,20 +2694,30 @@ struct VideoCapturePipeline::Impl {
             const auto acq_done = std::chrono::steady_clock::now();
             if (acr == DXGI_ERROR_ACCESS_LOST) {
                 reset_duplication_state();
-                if (!TryRecreateDuplication(dupl_recreate_failures)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                if (try_recover_or_recycle(acr)) {
+                    break;
                 }
+                update_fps_window();
                 continue;
             }
             if (FAILED(acr)) {
+                if (ShouldRecycleCaptureSession(
+                        {true, true, 0, static_cast<std::uint32_t>(acr)})) {
+                    log::Warn("host", "AcquireNextFrame fatal HRESULT=0x{:08X}; recycling capture session.",
+                              static_cast<unsigned>(acr));
+                    needs_reinit = true;
+                    break;
+                }
                 const std::uint64_t now_desk_ms = NowSteadyMs();
                 if (now_desk_ms < last_desk_check_ms || (now_desk_ms - last_desk_check_ms) >= 100ULL) {
                     last_desk_check_ms = now_desk_ms;
-                    if (IsThreadDesktopDifferentFromInputDesktop()) {
+                    if (IsThreadDesktopDifferentFromInputDesktop() ||
+                        (dxgi_factory && dxgi_factory->IsCurrent() == FALSE)) {
                         reset_duplication_state();
-                        if (!TryRecreateDuplication(dupl_recreate_failures)) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                        if (try_recover_or_recycle(acr)) {
+                            break;
                         }
+                        update_fps_window();
                         continue;
                     }
                 }
@@ -2839,26 +2975,60 @@ struct VideoCapturePipeline::Impl {
                 }
             }
 
-            const auto now = std::chrono::steady_clock::now();
-            if (now - fps_window_start >= std::chrono::seconds(1)) {
-                const double dt = std::chrono::duration<double>(now - fps_window_start).count();
-                std::lock_guard lock(stats_mutex);
-                const std::uint64_t enc_delta = stats.frames_encoded - prev_encoded_frames;
-                const std::uint64_t uniq_delta = stats.unique_frames_captured - prev_unique_frames;
-                stats.encoded_fps = static_cast<double>(enc_delta) / dt;
-                stats.unique_fps = static_cast<double>(uniq_delta) / dt;
-                stats.cursor_visible = cursor_visible;
-                stats.cursor_x = cursor_x;
-                stats.cursor_y = cursor_y;
-                prev_encoded_frames = stats.frames_encoded;
-                prev_unique_frames = stats.unique_frames_captured;
-                fps_window_start = now;
-            }
+            update_fps_window();
         }
 
-        fail_exit();
+        cleanup();
+        return needs_reinit && !stop.load();
+    }
+
+    void RunCaptureSupervisor() {
+        stream_start = std::chrono::steady_clock::now();
+        last_sample_pts = 0;
+        has_encoded_any = false;
+        int consecutive_init_failures = 0;
+
+        while (!stop.load()) {
+            bool needs_reinit = false;
+            std::thread session_worker([&] {
+                needs_reinit = RunCaptureSession(consecutive_init_failures);
+            });
+            session_worker.join();
+            if (!needs_reinit || stop.load()) {
+                break;
+            }
+            const int sleep_ms = std::clamp(120 + consecutive_init_failures * 40, 120, 350);
+            for (int slept = 0; slept < sleep_ms && !stop.load(); slept += 20) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            if (stop.load()) {
+                break;
+            }
+            if (params.on_capture_recovery) {
+                const std::string next_gdi = params.on_capture_recovery();
+                params.target_gdi_device = next_gdi;
+                log::Info("host", "Capture recovery target_gdi='{}'.", next_gdi);
+            }
+            force_idr_burst.store(3);
+            idr_requested.store(true);
+        }
     }
 };
+
+bool ShouldRecycleCaptureSession(const CaptureRecoveryCheck& c) {
+    if (!c.set_desktop_ok || !c.factory_is_current || c.consecutive_dupl_failures >= 3) {
+        return true;
+    }
+    switch (c.last_acquire_hr) {
+    case 0x887A0001u: // DXGI_ERROR_INVALID_CALL
+    case 0x887A0005u: // DXGI_ERROR_DEVICE_REMOVED
+    case 0x887A0007u: // DXGI_ERROR_DEVICE_RESET
+    case 0x887A0028u: // DXGI_ERROR_SESSION_DISCONNECTED
+        return true;
+    default:
+        return false;
+    }
+}
 
 VideoCapturePipeline::VideoCapturePipeline() = default;
 
@@ -2930,7 +3100,7 @@ Status VideoCapturePipeline::Start(const VideoStreamParams& params) {
         impl_->idr_requested.store(true);
         running_.store(true);
         impl_->sender_thread = std::thread(&Impl::RunSenderThread, impl_.get());
-        impl_->capture_thread = std::thread(&Impl::RunCaptureLoop, impl_.get());
+        impl_->capture_thread = std::thread(&Impl::RunCaptureSupervisor, impl_.get());
         return {};
     }
 
@@ -2944,7 +3114,7 @@ Status VideoCapturePipeline::Start(const VideoStreamParams& params) {
     }
     running_.store(true);
     impl_->sender_thread = std::thread(&Impl::RunSenderThread, impl_.get());
-    impl_->capture_thread = std::thread(&Impl::RunCaptureLoop, impl_.get());
+    impl_->capture_thread = std::thread(&Impl::RunCaptureSupervisor, impl_.get());
     return {};
 }
 

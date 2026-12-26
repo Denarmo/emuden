@@ -92,7 +92,22 @@ struct VideoStreamParams {
     std::string target_gdi_device; // e.g., "\\.\DISPLAY4"
     std::string client_ip;
     std::uint16_t video_bind_port = 0; // 0 = auto bind near 47998/47968
+    /// Optional callback invoked before recreating D3D11/DXGI on a fresh capture thread (e.g.
+    /// after Windows sign-in). Returns the preferred GDI device name, or empty for primary.
+    std::function<std::string()> on_capture_recovery;
+    /// Optional callback invoked when the captured monitor's desktop coordinates change.
+    std::function<void(int left, int top, int right, int bottom)> on_capture_rect_changed;
 };
+
+struct CaptureRecoveryCheck {
+    bool set_desktop_ok = true;
+    bool factory_is_current = true;
+    int consecutive_dupl_failures = 0;
+    std::uint32_t last_acquire_hr = 0;
+};
+
+/// Returns true when DXGI recovery must recycle onto a brand-new capture thread and D3D11 device.
+bool ShouldRecycleCaptureSession(const CaptureRecoveryCheck& c);
 
 struct CursorVisibilityInput {
     bool has_dxgi_pointer = false;

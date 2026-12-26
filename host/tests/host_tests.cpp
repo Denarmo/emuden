@@ -305,6 +305,26 @@ TEST_CASE("AppendSynthesizedKeyEventsForChar emits real virtual keys for PIN/ASC
     AppendSynthesizedKeyEventsForChar(L'\r', -1, 0, 0x2A, out);
     CHECK(out.empty());
 }
+
+TEST_CASE("ShouldRecycleCaptureSession triggers clean thread/device recycle on desktop/topology failures") {
+    // Healthy state and first two transient ACCESS_LOST retries stay in-place.
+    CHECK_FALSE(ShouldRecycleCaptureSession({true, true, 0, 0}));
+    CHECK_FALSE(ShouldRecycleCaptureSession({true, true, 2, 0x887A0026u})); // DXGI_ERROR_ACCESS_LOST
+    CHECK_FALSE(ShouldRecycleCaptureSession({true, true, 0, 0x887A0027u})); // DXGI_ERROR_WAIT_TIMEOUT
+
+    // SetThreadDesktop failure (ERROR_BUSY) or stale IDXGIFactory1 forces recycle.
+    CHECK(ShouldRecycleCaptureSession({false, true, 1, 0x887A0026u}));
+    CHECK(ShouldRecycleCaptureSession({true, false, 1, 0x887A0026u}));
+
+    // Three consecutive DuplicateOutput failures force recycle.
+    CHECK(ShouldRecycleCaptureSession({true, true, 3, 0x887A0026u}));
+
+    // Fatal AcquireNextFrame HRESULTs force immediate recycle.
+    CHECK(ShouldRecycleCaptureSession({true, true, 0, 0x887A0005u})); // DXGI_ERROR_DEVICE_REMOVED
+    CHECK(ShouldRecycleCaptureSession({true, true, 0, 0x887A0007u})); // DXGI_ERROR_DEVICE_RESET
+    CHECK(ShouldRecycleCaptureSession({true, true, 0, 0x887A0001u})); // DXGI_ERROR_INVALID_CALL
+    CHECK(ShouldRecycleCaptureSession({true, true, 0, 0x887A0028u})); // DXGI_ERROR_SESSION_DISCONNECTED
+}
 #endif
 
 } // namespace

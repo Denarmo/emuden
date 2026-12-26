@@ -658,8 +658,12 @@ struct HostServer::Impl {
         sess->hdr = sdp.hdr;
 
         std::string capture_gdi;
+        int vd_w = sess->width;
+        int vd_h = sess->height;
         if (sess->use_virtual_display && vdisplay && vdisplay->IsVirtualDisplayAvailable()) {
             const DisplayResolution vd_res = ResolveVirtualDisplaySize(sess->width, sess->height);
+            vd_w = vd_res.width;
+            vd_h = vd_res.height;
             if (auto vd = vdisplay->IsolateVirtualDisplay(vd_res.width, vd_res.height, sess->fps)) {
                 capture_gdi = vd->virtual_gdi_name;
             } else {
@@ -800,6 +804,33 @@ struct HostServer::Impl {
             vp.target_gdi_device = capture_gdi;
             vp.client_ip = sess->client_ip;
             vp.video_bind_port = 0;
+            vp.on_capture_recovery = [this, sess, vd_w, vd_h, vd_fps = sess->fps]() -> std::string {
+                if (!sess->use_virtual_display || !vdisplay || !vdisplay->IsIsolated()) {
+                    return {};
+                }
+                bool on_default_desktop = true;
+                if (HDESK desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS)) {
+                    wchar_t name[64]{};
+                    DWORD len = 0;
+                    if (GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &len)) {
+                        on_default_desktop = (_wcsicmp(name, L"Default") == 0);
+                    }
+                    CloseDesktop(desk);
+                }
+                if (!on_default_desktop) {
+                    return vdisplay->ActiveVirtualGdiName();
+                }
+                if (auto vd = vdisplay->EnsureVirtualDisplayActive(vd_w, vd_h, vd_fps)) {
+                    return vd->virtual_gdi_name;
+                }
+                log::Warn("host", "EnsureVirtualDisplayActive failed during recovery; falling back to primary display.");
+                return {};
+            };
+            vp.on_capture_rect_changed = [sess](int l, int t, int r, int b) {
+                if (sess->input) {
+                    sess->input->SetCaptureMonitorRect({l, t, r, b});
+                }
+            };
             (void)sess->video->Start(vp);
         }
     }

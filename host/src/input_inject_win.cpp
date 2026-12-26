@@ -134,7 +134,7 @@ bool RectsDifferSignificantly(const streaming::TextInputFocusEvent& a,
 }
 
 bool IsActiveInputDesktopNonDefault();
-void EnsureThreadOnActiveInputDesktop(bool force = false);
+bool EnsureThreadOnActiveInputDesktop(bool force = false);
 
 bool TapWindowMatchesForeground(int tap_x, int tap_y, HWND fg_hwnd) {
     if (!fg_hwnd) {
@@ -362,6 +362,25 @@ private:
     }
 
     void Run() {
+        while (!stop_.load(std::memory_order_acquire)) {
+            bool needs_recycle = false;
+            std::thread session_thread([&] {
+                needs_recycle = RunSession();
+            });
+            session_thread.join();
+            if (!needs_recycle || stop_.load(std::memory_order_acquire)) {
+                break;
+            }
+            std::unique_lock lock(mu_);
+            cv_.wait_for(lock, std::chrono::milliseconds(200), [&] {
+                return stop_.load(std::memory_order_acquire);
+            });
+        }
+    }
+
+    bool RunSession() {
+        bool needs_recycle = false;
+        (void)EnsureThreadOnActiveInputDesktop(true);
         const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         {
             ComPtr<IUIAutomation> uia;
@@ -446,7 +465,12 @@ private:
                     }
                 }
 
-                EnsureThreadOnActiveInputDesktop(false);
+                if (!EnsureThreadOnActiveInputDesktop(false)) {
+                    // Thread desktop switch failed (e.g. ERROR_BUSY after Winlogon -> Default).
+                    // Recycle onto a fresh thread with no UIA/COM desktop attachment.
+                    needs_recycle = true;
+                    break;
+                }
                 const ScreenRect monitor = get_monitor_ ? get_monitor_() : ScreenRect{};
                 streaming::TextInputFocusEvent cur{};
                 cur.focus_seq = focus_seq;
@@ -661,6 +685,7 @@ private:
         if (com_hr == S_OK || com_hr == S_FALSE) {
             CoUninitialize();
         }
+        return needs_recycle;
     }
 
     std::mutex mu_;
@@ -768,14 +793,15 @@ std::uint64_t NowInputSteadyMs() {
             .count());
 }
 
-void EnsureThreadOnActiveInputDesktop(bool force) {
+bool EnsureThreadOnActiveInputDesktop(bool force) {
     thread_local std::uint64_t tls_last_sync_ms = 0;
     thread_local wchar_t tls_desktop_name[64]{};
+    thread_local bool tls_last_ok = false;
 
     const std::uint64_t now_ms = NowInputSteadyMs();
-    if (!force && tls_last_sync_ms != 0 && now_ms >= tls_last_sync_ms &&
+    if (!force && tls_last_ok && tls_last_sync_ms != 0 && now_ms >= tls_last_sync_ms &&
         (now_ms - tls_last_sync_ms) < 35ULL) {
-        return;
+        return true;
     }
     tls_last_sync_ms = now_ms;
 
@@ -787,28 +813,128 @@ void EnsureThreadOnActiveInputDesktop(bool force) {
         desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
     }
     if (!desk) {
-        return;
+        tls_last_ok = false;
+        return false;
     }
     wchar_t name[64]{};
     DWORD len = 0;
     const bool got_name =
         GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &len) != FALSE;
+    bool ok = true;
     if (force || !got_name || _wcsicmp(name, tls_desktop_name) != 0) {
-        if (SetThreadDesktop(desk) && got_name) {
-            wcsncpy_s(tls_desktop_name, name, _TRUNCATE);
+        if (SetThreadDesktop(desk)) {
+            if (got_name) {
+                wcsncpy_s(tls_desktop_name, name, _TRUNCATE);
+            }
+            ok = true;
+        } else {
+            ok = false;
         }
     }
     CloseDesktop(desk);
+    tls_last_ok = ok;
+    return ok;
+}
+
+// Fallback worker that never calls InitializeTouchInjection, CoInitialize, or GetDC so
+// SetThreadDesktop always succeeds across Winlogon <-> Default even if enet_thread gets pinned.
+class CleanDesktopInputDispatcher {
+public:
+    ~CleanDesktopInputDispatcher() {
+        {
+            std::lock_guard lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    UINT Send(std::span<const INPUT> inputs) {
+        if (inputs.empty()) {
+            return 0;
+        }
+        std::unique_lock lock(mu_);
+        if (!worker_.joinable() && !stop_) {
+            worker_ = std::thread(&CleanDesktopInputDispatcher::Loop, this);
+        }
+        if (stop_) {
+            return 0;
+        }
+        const std::uint64_t my_id = ++next_id_;
+        pending_.assign(inputs.begin(), inputs.end());
+        has_job_ = true;
+        cv_.notify_one();
+        done_cv_.wait(lock, [&] { return stop_ || completed_id_ >= my_id; });
+        return last_sent_;
+    }
+
+private:
+    void Loop() {
+        while (true) {
+            std::vector<INPUT> batch;
+            std::uint64_t job_id = 0;
+            {
+                std::unique_lock lock(mu_);
+                cv_.wait(lock, [&] { return stop_ || has_job_; });
+                if (stop_ && !has_job_) {
+                    break;
+                }
+                batch = std::move(pending_);
+                pending_.clear();
+                has_job_ = false;
+                job_id = next_id_;
+            }
+            (void)EnsureThreadOnActiveInputDesktop(true);
+            UINT sent = SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
+            if (sent == 0) {
+                (void)EnsureThreadOnActiveInputDesktop(true);
+                sent = SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
+            }
+            {
+                std::lock_guard lock(mu_);
+                last_sent_ = sent;
+                completed_id_ = job_id;
+            }
+            done_cv_.notify_all();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::vector<INPUT> pending_;
+    bool has_job_ = false;
+    bool stop_ = false;
+    std::uint64_t next_id_ = 0;
+    std::uint64_t completed_id_ = 0;
+    UINT last_sent_ = 0;
+    std::thread worker_;
+};
+
+void SendInputBatchReliable(std::span<INPUT> inputs) {
+    if (inputs.empty()) {
+        return;
+    }
+    static CleanDesktopInputDispatcher fallback_dispatcher;
+    // Sync before SendInput because Windows can return 1 while silently dropping input aimed at an
+    // inactive desktop (such as UAC Winlogon or post-sign-in Default).
+    if (EnsureThreadOnActiveInputDesktop(false)) {
+        if (SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) > 0) {
+            return;
+        }
+        if (EnsureThreadOnActiveInputDesktop(true)) {
+            if (SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) > 0) {
+                return;
+            }
+        }
+    }
+    (void)fallback_dispatcher.Send(inputs);
 }
 
 void SendInputReliable(INPUT& in) {
-    // Sync before SendInput because Windows can return 1 while silently dropping input aimed at an
-    // inactive desktop (such as UAC Winlogon).
-    EnsureThreadOnActiveInputDesktop(false);
-    if (SendInput(1, &in, sizeof(INPUT)) == 0) {
-        EnsureThreadOnActiveInputDesktop(true);
-        (void)SendInput(1, &in, sizeof(INPUT));
-    }
+    SendInputBatchReliable(std::span<INPUT>(&in, 1));
 }
 
 } // namespace
@@ -1191,10 +1317,7 @@ struct WinInputInjector::Impl {
             }
             inputs.push_back(in);
         }
-        if (SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT)) == 0) {
-            EnsureThreadOnActiveInputDesktop(true);
-            (void)SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
-        }
+        SendInputBatchReliable(inputs);
     }
 
     HMODULE vigem_dll = nullptr;

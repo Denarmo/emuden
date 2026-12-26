@@ -58,6 +58,10 @@ public:
     /// display at `(width x height @ fps)`, and returns its GDI device name.
     Result<VirtualDisplaySession> IsolateVirtualDisplay(int width, int height, int fps);
 
+    /// Re-applies virtual display isolation if Windows sign-in reloaded CCD topology and
+    /// deactivated the virtual monitor or re-enabled physical monitors.
+    Result<VirtualDisplaySession> EnsureVirtualDisplayActive(int width, int height, int fps);
+
     /// Restores the physical monitors saved during `IsolateVirtualDisplay`.
     Status RestorePhysicalDisplays();
 

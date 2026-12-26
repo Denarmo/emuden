@@ -772,6 +772,12 @@ int RunHostWorker(const std::filesystem::path& user_data_dir) {
     HANDLE stop_ev_global = CreateEventW(nullptr, TRUE, FALSE, L"Global\\EmuDENHostWorkerStop");
 
     const std::filesystem::path data_dir = user_data_dir.empty() ? DefaultUserDataDir() : user_data_dir;
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(HostDir(data_dir), ec);
+        log::SetFile(HostDir(data_dir) / "host.log");
+    }
+    log::Info("host", "EmuDEN Host worker starting (data_dir='{}').", PathToUtf8(data_dir));
     HostServer server(data_dir);
     server.SetRestartCallback([&] {
         g_console_stop.store(true);
