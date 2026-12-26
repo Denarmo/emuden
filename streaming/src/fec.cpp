@@ -16,6 +16,7 @@ struct NanoRsGfTables {
     std::array<std::uint8_t, 512> exp{};
     std::array<std::uint8_t, 256> log{};
     std::array<std::uint8_t, 256> inv{};
+    std::array<std::array<std::uint8_t, 256>, 256> mul{};
 
     NanoRsGfTables() {
         int x = 1;
@@ -34,6 +35,13 @@ struct NanoRsGfTables {
         for (int a = 1; a < 256; ++a) {
             inv[static_cast<std::size_t>(a)] = exp[255u - static_cast<std::size_t>(log[a])];
         }
+        for (int a = 1; a < 256; ++a) {
+            const std::size_t log_a = log[static_cast<std::size_t>(a)];
+            for (int b = 1; b < 256; ++b) {
+                mul[static_cast<std::size_t>(a)][static_cast<std::size_t>(b)] =
+                    exp[log_a + log[static_cast<std::size_t>(b)]];
+            }
+        }
     }
 };
 
@@ -43,11 +51,7 @@ const NanoRsGfTables& RsGf() {
 }
 
 std::uint8_t RsMul(std::uint8_t a, std::uint8_t b) {
-    if (a == 0 || b == 0) {
-        return 0;
-    }
-    const auto& t = RsGf();
-    return t.exp[static_cast<std::size_t>(t.log[a]) + static_cast<std::size_t>(t.log[b])];
+    return RsGf().mul[a][b];
 }
 
 // Matches nanors/rs.c: p[j * ds + i] = GF2_8_INV[(ps + i) ^ j]
@@ -67,13 +71,9 @@ void RsMulAddSpan(std::vector<std::uint8_t>& dst, std::span<const std::uint8_t> 
         }
         return;
     }
-    const auto& t = RsGf();
-    const std::size_t log_c = t.log[coeff];
+    const auto& row = RsGf().mul[coeff];
     for (std::size_t i = 0; i < n; ++i) {
-        const std::uint8_t s = src[i];
-        if (s != 0) {
-            dst[i] ^= t.exp[static_cast<std::size_t>(t.log[s]) + log_c];
-        }
+        dst[i] ^= row[src[i]];
     }
 }
 

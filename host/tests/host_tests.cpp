@@ -3,11 +3,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -834,6 +838,249 @@ TEST_CASE("Direct NvEncEncoder initializes 10-bit P010 ring and encodes IDR + P-
     CHECK_FALSE(bs1.empty());
     enc.Shutdown();
     CHECK_FALSE(enc.Active());
+}
+
+TEST_CASE("CaptureRatePacer absorbs 120 Hz jitter and bursts while capping 240 Hz streams") {
+    CaptureRatePacer pacer;
+    pacer.Reset(120, 0);
+
+    // Alternating 11.5 ms / 5.1 ms 120 Hz jitter over 60 frames must accept every frame.
+    std::uint64_t t = 0;
+    int jitter_accepted = 0;
+    for (int i = 0; i < 60; ++i) {
+        if (i > 0) {
+            t += (i % 2 == 1) ? 11500ULL : 5100ULL;
+        }
+        if (pacer.TryConsume(t)) {
+            ++jitter_accepted;
+        }
+    }
+    CHECK(jitter_accepted == 60);
+
+    // 27 Hz desktop (~37 ms) followed by a 2 ms burst must accept both frames.
+    pacer.Reset(120, 0);
+    CHECK(pacer.TryConsume(0));
+    CHECK(pacer.TryConsume(37000));
+    CHECK(pacer.TryConsume(39000));
+
+    // Sustained 240 Hz input (4166.7 us) over 1 s must cap cleanly around 120 Hz.
+    pacer.Reset(120, 0);
+    int cap_accepted = 0;
+    bool saw_wait = false;
+    for (int i = 0; i < 240; ++i) {
+        const std::uint64_t now_us = static_cast<std::uint64_t>((i * 1000000ULL) / 240ULL);
+        if (pacer.TryConsume(now_us)) {
+            ++cap_accepted;
+        } else if (pacer.WaitMsUntilReady(now_us) >= 1u) {
+            saw_wait = true;
+        }
+    }
+    CHECK(cap_accepted >= 118);
+    CHECK(cap_accepted <= 124);
+    CHECK(saw_wait);
+}
+
+TEST_CASE("Direct NvEncEncoder sustains 1080p120 AV1 10-bit async encode with D3D11 VideoProcessorBlt") {
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL got{};
+    if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                 levels, 2, D3D11_SDK_VERSION, &dev, &got, &ctx))) {
+        WARN("Skipping NVENC 1080p120 benchmark: no hardware D3D11 device.");
+        return;
+    }
+
+    if (!NvEncEncoder::Probe10BitSupport(dev.Get(), streaming::Codec::Av1)) {
+        WARN("Skipping NVENC 1080p120 AV1 10-bit benchmark: AV1 10-bit NVENC unavailable on this GPU.");
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11VideoDevice> vdev;
+    Microsoft::WRL::ComPtr<ID3D11VideoContext> vctx;
+    REQUIRE(SUCCEEDED(dev.As(&vdev)));
+    REQUIRE(SUCCEEDED(ctx.As(&vctx)));
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc{};
+    cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cdesc.InputWidth = 1920;
+    cdesc.InputHeight = 1080;
+    cdesc.OutputWidth = 1920;
+    cdesc.OutputHeight = 1080;
+    cdesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> vp_enum;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessor> vp;
+    REQUIRE(SUCCEEDED(vdev->CreateVideoProcessorEnumerator(&cdesc, &vp_enum)));
+    REQUIRE(SUCCEEDED(vdev->CreateVideoProcessor(vp_enum.Get(), 0, &vp)));
+
+    D3D11_TEXTURE2D_DESC bgra_desc{};
+    bgra_desc.Width = 1920;
+    bgra_desc.Height = 1080;
+    bgra_desc.MipLevels = 1;
+    bgra_desc.ArraySize = 1;
+    bgra_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bgra_desc.SampleDesc.Count = 1;
+    bgra_desc.Usage = D3D11_USAGE_DEFAULT;
+    bgra_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> src_bgra;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&bgra_desc, nullptr, &src_bgra)));
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+    ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> in_view;
+    REQUIRE(SUCCEEDED(vdev->CreateVideoProcessorInputView(src_bgra.Get(), vp_enum.Get(), &ivd, &in_view)));
+
+    constexpr std::size_t kRing = 4;
+    std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, kRing> ring;
+    std::array<Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView>, kRing> out_views;
+    std::array<ID3D11Texture2D*, kRing> ring_ptrs{};
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 1920;
+    td.Height = 1080;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_P010;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_VIDEO_ENCODER;
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+    ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    for (std::size_t i = 0; i < kRing; ++i) {
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, &ring[i]))) {
+            td.BindFlags = D3D11_BIND_RENDER_TARGET;
+            REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &ring[i])));
+        }
+        ring_ptrs[i] = ring[i].Get();
+        REQUIRE(SUCCEEDED(vdev->CreateVideoProcessorOutputView(ring[i].Get(), vp_enum.Get(), &ovd, &out_views[i])));
+    }
+
+    NvEncEncoder enc;
+    NvEncConfig cfg;
+    cfg.width = 1920;
+    cfg.height = 1080;
+    cfg.fps = 120;
+    cfg.codec = streaming::Codec::Av1;
+    cfg.bitrate_kbps = 67500;
+    cfg.hdr = false;
+    cfg.allow_10bit = true;
+    const Status st = enc.Init(dev.Get(), cfg, true, ring_ptrs);
+    INFO("NvEncEncoder::Init error=" << st.error);
+    REQUIRE(st.ok);
+    if (!enc.AsyncEnabled()) {
+        WARN("Driver did not enable NVENC async mode; skipping async pipeline assertion.");
+        enc.Shutdown();
+        return;
+    }
+
+    struct BenchJob {
+        std::size_t slot = 0;
+        std::chrono::steady_clock::time_point submit_t{};
+        bool force_idr = false;
+        int frame_idx = 0;
+    };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<BenchJob> q;
+    std::array<bool, kRing> busy{};
+    std::atomic<bool> done{false};
+    std::atomic<int> completed{0};
+    std::atomic<int> failed{0};
+    std::atomic<bool> first_idr{false};
+    std::atomic<bool> any_empty{false};
+    double sum_enc_ms = 0.0;
+
+    std::thread reader([&] {
+        std::vector<std::uint8_t> bs;
+        while (true) {
+            BenchJob j{};
+            {
+                std::unique_lock lock(mu);
+                cv.wait(lock, [&] { return done.load() || !q.empty(); });
+                if (q.empty() && done.load()) {
+                    break;
+                }
+                j = q.front();
+                q.pop_front();
+            }
+            bool is_idr = false;
+            const bool ok = enc.WaitAndReadSlotAsync(j.slot, j.force_idr, 500, bs, is_idr);
+            const double ems = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - j.submit_t)
+                                   .count();
+            {
+                std::lock_guard lock(mu);
+                sum_enc_ms += ems;
+                busy[j.slot] = false;
+            }
+            cv.notify_one();
+            if (!ok) {
+                ++failed;
+            } else {
+                if (bs.empty()) {
+                    any_empty.store(true);
+                }
+                if (j.frame_idx == 0 && is_idr) {
+                    first_idr.store(true);
+                }
+                ++completed;
+            }
+        }
+    });
+
+    constexpr int kFrames = 120;
+    double sum_submit_ms = 0.0;
+    const auto t_start = std::chrono::steady_clock::now();
+    for (int f = 0; f < kFrames; ++f) {
+        std::size_t slot = 0;
+        {
+            std::unique_lock lock(mu);
+            cv.wait(lock, [&] { return q.size() < 2; });
+            for (std::size_t i = 0; i < kRing; ++i) {
+                if (!busy[i]) {
+                    slot = i;
+                    break;
+                }
+            }
+        }
+        const auto s0 = std::chrono::steady_clock::now();
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = in_view.Get();
+        vctx->VideoProcessorBlt(vp.Get(), out_views[slot].Get(), 0, 1, &stream);
+        const bool is_idr = (f == 0);
+        const bool sub_ok = enc.SubmitSlotAsync(slot, static_cast<std::uint64_t>(f) * 83333ULL, 83333ULL, is_idr);
+        const auto s1 = std::chrono::steady_clock::now();
+        sum_submit_ms += std::chrono::duration<double, std::milli>(s1 - s0).count();
+        REQUIRE(sub_ok);
+        {
+            std::lock_guard lock(mu);
+            busy[slot] = true;
+            q.push_back(BenchJob{slot, s1, is_idr, f});
+        }
+        cv.notify_one();
+    }
+    {
+        std::lock_guard lock(mu);
+        done.store(true);
+    }
+    cv.notify_all();
+    reader.join();
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    const double fps = (static_cast<double>(kFrames) * 1000.0) / std::max(0.001, total_ms);
+    const double avg_frame_ms = total_ms / static_cast<double>(kFrames);
+    const double avg_submit_ms = sum_submit_ms / static_cast<double>(kFrames);
+    const double avg_enc_ms = sum_enc_ms / static_cast<double>(kFrames);
+    WARN("NVENC 1080p120 AV1-10b async bench: " << fps << " FPS (avg_frame_ms=" << avg_frame_ms
+         << ", avg_submit_ms=" << avg_submit_ms << ", avg_enc_ms=" << avg_enc_ms << ")");
+
+    CHECK(failed.load() == 0);
+    CHECK(completed.load() == kFrames);
+    CHECK_FALSE(any_empty.load());
+    CHECK(first_idr.load());
+    CHECK(fps >= 120.0);
+    CHECK(avg_frame_ms <= 8.334);
+    enc.Shutdown();
 }
 
 TEST_CASE("VirtualDisplayManager detects installed SudoVDA driver") {

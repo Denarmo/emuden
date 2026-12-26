@@ -58,10 +58,23 @@ public:
                     std::vector<std::uint8_t>& out_bitstream,
                     bool& out_is_idr);
 
+    bool SubmitSlotAsync(std::size_t slot,
+                         std::uint64_t timestamp_100ns,
+                         std::uint64_t duration_100ns,
+                         bool force_idr);
+
+    bool WaitAndReadSlotAsync(std::size_t slot,
+                              bool force_idr_hint,
+                              std::uint32_t timeout_ms,
+                              std::vector<std::uint8_t>& out_bitstream,
+                              bool& out_is_idr);
+
     bool SetBitrateKbps(int kbps);
     void Shutdown();
 
     bool Active() const;
+    bool AsyncEnabled() const;
+    int LastErrorStatus() const;
     bool Uses10Bit() const;
     streaming::Codec ActiveCodec() const;
     std::string BackendLabel() const;

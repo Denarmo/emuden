@@ -2260,7 +2260,23 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
     int empty_pops = 0;
     double last_decoded_s = -1.0;
     std::uint16_t last_host_latency_tenth_ms = 0;
+    std::deque<std::pair<std::uint64_t, double>> submit_times;
     pal::media::DecodedVideoFrame decoded;
+
+    auto consume_submit_time = [&](std::uint64_t pts_us, double now) -> double {
+        while (!submit_times.empty()) {
+            const auto [p, ts] = submit_times.front();
+            submit_times.pop_front();
+            if (p == pts_us) {
+                return std::clamp((now - ts) * 1000.0, 0.0, 200.0);
+            }
+            if (p > pts_us) {
+                submit_times.push_front({p, ts});
+                break;
+            }
+        }
+        return -1.0;
+    };
 
     auto publish_decoded = [&](double now, double decode_ms, std::uint16_t host_latency_tenth_ms) {
         decoded_any_frame = true;
@@ -2293,9 +2309,13 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
                                    : (stats_.decode_ms * 0.85 + decode_ms * 0.15);
         }
         if (measured_ft_ms > 0.0) {
-            stats_.frame_time_ms = stats_.frame_time_ms <= 0.0
-                                       ? measured_ft_ms
-                                       : (stats_.frame_time_ms * 0.75 + measured_ft_ms * 0.25);
+            if (stats_.frame_time_ms <= 0.0) {
+                stats_.frame_time_ms = measured_ft_ms;
+            } else if (measured_ft_ms < stats_.frame_time_ms) {
+                stats_.frame_time_ms = stats_.frame_time_ms * 0.70 + measured_ft_ms * 0.30;
+            } else {
+                stats_.frame_time_ms = stats_.frame_time_ms * 0.75 + measured_ft_ms * 0.25;
+            }
         }
         if (stats_.decoder_backend.empty()) {
             stats_.decoder_backend = backend_name;
@@ -2336,12 +2356,14 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
                 in_flight = 0;
                 empty_pops = 0;
                 last_decoded_s = -1.0;
+                submit_times.clear();
                 continue;
             }
             if (hw_decoder && hw_decoder->TryPopDecodedFrame(decoded, 2000)) {
                 in_flight = std::max(0, in_flight - 1);
                 empty_pops = 0;
-                publish_decoded(pal::NowSeconds(), -1.0, last_host_latency_tenth_ms);
+                const double now = pal::NowSeconds();
+                publish_decoded(now, consume_submit_time(decoded.pts_us, now), last_host_latency_tenth_ms);
             } else if (++empty_pops >= 25) {
                 in_flight = 0;
                 empty_pops = 0;
@@ -2353,6 +2375,7 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             in_flight = 0;
             empty_pops = 0;
             last_decoded_s = -1.0;
+            submit_times.clear();
             continue;
         }
         if (resume_idr_pending_.exchange(false, std::memory_order_acq_rel)) {
@@ -2372,6 +2395,7 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             in_flight = 0;
             empty_pops = 0;
             last_decoded_s = -1.0;
+            submit_times.clear();
             need_flush_before_idr = false;
         }
 
@@ -2399,6 +2423,10 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             if (input_accepted) {
                 ++in_flight;
                 last_host_latency_tenth_ms = df.host_latency_tenth_ms;
+                if (submit_times.size() >= 16) {
+                    submit_times.pop_front();
+                }
+                submit_times.emplace_back(df.timestamp_us, t0);
             }
         }
         if (!input_accepted) {
@@ -2414,12 +2442,17 @@ void StreamSession::VideoDecodeLoop(ResolvedStreamProfile profile) {
             decoder_awaiting_idr = false;
         }
         if (got) {
+            const double now = pal::NowSeconds();
+            double dec_ms = (now - t0) * 1000.0;
             if (hw_decoder) {
                 in_flight = std::max(0, in_flight - 1);
                 empty_pops = 0;
+                const double tracked = consume_submit_time(decoded.pts_us, now);
+                if (tracked >= 0.0) {
+                    dec_ms = tracked;
+                }
             }
-            const double now = pal::NowSeconds();
-            publish_decoded(now, (now - t0) * 1000.0, df.host_latency_tenth_ms);
+            publish_decoded(now, dec_ms, df.host_latency_tenth_ms);
         }
     }
 }

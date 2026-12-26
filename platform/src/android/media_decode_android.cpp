@@ -252,7 +252,7 @@ private:
         AImage* img = nullptr;
         int fence_fd = -1;
         media_status_t st = AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE;
-        for (int tries = 0; tries < 6; ++tries) {
+        for (int tries = 0; tries < 10; ++tries) {
             st = AImageReader_acquireLatestImageAsync(reader_holder_->reader, &img, &fence_fd);
             if (st == AMEDIA_OK && img) {
                 break;
@@ -260,7 +260,7 @@ private:
             if (st != AMEDIA_IMGREADER_NO_BUFFER_AVAILABLE) {
                 return false;
             }
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
         if (st != AMEDIA_OK || !img) {
             return false;

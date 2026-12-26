@@ -8,8 +8,11 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <vector>
 
 #include "nvEncodeAPI.h"
@@ -133,27 +136,77 @@ std::vector<streaming::Codec> CodecCandidates(streaming::Codec requested) {
 struct NvEncEncoder::Impl {
     NvEncLibrary lib;
     void* session = nullptr;
+    std::mutex api_mutex;
     NV_ENC_INITIALIZE_PARAMS init_params{};
     NV_ENC_CONFIG enc_config{};
     std::vector<NV_ENC_REGISTERED_PTR> registered_ring;
-    NV_ENC_OUTPUT_PTR bitstream_buf = nullptr;
+    std::vector<NV_ENC_INPUT_PTR> mapped_ring;
+    std::vector<NV_ENC_OUTPUT_PTR> bitstream_ring;
+    std::vector<void*> completion_events;
     NV_ENC_BUFFER_FORMAT buffer_fmt = NV_ENC_BUFFER_FORMAT_NV12;
     NvEncConfig cfg{};
     streaming::Codec active_codec = streaming::Codec::H264;
     bool uses_10bit = false;
+    bool async_mode = false;
     bool active = false;
     uint32_t frame_idx = 0;
+    std::atomic<int> last_error_status{0};
+    std::uint64_t error_log_count = 0;
+    std::chrono::steady_clock::time_point last_error_log_time{};
 
     ~Impl() {
         Close();
     }
 
+    void LogErrorLocked(const char* op, NVENCSTATUS st) {
+        last_error_status.store(static_cast<int>(st), std::memory_order_relaxed);
+        ++error_log_count;
+        const auto now = std::chrono::steady_clock::now();
+        if (error_log_count <= 5 ||
+            now - last_error_log_time >= std::chrono::seconds(2)) {
+            last_error_log_time = now;
+            const char* err_str = (session && lib.fn.nvEncGetLastErrorString)
+                                      ? lib.fn.nvEncGetLastErrorString(session)
+                                      : nullptr;
+            log::Warn("host", "NVENC {} failed (status={}: {}).", op, static_cast<int>(st),
+                      err_str ? err_str : "");
+        }
+    }
+
     void Close() {
+        std::lock_guard lock(api_mutex);
         if (session) {
-            if (bitstream_buf && lib.fn.nvEncDestroyBitstreamBuffer) {
-                lib.fn.nvEncDestroyBitstreamBuffer(session, bitstream_buf);
-                bitstream_buf = nullptr;
+            if (lib.fn.nvEncUnmapInputResource) {
+                for (NV_ENC_INPUT_PTR& m : mapped_ring) {
+                    if (m) {
+                        lib.fn.nvEncUnmapInputResource(session, m);
+                        m = nullptr;
+                    }
+                }
             }
+            mapped_ring.clear();
+            for (void*& h : completion_events) {
+                if (h) {
+                    if (lib.fn.nvEncUnregisterAsyncEvent) {
+                        NV_ENC_EVENT_PARAMS ev{};
+                        ev.version = NV_ENC_EVENT_PARAMS_VER;
+                        ev.completionEvent = h;
+                        lib.fn.nvEncUnregisterAsyncEvent(session, &ev);
+                    }
+                    CloseHandle(static_cast<HANDLE>(h));
+                    h = nullptr;
+                }
+            }
+            completion_events.clear();
+            if (lib.fn.nvEncDestroyBitstreamBuffer) {
+                for (NV_ENC_OUTPUT_PTR& bs : bitstream_ring) {
+                    if (bs) {
+                        lib.fn.nvEncDestroyBitstreamBuffer(session, bs);
+                        bs = nullptr;
+                    }
+                }
+            }
+            bitstream_ring.clear();
             if (lib.fn.nvEncUnregisterResource) {
                 for (NV_ENC_REGISTERED_PTR reg : registered_ring) {
                     if (reg) {
@@ -167,6 +220,7 @@ struct NvEncEncoder::Impl {
             }
             session = nullptr;
         }
+        async_mode = false;
         active = false;
     }
 
@@ -277,15 +331,21 @@ Status NvEncEncoder::Init(ID3D11Device* device,
         QueryCap(impl->lib.fn, impl->session, encode_guid, NV_ENC_CAPS_SUPPORT_TEMPORAL_AQ) != 0;
     const bool cap_ir =
         QueryCap(impl->lib.fn, impl->session, encode_guid, NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) != 0;
+    const bool cap_async =
+        QueryCap(impl->lib.fn, impl->session, encode_guid, NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT) != 0 &&
+        impl->lib.fn.nvEncRegisterAsyncEvent != nullptr &&
+        impl->lib.fn.nvEncUnregisterAsyncEvent != nullptr;
 
-    // P3 single-pass ULL keeps 1080p120 encode time minimal on NVENC; P5 adds precision below 120 fps.
+    // P2 single-pass ULL without Spatial AQ or Intra-Refresh minimizes per-frame latency at 120 fps.
     const bool high_fps = (cfg.fps >= 120);
-    const GUID preset_guid = high_fps ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P5_GUID;
+    const GUID preset_guid = high_fps ? NV_ENC_PRESET_P2_GUID : NV_ENC_PRESET_P5_GUID;
     const bool want_multipass = !high_fps;
     const bool want_temp_aq = !high_fps && cap_temp_aq;
+    const bool want_ir = !high_fps && cap_ir;
     const NV_ENC_TUNING_INFO tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
 
-    auto configure_and_init = [&](bool try_multipass, bool try_temp_aq, bool try_ir) -> NVENCSTATUS {
+    auto configure_and_init = [&](bool try_multipass, bool try_temp_aq, bool try_ir,
+                                  bool try_async) -> NVENCSTATUS {
         NV_ENC_PRESET_CONFIG preset_cfg{};
         preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
         preset_cfg.presetCfg.version = NV_ENC_CONFIG_VER;
@@ -303,8 +363,8 @@ Status NvEncEncoder::Init(ID3D11Device* device,
         impl->ApplyBitrateToConfig(cfg.bitrate_kbps);
         impl->enc_config.rcParams.multiPass =
             try_multipass ? NV_ENC_TWO_PASS_QUARTER_RESOLUTION : NV_ENC_MULTI_PASS_DISABLED;
-        impl->enc_config.rcParams.enableAQ = 1;
-        impl->enc_config.rcParams.aqStrength = 8;
+        impl->enc_config.rcParams.enableAQ = high_fps ? 0 : 1;
+        impl->enc_config.rcParams.aqStrength = high_fps ? 0 : 8;
         impl->enc_config.rcParams.enableTemporalAQ = try_temp_aq ? 1 : 0;
         impl->enc_config.rcParams.enableLookahead = 0;
         impl->enc_config.rcParams.zeroReorderDelay = 1;
@@ -384,22 +444,27 @@ Status NvEncEncoder::Init(ID3D11Device* device,
         impl->init_params.darHeight = static_cast<uint32_t>(cfg.height);
         impl->init_params.frameRateNum = static_cast<uint32_t>(std::max(30, cfg.fps));
         impl->init_params.frameRateDen = 1;
-        impl->init_params.enableEncodeAsync = 0;
+        impl->init_params.enableEncodeAsync = try_async ? 1u : 0u;
         impl->init_params.enablePTD = 1;
         impl->init_params.encodeConfig = &impl->enc_config;
 
         return impl->lib.fn.nvEncInitializeEncoder(impl->session, &impl->init_params);
     };
 
-    NVENCSTATUS init_st = configure_and_init(want_multipass, want_temp_aq, cap_ir);
-    if (init_st != NV_ENC_SUCCESS && want_temp_aq) {
-        init_st = configure_and_init(want_multipass, false, cap_ir);
+    bool used_async = cap_async;
+    NVENCSTATUS init_st = configure_and_init(want_multipass, want_temp_aq, want_ir, used_async);
+    if (init_st != NV_ENC_SUCCESS && used_async) {
+        used_async = false;
+        init_st = configure_and_init(want_multipass, want_temp_aq, want_ir, false);
     }
-    if (init_st != NV_ENC_SUCCESS && cap_ir) {
-        init_st = configure_and_init(want_multipass, false, false);
+    if (init_st != NV_ENC_SUCCESS && want_temp_aq) {
+        init_st = configure_and_init(want_multipass, false, want_ir, used_async);
+    }
+    if (init_st != NV_ENC_SUCCESS && want_ir) {
+        init_st = configure_and_init(want_multipass, false, false, used_async);
     }
     if (init_st != NV_ENC_SUCCESS && want_multipass) {
-        init_st = configure_and_init(false, false, false);
+        init_st = configure_and_init(false, false, false, used_async);
     }
     if (init_st != NV_ENC_SUCCESS) {
         const char* last_err = impl->lib.fn.nvEncGetLastErrorString
@@ -408,14 +473,40 @@ Status NvEncEncoder::Init(ID3D11Device* device,
         return Status::Fail(std::format("nvEncInitializeEncoder failed ({}: {})",
                                         static_cast<int>(init_st), last_err ? last_err : ""));
     }
+    impl->async_mode = used_async;
 
-    NV_ENC_CREATE_BITSTREAM_BUFFER bs_p{};
-    bs_p.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-    const NVENCSTATUS bs_st = impl->lib.fn.nvEncCreateBitstreamBuffer(impl->session, &bs_p);
-    if (bs_st != NV_ENC_SUCCESS || !bs_p.bitstreamBuffer) {
-        return Status::Fail(std::format("nvEncCreateBitstreamBuffer failed ({})", static_cast<int>(bs_st)));
+    impl->bitstream_ring.resize(input_ring.size(), nullptr);
+    impl->mapped_ring.resize(input_ring.size(), nullptr);
+    for (std::size_t i = 0; i < input_ring.size(); ++i) {
+        NV_ENC_CREATE_BITSTREAM_BUFFER bs_p{};
+        bs_p.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        const NVENCSTATUS bs_st = impl->lib.fn.nvEncCreateBitstreamBuffer(impl->session, &bs_p);
+        if (bs_st != NV_ENC_SUCCESS || !bs_p.bitstreamBuffer) {
+            return Status::Fail(
+                std::format("nvEncCreateBitstreamBuffer[{}] failed ({})", i, static_cast<int>(bs_st)));
+        }
+        impl->bitstream_ring[i] = bs_p.bitstreamBuffer;
     }
-    impl->bitstream_buf = bs_p.bitstreamBuffer;
+
+    if (impl->async_mode) {
+        impl->completion_events.reserve(input_ring.size());
+        for (std::size_t i = 0; i < input_ring.size(); ++i) {
+            HANDLE ev_handle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!ev_handle) {
+                return Status::Fail(std::format("CreateEventW[{}] failed ({})", i, GetLastError()));
+            }
+            NV_ENC_EVENT_PARAMS ev_p{};
+            ev_p.version = NV_ENC_EVENT_PARAMS_VER;
+            ev_p.completionEvent = ev_handle;
+            const NVENCSTATUS reg_st = impl->lib.fn.nvEncRegisterAsyncEvent(impl->session, &ev_p);
+            if (reg_st != NV_ENC_SUCCESS) {
+                CloseHandle(ev_handle);
+                return Status::Fail(
+                    std::format("nvEncRegisterAsyncEvent[{}] failed ({})", i, static_cast<int>(reg_st)));
+            }
+            impl->completion_events.push_back(ev_handle);
+        }
+    }
 
     impl->registered_ring.resize(input_ring.size(), nullptr);
     for (std::size_t i = 0; i < input_ring.size(); ++i) {
@@ -448,9 +539,112 @@ Status NvEncEncoder::Init(ID3D11Device* device,
                             : (impl_->active_codec == streaming::Codec::Hevc
                                    ? static_cast<unsigned>(impl_->enc_config.encodeCodecConfig.hevcConfig.enableIntraRefresh)
                                    : static_cast<unsigned>(impl_->enc_config.encodeCodecConfig.h264Config.enableIntraRefresh));
-    log::Info("host", "Direct NVENC initialized ({}, {}x{}@{}, {} kbps, AQ={}, TempAQ={}, IR={}).",
-              BackendLabel(), cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, aq, taq, ir);
+    log::Info("host", "Direct NVENC initialized ({}, {}x{}@{}, {} kbps, AQ={}, TempAQ={}, IR={}, async={}).",
+              BackendLabel(), cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, aq, taq, ir,
+              impl_->async_mode ? 1 : 0);
     return {};
+}
+
+bool NvEncEncoder::SubmitSlotAsync(std::size_t slot,
+                                   std::uint64_t timestamp_100ns,
+                                   std::uint64_t duration_100ns,
+                                   bool force_idr) {
+    if (!impl_ || !impl_->active || !impl_->async_mode) {
+        return false;
+    }
+    std::lock_guard lock(impl_->api_mutex);
+    if (slot >= impl_->registered_ring.size() || slot >= impl_->bitstream_ring.size() ||
+        slot >= impl_->completion_events.size() || slot >= impl_->mapped_ring.size()) {
+        return false;
+    }
+    if (impl_->mapped_ring[slot]) {
+        impl_->lib.fn.nvEncUnmapInputResource(impl_->session, impl_->mapped_ring[slot]);
+        impl_->mapped_ring[slot] = nullptr;
+    }
+
+    NV_ENC_MAP_INPUT_RESOURCE mr{};
+    mr.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+    mr.registeredResource = impl_->registered_ring[slot];
+    const NVENCSTATUS map_st = impl_->lib.fn.nvEncMapInputResource(impl_->session, &mr);
+    if (map_st != NV_ENC_SUCCESS || !mr.mappedResource) {
+        impl_->LogErrorLocked("nvEncMapInputResource(async)", map_st);
+        return false;
+    }
+    impl_->mapped_ring[slot] = mr.mappedResource;
+
+    ResetEvent(static_cast<HANDLE>(impl_->completion_events[slot]));
+
+    NV_ENC_PIC_PARAMS pic{};
+    pic.version = NV_ENC_PIC_PARAMS_VER;
+    pic.inputWidth = static_cast<uint32_t>(impl_->cfg.width);
+    pic.inputHeight = static_cast<uint32_t>(impl_->cfg.height);
+    pic.inputPitch = 0; // Derived from D3D11 surface by NVENC
+    pic.inputBuffer = mr.mappedResource;
+    pic.outputBitstream = impl_->bitstream_ring[slot];
+    pic.completionEvent = impl_->completion_events[slot];
+    pic.bufferFmt = mr.mappedBufferFmt;
+    pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+    pic.frameIdx = impl_->frame_idx++;
+    pic.inputTimeStamp = timestamp_100ns;
+    pic.inputDuration = duration_100ns;
+    if (force_idr) {
+        pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+    }
+
+    const NVENCSTATUS enc_st = impl_->lib.fn.nvEncEncodePicture(impl_->session, &pic);
+    if (enc_st != NV_ENC_SUCCESS) {
+        impl_->LogErrorLocked("nvEncEncodePicture(async)", enc_st);
+        impl_->lib.fn.nvEncUnmapInputResource(impl_->session, mr.mappedResource);
+        impl_->mapped_ring[slot] = nullptr;
+        return false;
+    }
+    return true;
+}
+
+bool NvEncEncoder::WaitAndReadSlotAsync(std::size_t slot,
+                                        bool force_idr_hint,
+                                        std::uint32_t timeout_ms,
+                                        std::vector<std::uint8_t>& out_bitstream,
+                                        bool& out_is_idr) {
+    out_bitstream.clear();
+    out_is_idr = false;
+    if (!impl_ || !impl_->active || !impl_->async_mode || slot >= impl_->completion_events.size() ||
+        slot >= impl_->bitstream_ring.size() || slot >= impl_->mapped_ring.size()) {
+        return false;
+    }
+
+    HANDLE ev = static_cast<HANDLE>(impl_->completion_events[slot]);
+    const DWORD wr = WaitForSingleObject(ev, timeout_ms);
+
+    std::lock_guard lock(impl_->api_mutex);
+    bool ok = false;
+    if (wr == WAIT_OBJECT_0) {
+        NV_ENC_LOCK_BITSTREAM lb{};
+        lb.version = NV_ENC_LOCK_BITSTREAM_VER;
+        lb.outputBitstream = impl_->bitstream_ring[slot];
+        const NVENCSTATUS lb_st = impl_->lib.fn.nvEncLockBitstream(impl_->session, &lb);
+        if (lb_st == NV_ENC_SUCCESS) {
+            if (lb.bitstreamBufferPtr && lb.bitstreamSizeInBytes > 0) {
+                const auto* bytes = static_cast<const std::uint8_t*>(lb.bitstreamBufferPtr);
+                out_bitstream.assign(bytes, bytes + lb.bitstreamSizeInBytes);
+                out_is_idr = force_idr_hint || (lb.pictureType == NV_ENC_PIC_TYPE_IDR) ||
+                             (lb.pictureType == NV_ENC_PIC_TYPE_I);
+                ok = true;
+            }
+            impl_->lib.fn.nvEncUnlockBitstream(impl_->session, impl_->bitstream_ring[slot]);
+        } else {
+            impl_->LogErrorLocked("nvEncLockBitstream(async)", lb_st);
+        }
+    } else {
+        impl_->LogErrorLocked(wr == WAIT_TIMEOUT ? "WaitForSingleObject(timeout)" : "WaitForSingleObject",
+                              NV_ENC_ERR_GENERIC);
+    }
+
+    if (impl_->mapped_ring[slot]) {
+        impl_->lib.fn.nvEncUnmapInputResource(impl_->session, impl_->mapped_ring[slot]);
+        impl_->mapped_ring[slot] = nullptr;
+    }
+    return ok;
 }
 
 bool NvEncEncoder::EncodeSlot(std::size_t slot,
@@ -464,11 +658,20 @@ bool NvEncEncoder::EncodeSlot(std::size_t slot,
     if (!impl_ || !impl_->active || slot >= impl_->registered_ring.size()) {
         return false;
     }
+    if (impl_->async_mode) {
+        if (!SubmitSlotAsync(slot, timestamp_100ns, duration_100ns, force_idr)) {
+            return false;
+        }
+        return WaitAndReadSlotAsync(slot, force_idr, 500, out_bitstream, out_is_idr);
+    }
 
+    std::lock_guard lock(impl_->api_mutex);
     NV_ENC_MAP_INPUT_RESOURCE mr{};
     mr.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
     mr.registeredResource = impl_->registered_ring[slot];
-    if (impl_->lib.fn.nvEncMapInputResource(impl_->session, &mr) != NV_ENC_SUCCESS || !mr.mappedResource) {
+    const NVENCSTATUS map_st = impl_->lib.fn.nvEncMapInputResource(impl_->session, &mr);
+    if (map_st != NV_ENC_SUCCESS || !mr.mappedResource) {
+        impl_->LogErrorLocked("nvEncMapInputResource", map_st);
         return false;
     }
 
@@ -478,7 +681,7 @@ bool NvEncEncoder::EncodeSlot(std::size_t slot,
     pic.inputHeight = static_cast<uint32_t>(impl_->cfg.height);
     pic.inputPitch = 0; // Derived from D3D11 surface by NVENC
     pic.inputBuffer = mr.mappedResource;
-    pic.outputBitstream = impl_->bitstream_buf;
+    pic.outputBitstream = impl_->bitstream_ring[slot];
     pic.bufferFmt = mr.mappedBufferFmt;
     pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     pic.frameIdx = impl_->frame_idx++;
@@ -493,8 +696,9 @@ bool NvEncEncoder::EncodeSlot(std::size_t slot,
     if (enc_st == NV_ENC_SUCCESS) {
         NV_ENC_LOCK_BITSTREAM lb{};
         lb.version = NV_ENC_LOCK_BITSTREAM_VER;
-        lb.outputBitstream = impl_->bitstream_buf;
-        if (impl_->lib.fn.nvEncLockBitstream(impl_->session, &lb) == NV_ENC_SUCCESS) {
+        lb.outputBitstream = impl_->bitstream_ring[slot];
+        const NVENCSTATUS lb_st = impl_->lib.fn.nvEncLockBitstream(impl_->session, &lb);
+        if (lb_st == NV_ENC_SUCCESS) {
             if (lb.bitstreamBufferPtr && lb.bitstreamSizeInBytes > 0) {
                 const auto* bytes = static_cast<const std::uint8_t*>(lb.bitstreamBufferPtr);
                 out_bitstream.assign(bytes, bytes + lb.bitstreamSizeInBytes);
@@ -502,8 +706,12 @@ bool NvEncEncoder::EncodeSlot(std::size_t slot,
                              (lb.pictureType == NV_ENC_PIC_TYPE_I);
                 ok = true;
             }
-            impl_->lib.fn.nvEncUnlockBitstream(impl_->session, impl_->bitstream_buf);
+            impl_->lib.fn.nvEncUnlockBitstream(impl_->session, impl_->bitstream_ring[slot]);
+        } else {
+            impl_->LogErrorLocked("nvEncLockBitstream", lb_st);
         }
+    } else {
+        impl_->LogErrorLocked("nvEncEncodePicture", enc_st);
     }
     impl_->lib.fn.nvEncUnmapInputResource(impl_->session, mr.mappedResource);
     return ok;
@@ -513,13 +721,19 @@ bool NvEncEncoder::SetBitrateKbps(int kbps) {
     if (!impl_ || !impl_->active || !impl_->lib.fn.nvEncReconfigureEncoder) {
         return false;
     }
+    std::lock_guard lock(impl_->api_mutex);
     impl_->cfg.bitrate_kbps = std::clamp(kbps, 1000, 250000);
     impl_->ApplyBitrateToConfig(impl_->cfg.bitrate_kbps);
     NV_ENC_RECONFIGURE_PARAMS rec{};
     rec.version = NV_ENC_RECONFIGURE_PARAMS_VER;
     rec.reInitEncodeParams = impl_->init_params;
     rec.reInitEncodeParams.encodeConfig = &impl_->enc_config;
-    return impl_->lib.fn.nvEncReconfigureEncoder(impl_->session, &rec) == NV_ENC_SUCCESS;
+    const NVENCSTATUS st = impl_->lib.fn.nvEncReconfigureEncoder(impl_->session, &rec);
+    if (st != NV_ENC_SUCCESS) {
+        impl_->LogErrorLocked("nvEncReconfigureEncoder", st);
+        return false;
+    }
+    return true;
 }
 
 void NvEncEncoder::Shutdown() {
@@ -528,6 +742,14 @@ void NvEncEncoder::Shutdown() {
 
 bool NvEncEncoder::Active() const {
     return impl_ && impl_->active;
+}
+
+bool NvEncEncoder::AsyncEnabled() const {
+    return impl_ && impl_->active && impl_->async_mode;
+}
+
+int NvEncEncoder::LastErrorStatus() const {
+    return impl_ ? impl_->last_error_status.load(std::memory_order_relaxed) : 0;
 }
 
 bool NvEncEncoder::Uses10Bit() const {

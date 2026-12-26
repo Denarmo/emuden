@@ -232,18 +232,20 @@ struct VideoCapturePipeline::Impl {
     bool ring_is_p010 = false;
     std::size_t last_good_slot = 0;
 
-    struct EncodeSlotJob {
+    struct AsyncInFlightJob {
         std::size_t slot = 0;
-        std::uint64_t sample_time_100ns = 0;
-        std::uint64_t duration_100ns = 0;
-        std::uint16_t latency_tenth_ms = 0;
+        std::chrono::steady_clock::time_point acq_done{};
+        std::chrono::steady_clock::time_point submit_time{};
         std::uint32_t ts_90khz = 0;
         bool is_fresh = true;
+        bool force_idr = false;
     };
+    static constexpr std::size_t kMaxAsyncInFlight = 2;
     std::thread encode_thread;
     std::mutex encode_mutex;
     std::condition_variable encode_cv;
-    std::optional<EncodeSlotJob> pending_encode_job;
+    std::condition_variable slot_free_cv;
+    std::deque<AsyncInFlightJob> async_in_flight_queue;
     std::array<bool, kRingSize> slot_in_use{};
     std::atomic<bool> encode_stop{false};
 
@@ -2178,34 +2180,44 @@ struct VideoCapturePipeline::Impl {
         if (!avrt_handle) {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
-        while (!stop.load() && !encode_stop.load()) {
-            EncodeSlotJob job{};
+        while (true) {
+            AsyncInFlightJob job{};
             {
                 std::unique_lock lock(encode_mutex);
                 encode_cv.wait(lock, [&] {
-                    return stop.load() || encode_stop.load() || pending_encode_job.has_value();
+                    return encode_stop.load() || !async_in_flight_queue.empty();
                 });
-                if (stop.load() || encode_stop.load()) {
+                if (async_in_flight_queue.empty() && encode_stop.load()) {
                     break;
                 }
-                job = *pending_encode_job;
-                pending_encode_job.reset();
+                job = async_in_flight_queue.front();
+                async_in_flight_queue.pop_front();
             }
 
-            const bool want_idr = idr_requested.exchange(false) || (force_idr_burst.load() > 0);
-            if (want_idr && force_idr_burst.load() > 0) {
-                force_idr_burst.fetch_sub(1);
-            }
-            const int new_br = requested_bitrate_kbps.exchange(0);
-            if (new_br > 0 && nvenc.SetBitrateKbps(new_br)) {
-                std::lock_guard lock(stats_mutex);
-                stats.bitrate_kbps = new_br;
-            }
             bool is_idr = false;
-            if (nvenc.EncodeSlot(job.slot, job.sample_time_100ns, job.duration_100ns, want_idr,
-                                 encoded_scratch, is_idr) &&
-                !encoded_scratch.empty()) {
-                EnqueueEncodedFrame(encoded_scratch, is_idr, job.latency_tenth_ms, job.ts_90khz);
+            const std::uint32_t timeout_ms = stop.load() ? 100u : 250u;
+            const bool ok = nvenc.WaitAndReadSlotAsync(job.slot, job.force_idr, timeout_ms,
+                                                       encoded_scratch, is_idr);
+            const auto done_time = std::chrono::steady_clock::now();
+            const double enc_ms =
+                std::chrono::duration<double, std::milli>(done_time - job.submit_time).count();
+            const auto total_us =
+                std::chrono::duration_cast<std::chrono::microseconds>(done_time - job.acq_done).count();
+            const std::uint16_t tenth_ms =
+                static_cast<std::uint16_t>(std::clamp<long long>(total_us / 100, 1, 500));
+
+            {
+                std::lock_guard lock(stats_mutex);
+                stats.avg_encode_ms = stats.avg_encode_ms <= 0.0
+                                          ? enc_ms
+                                          : (stats.avg_encode_ms * 0.85 + enc_ms * 0.15);
+                if (!ok || encoded_scratch.empty()) {
+                    stats.encode_failed++;
+                    stats.last_nvenc_status = nvenc.LastErrorStatus();
+                }
+            }
+            if (ok && !encoded_scratch.empty()) {
+                EnqueueEncodedFrame(encoded_scratch, is_idr, tenth_ms, job.ts_90khz);
                 if (!job.is_fresh) {
                     std::lock_guard lock(stats_mutex);
                     stats.duplicate_frames_encoded++;
@@ -2217,6 +2229,7 @@ struct VideoCapturePipeline::Impl {
                     slot_in_use[job.slot] = false;
                 }
             }
+            slot_free_cv.notify_one();
         }
         if (avrt_handle) {
             AvRevertMmThreadCharacteristics(avrt_handle);
@@ -2241,9 +2254,10 @@ struct VideoCapturePipeline::Impl {
             }
             {
                 std::lock_guard lock(encode_mutex);
-                pending_encode_job.reset();
+                async_in_flight_queue.clear();
                 slot_in_use.fill(false);
             }
+            slot_free_cv.notify_all();
             ReleaseMediaResources();
             if (avrt_handle) {
                 AvRevertMmThreadCharacteristics(avrt_handle);
@@ -2277,37 +2291,100 @@ struct VideoCapturePipeline::Impl {
             return;
         }
 
-        const bool use_async_nvenc = nvenc.Active();
+        const bool use_async_nvenc_events = nvenc.Active() && nvenc.AsyncEnabled();
         {
             std::lock_guard lock(encode_mutex);
-            pending_encode_job.reset();
+            async_in_flight_queue.clear();
             slot_in_use.fill(false);
         }
         encode_stop.store(false);
-        if (use_async_nvenc) {
+        if (use_async_nvenc_events) {
             encode_thread = std::thread(&Impl::RunEncodeThread, this);
         }
 
         const int target_fps = std::max(30, params.fps);
         const std::uint64_t frame_dur_100ns = 10000000ULL / static_cast<std::uint64_t>(target_fps);
-        const auto frame_interval = std::chrono::microseconds(1000000 / target_fps);
-        const UINT frame_acq_ms = std::max<UINT>(1u, static_cast<UINT>(1000 / target_fps));
         // Keep a sparse heartbeat when the desktop is completely idle so late joiners and
         // static screens stay alive without wasting bitrate re-encoding stale game frames.
         const auto idle_keepalive = std::chrono::milliseconds(100);
         const auto stream_start = std::chrono::steady_clock::now();
         auto last_encode_time = stream_start - idle_keepalive;
-        auto last_encode_acq_time = stream_start - idle_keepalive;
+        CaptureRatePacer pacer;
+        pacer.Reset(target_fps, 0);
         std::uint64_t last_sample_pts = 0;
         bool has_encoded_any = false;
         bool has_converted_frame = false;
         bool has_desktop_frame = false;
+        bool deferred_fresh_frame = false;
+        bool in_flight_full_last = false;
+        auto deferred_acq_time = stream_start;
         bool prev_cursor_visible = false;
         int prev_cursor_x = 0;
         int prev_cursor_y = 0;
         auto fps_window_start = stream_start;
         std::uint64_t prev_encoded_frames = 0;
         std::uint64_t prev_unique_frames = 0;
+
+        auto elapsed_us_since_start = [&](std::chrono::steady_clock::time_point tp) -> std::uint64_t {
+            if (tp <= stream_start) {
+                return 0;
+            }
+            return static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(tp - stream_start).count());
+        };
+
+        auto convert_desktop_to_slot = [&](std::size_t write_slot,
+                                           ID3D11Texture2D* direct_src_tex) -> bool {
+            const bool need_cursor_compose = cursor_visible && cursor_srv && cursor_w > 0 && cursor_h > 0 &&
+                                             compose_bgra && compose_rtv && compose_in_view;
+            if (!need_cursor_compose && desktop_bgra && desktop_in_view && nv12_out_views[write_slot]) {
+                // Skip the extra compose_bgra copy when no cursor is visible (active game fast path).
+                D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                stream.Enable = TRUE;
+                stream.pInputSurface = desktop_in_view.Get();
+                video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
+                if (!nvenc.Active()) {
+                    d3d_ctx->Flush();
+                }
+                last_good_slot = write_slot;
+                has_converted_frame = true;
+                return true;
+            }
+            if (desktop_bgra && compose_bgra && compose_in_view && nv12_out_views[write_slot]) {
+                d3d_ctx->CopyResource(compose_bgra.Get(), desktop_bgra.Get());
+                DrawCursorOverlayGpu();
+                D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                stream.Enable = TRUE;
+                stream.pInputSurface = compose_in_view.Get();
+                video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
+                if (!nvenc.Active()) {
+                    d3d_ctx->Flush();
+                }
+                last_good_slot = write_slot;
+                has_converted_frame = true;
+                return true;
+            }
+            if (direct_src_tex && nv12_out_views[write_slot]) {
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+                ivd.FourCC = 0;
+                ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                ComPtr<ID3D11VideoProcessorInputView> in_view;
+                if (SUCCEEDED(video_dev->CreateVideoProcessorInputView(
+                        direct_src_tex, vp_enum.Get(), &ivd, &in_view))) {
+                    D3D11_VIDEO_PROCESSOR_STREAM stream{};
+                    stream.Enable = TRUE;
+                    stream.pInputSurface = in_view.Get();
+                    video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
+                    if (!nvenc.Active()) {
+                        d3d_ctx->Flush();
+                    }
+                    last_good_slot = write_slot;
+                    has_converted_frame = true;
+                    return true;
+                }
+            }
+            return false;
+        };
 
         while (!stop.load()) {
             if (!duplication) {
@@ -2319,14 +2396,24 @@ struct VideoCapturePipeline::Impl {
             }
             ComPtr<IDXGIResource> res;
             DXGI_OUTDUPL_FRAME_INFO fi{};
-            // Block on AcquireNextFrame so every presented frame (including DLSS-G frames)
-            // wakes capture immediately rather than waiting for a fixed polling tick.
-            const UINT acq_ms = has_converted_frame ? frame_acq_ms : 50u;
+            // Wait long enough for a full 120 Hz frame (avoid spurious 8 ms timeouts on 8.33 ms vsync)
+            // or wake quickly when a deferred frame is waiting on the token bucket.
+            const bool urgent_idr_pre = idr_requested.load() || (force_idr_burst.load() > 0);
+            const UINT acq_ms = !has_converted_frame
+                                    ? 50u
+                                    : ((deferred_fresh_frame || urgent_idr_pre)
+                                           ? std::clamp<UINT>(
+                                                 pacer.WaitMsUntilReady(elapsed_us_since_start(
+                                                     std::chrono::steady_clock::now())),
+                                                 1u, 4u)
+                                           : 20u);
             const HRESULT acr = duplication->AcquireNextFrame(acq_ms, &fi, &res);
             const auto acq_done = std::chrono::steady_clock::now();
             if (acr == DXGI_ERROR_ACCESS_LOST) {
                 has_desktop_frame = false;
                 has_converted_frame = false;
+                deferred_fresh_frame = false;
+                in_flight_full_last = false;
                 has_dxgi_pointer = false;
                 dxgi_has_shape = false;
                 dxgi_shape_has_opaque = false;
@@ -2434,65 +2521,17 @@ struct VideoCapturePipeline::Impl {
                             has_converted_frame = true;
                         }
                     }
-                } else {
-                    std::size_t write_slot = has_converted_frame ? ((last_good_slot + 1) % kRingSize) : 0;
-                    if (use_async_nvenc) {
-                        std::lock_guard lock(encode_mutex);
-                        bool found_slot = false;
-                        for (std::size_t off = 1; off <= kRingSize; ++off) {
-                            const std::size_t cand = (last_good_slot + off) % kRingSize;
-                            if (!slot_in_use[cand]) {
-                                write_slot = cand;
-                                found_slot = true;
-                                break;
-                            }
-                        }
-                        if (!found_slot && pending_encode_job.has_value()) {
-                            write_slot = pending_encode_job->slot;
-                            if (write_slot < kRingSize) {
-                                slot_in_use[write_slot] = false;
-                            }
-                            pending_encode_job.reset();
-                        }
-                    }
-                    const bool need_cursor_compose = cursor_visible && cursor_srv && cursor_w > 0 && cursor_h > 0 &&
-                                                     compose_bgra && compose_rtv && compose_in_view;
-                    if (!need_cursor_compose && desktop_bgra && desktop_in_view && nv12_out_views[write_slot]) {
-                        // Skip the extra compose_bgra copy when no cursor is visible (active game fast path).
-                        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-                        stream.Enable = TRUE;
-                        stream.pInputSurface = desktop_in_view.Get();
-                        video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
-                        d3d_ctx->Flush();
-                        last_good_slot = write_slot;
-                        has_converted_frame = true;
-                    } else if (desktop_bgra && compose_bgra && compose_in_view && nv12_out_views[write_slot]) {
-                        d3d_ctx->CopyResource(compose_bgra.Get(), desktop_bgra.Get());
-                        DrawCursorOverlayGpu();
-                        D3D11_VIDEO_PROCESSOR_STREAM stream{};
-                        stream.Enable = TRUE;
-                        stream.pInputSurface = compose_in_view.Get();
-                        video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
-                        d3d_ctx->Flush();
-                        last_good_slot = write_slot;
-                        has_converted_frame = true;
-                    } else if (direct_src_tex && nv12_out_views[write_slot]) {
-                        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
-                        ivd.FourCC = 0;
-                        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-                        ComPtr<ID3D11VideoProcessorInputView> in_view;
-                        if (SUCCEEDED(video_dev->CreateVideoProcessorInputView(
-                                direct_src_tex.Get(), vp_enum.Get(), &ivd, &in_view))) {
-                            D3D11_VIDEO_PROCESSOR_STREAM stream{};
-                            stream.Enable = TRUE;
-                            stream.pInputSurface = in_view.Get();
-                            video_ctx->VideoProcessorBlt(vp.Get(), nv12_out_views[write_slot].Get(), 0, 1, &stream);
-                            d3d_ctx->Flush();
-                            last_good_slot = write_slot;
-                            has_converted_frame = true;
-                        }
+                }
+                if (deferred_fresh_frame && desktop_dirty) {
+                    std::lock_guard lock(stats_mutex);
+                    if (in_flight_full_last) {
+                        stats.encode_overwritten_dropped++;
+                    } else {
+                        stats.too_soon_dropped++;
                     }
                 }
+                deferred_fresh_frame = true;
+                deferred_acq_time = acq_done;
                 prev_cursor_visible = cursor_visible;
                 prev_cursor_x = cursor_x;
                 prev_cursor_y = cursor_y;
@@ -2520,14 +2559,20 @@ struct VideoCapturePipeline::Impl {
 
             const bool urgent_idr = idr_requested.load() || (force_idr_burst.load() > 0);
             const auto since_last_enc = acq_done - last_encode_time;
-            const auto since_last_acq = acq_done - last_encode_acq_time;
-            const bool need_keepalive = !fresh_update && (since_last_enc >= idle_keepalive);
-            const bool too_soon = has_encoded_any && !urgent_idr && fresh_update &&
-                                  since_last_acq < (frame_interval * 65 / 100);
-            const bool should_encode = has_converted_frame && ready_for_client && !too_soon &&
-                                       (fresh_update || urgent_idr || need_keepalive);
+            const bool need_keepalive = !deferred_fresh_frame && (since_last_enc >= idle_keepalive);
+            const std::uint64_t acq_us = elapsed_us_since_start(acq_done);
+            const bool can_attempt_fresh =
+                deferred_fresh_frame && (urgent_idr || pacer.WaitMsUntilReady(acq_us) == 0u);
+            const bool should_encode = has_desktop_frame && ready_for_client &&
+                                       (urgent_idr || can_attempt_fresh || (need_keepalive && has_converted_frame));
+
+            if (deferred_fresh_frame && !urgent_idr && !can_attempt_fresh) {
+                in_flight_full_last = false;
+            }
 
             if (should_encode) {
+                const bool was_fresh = deferred_fresh_frame;
+                const auto src_acq_time = was_fresh ? deferred_acq_time : acq_done;
                 const auto enc_start = std::chrono::steady_clock::now();
                 const std::uint64_t now_100ns = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(enc_start - stream_start).count() / 100);
@@ -2536,43 +2581,117 @@ struct VideoCapturePipeline::Impl {
                     has_encoded_any
                         ? std::clamp<std::uint64_t>(sample_pts - last_sample_pts, frame_dur_100ns, 1000000ULL)
                         : frame_dur_100ns;
-                const auto elapsed_us =
-                    std::chrono::duration_cast<std::chrono::microseconds>(enc_start - acq_done).count();
-                const std::uint16_t tenth_ms = static_cast<std::uint16_t>(std::clamp<long long>(elapsed_us / 100, 1, 500));
                 const std::uint32_t ts90 = static_cast<std::uint32_t>((sample_pts * 9ULL) / 1000ULL);
-                if (use_async_nvenc) {
-                    bool queued = false;
+
+                if (use_async_nvenc_events) {
+                    std::size_t write_slot = kRingSize;
+                    bool have_slot = false;
                     {
-                        std::lock_guard lock(encode_mutex);
-                        const bool slot_busy =
-                            (last_good_slot < kRingSize) && slot_in_use[last_good_slot];
-                        if (!slot_busy) {
-                            if (pending_encode_job.has_value() && pending_encode_job->slot < kRingSize) {
-                                slot_in_use[pending_encode_job->slot] = false;
+                        std::unique_lock lock(encode_mutex);
+                        if (async_in_flight_queue.size() >= kMaxAsyncInFlight) {
+                            slot_free_cv.wait_for(lock, std::chrono::milliseconds(2), [&] {
+                                return stop.load() || async_in_flight_queue.size() < kMaxAsyncInFlight;
+                            });
+                        }
+                        if (!stop.load() && async_in_flight_queue.size() < kMaxAsyncInFlight) {
+                            for (std::size_t off = 1; off <= kRingSize; ++off) {
+                                const std::size_t cand = (last_good_slot + off) % kRingSize;
+                                if (!slot_in_use[cand]) {
+                                    write_slot = cand;
+                                    have_slot = true;
+                                    break;
+                                }
                             }
-                            if (last_good_slot < kRingSize) {
-                                slot_in_use[last_good_slot] = true;
-                            }
-                            pending_encode_job = EncodeSlotJob{
-                                last_good_slot, sample_pts, real_dur_100ns, tenth_ms, ts90, fresh_update};
-                            queued = true;
                         }
                     }
-                    if (queued) {
-                        encode_cv.notify_one();
-                        last_sample_pts = sample_pts;
-                        last_encode_time = enc_start;
-                        last_encode_acq_time = acq_done;
-                        has_encoded_any = true;
-                    }
-                } else if (EncodeAndEnqueueFrame(last_good_slot, sample_pts, real_dur_100ns, tenth_ms, ts90)) {
-                    last_sample_pts = sample_pts;
-                    last_encode_time = enc_start;
-                    last_encode_acq_time = acq_done;
-                    has_encoded_any = true;
-                    if (!fresh_update) {
+
+                    if (!have_slot) {
+                        in_flight_full_last = true;
                         std::lock_guard lock(stats_mutex);
-                        stats.duplicate_frames_encoded++;
+                        stats.encode_slot_busy_dropped++;
+                    } else if (convert_desktop_to_slot(write_slot, direct_src_tex.Get())) {
+                        if (was_fresh && !urgent_idr) {
+                            (void)pacer.TryConsume(acq_us);
+                        }
+                        const bool want_idr = idr_requested.exchange(false) || (force_idr_burst.load() > 0);
+                        if (want_idr && force_idr_burst.load() > 0) {
+                            force_idr_burst.fetch_sub(1);
+                        }
+                        const int new_br = requested_bitrate_kbps.exchange(0);
+                        if (new_br > 0 && nvenc.SetBitrateKbps(new_br)) {
+                            std::lock_guard lock(stats_mutex);
+                            stats.bitrate_kbps = new_br;
+                        }
+                        const auto submit_time = std::chrono::steady_clock::now();
+                        const bool submitted =
+                            nvenc.SubmitSlotAsync(write_slot, sample_pts, real_dur_100ns, want_idr);
+                        const auto submit_done = std::chrono::steady_clock::now();
+                        const double cap_ms =
+                            std::chrono::duration<double, std::milli>(submit_done - src_acq_time).count();
+                        {
+                            std::lock_guard lock(stats_mutex);
+                            stats.avg_capture_ms = stats.avg_capture_ms <= 0.0
+                                                       ? cap_ms
+                                                       : (stats.avg_capture_ms * 0.85 + cap_ms * 0.15);
+                            if (!submitted) {
+                                stats.encode_failed++;
+                                stats.last_nvenc_status = nvenc.LastErrorStatus();
+                            }
+                        }
+                        if (submitted) {
+                            {
+                                std::lock_guard lock(encode_mutex);
+                                slot_in_use[write_slot] = true;
+                                async_in_flight_queue.push_back(AsyncInFlightJob{
+                                    write_slot, src_acq_time, submit_time, ts90, was_fresh, want_idr});
+                            }
+                            encode_cv.notify_one();
+                            deferred_fresh_frame = false;
+                            in_flight_full_last = false;
+                            last_sample_pts = sample_pts;
+                            last_encode_time = enc_start;
+                            has_encoded_any = true;
+                        }
+                    }
+                } else {
+                    const std::size_t write_slot = has_converted_frame ? ((last_good_slot + 1) % kRingSize) : 0;
+                    const bool conv_ok = denwave ? has_converted_frame
+                                                 : convert_desktop_to_slot(write_slot, direct_src_tex.Get());
+                    if (conv_ok) {
+                        if (was_fresh && !urgent_idr) {
+                            (void)pacer.TryConsume(acq_us);
+                        }
+                        const auto elapsed_us =
+                            std::chrono::duration_cast<std::chrono::microseconds>(enc_start - src_acq_time).count();
+                        const std::uint16_t tenth_ms =
+                            static_cast<std::uint16_t>(std::clamp<long long>(elapsed_us / 100, 1, 500));
+                        const auto sync_start = std::chrono::steady_clock::now();
+                        const bool enc_ok =
+                            EncodeAndEnqueueFrame(last_good_slot, sample_pts, real_dur_100ns, tenth_ms, ts90);
+                        const double enc_ms =
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sync_start)
+                                .count();
+                        {
+                            std::lock_guard lock(stats_mutex);
+                            stats.avg_encode_ms = stats.avg_encode_ms <= 0.0
+                                                      ? enc_ms
+                                                      : (stats.avg_encode_ms * 0.85 + enc_ms * 0.15);
+                            if (!enc_ok) {
+                                stats.encode_failed++;
+                                stats.last_nvenc_status = nvenc.LastErrorStatus();
+                            }
+                        }
+                        if (enc_ok) {
+                            deferred_fresh_frame = false;
+                            in_flight_full_last = false;
+                            last_sample_pts = sample_pts;
+                            last_encode_time = enc_start;
+                            has_encoded_any = true;
+                            if (!was_fresh) {
+                                std::lock_guard lock(stats_mutex);
+                                stats.duplicate_frames_encoded++;
+                            }
+                        }
                     }
                 }
             }

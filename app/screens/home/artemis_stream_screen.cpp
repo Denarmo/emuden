@@ -2697,7 +2697,7 @@ private:
                 const float fms = hud_history_.FrameMsAt(i);
                 const float y = HudGraphY(fms, ceiling_ms, inner_top, inner_bottom);
                 const gfx::Color seg_col = fms <= budget_ms * 1.35f ? frame_ok
-                                         : fms <= budget_ms * 2.0f  ? frame_warn
+                                         : fms <= budget_ms * 2.15f ? frame_warn
                                                                     : frame_bad;
                 ui::DrawLine(canvas, prev_x, prev_y, x, y, 2.0f, seg_col);
                 prev_x = x;

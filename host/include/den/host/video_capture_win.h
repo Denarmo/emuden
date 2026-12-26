@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -15,6 +16,67 @@
 #include "den/streaming/types.h"
 
 namespace den::host {
+
+/// Token-bucket frame rate pacer that absorbs jitter and short bursts without dropping valid
+/// frames while capping sustained capture rates at `target_fps`.
+class CaptureRatePacer {
+public:
+    void Reset(int target_fps, std::uint64_t now_us) {
+        fps_ = std::max(30, target_fps);
+        tokens_ = kBurstCapacity;
+        last_us_ = now_us;
+        initialized_ = true;
+    }
+
+    bool TryConsume(std::uint64_t now_us) {
+        Refill(now_us);
+        if (tokens_ + 1e-9 < 1.0) {
+            return false;
+        }
+        tokens_ = std::max(0.0, tokens_ - 1.0);
+        return true;
+    }
+
+    std::uint32_t WaitMsUntilReady(std::uint64_t now_us) const {
+        const double cur = PeekTokens(now_us);
+        if (cur + 1e-9 >= 1.0) {
+            return 0u;
+        }
+        const double frame_us = 1000000.0 / static_cast<double>(std::max(30, fps_));
+        const double need_us = (1.0 - cur) * frame_us;
+        const std::uint32_t ms = static_cast<std::uint32_t>((need_us + 999.0) / 1000.0);
+        const std::uint32_t frame_ms =
+            std::max<std::uint32_t>(1u, static_cast<std::uint32_t>((frame_us + 999.0) / 1000.0));
+        return std::clamp<std::uint32_t>(ms, 1u, frame_ms);
+    }
+
+private:
+    static constexpr double kBurstCapacity = 2.0;
+
+    double PeekTokens(std::uint64_t now_us) const {
+        if (!initialized_ || now_us <= last_us_) {
+            return tokens_;
+        }
+        const double dt_s = static_cast<double>(now_us - last_us_) / 1000000.0;
+        return std::min(kBurstCapacity, tokens_ + dt_s * static_cast<double>(std::max(30, fps_)));
+    }
+
+    void Refill(std::uint64_t now_us) {
+        if (!initialized_) {
+            Reset(fps_, now_us);
+            return;
+        }
+        if (now_us > last_us_) {
+            tokens_ = PeekTokens(now_us);
+            last_us_ = now_us;
+        }
+    }
+
+    int fps_ = 60;
+    double tokens_ = kBurstCapacity;
+    std::uint64_t last_us_ = 0;
+    bool initialized_ = false;
+};
 
 struct VideoStreamParams {
     int width = 1920;
@@ -83,6 +145,13 @@ struct VideoPipelineStats {
     std::uint64_t duplicate_frames_encoded = 0;
     std::uint64_t accumulated_frames_dropped = 0;
     std::uint64_t sender_queue_dropped = 0;
+    std::uint64_t too_soon_dropped = 0;
+    std::uint64_t encode_overwritten_dropped = 0;
+    std::uint64_t encode_slot_busy_dropped = 0;
+    std::uint64_t encode_failed = 0;
+    double avg_capture_ms = 0.0;
+    double avg_encode_ms = 0.0;
+    int last_nvenc_status = 0;
     std::uint64_t packets_sent = 0;
     std::string active_codec;
     std::string encoder_backend;
